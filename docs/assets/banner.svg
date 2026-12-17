@@ -1,0 +1,33 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 960 220" width="960" height="220" role="img" aria-labelledby="title desc">
+  <title id="title">adrenaline-native-res: Native Vita graphics, original PSP execution.</title>
+  <desc id="desc">Coarse PSP pixels becoming fine native pixels, with a fork symbol. Project banner; not output from any game.</desc>
+  <defs>
+    <linearGradient id="bg" x1="0" y1="0" x2="1" y2="1">
+      <stop offset="0" stop-color="#0a1b20"/>
+      <stop offset="1" stop-color="#0f2c33"/>
+    </linearGradient>
+  </defs>
+  <rect width="960" height="220" rx="20" fill="url(#bg)"/>
+  <rect x="1" y="1" width="958" height="218" rx="19" fill="none" stroke="#1d4a52" stroke-width="2"/>
+  <g transform="translate(44 40)">
+    <rect x="0" y="0" width="140" height="140" rx="22" fill="#0f2e35" stroke="#2dd4bf" stroke-width="3"/>
+    <g fill="#14b8a6"><rect x="20" y="30" width="18" height="18"/><rect x="40" y="30" width="18" height="18" fill="#5eead4"/>
+    <rect x="20" y="50" width="18" height="18" fill="#5eead4"/><rect x="40" y="50" width="18" height="18"/></g>
+    <path d="M64 50 L78 50" stroke="#f0fdfa" stroke-width="3" stroke-linecap="round"/>
+    <path d="M74 44 L80 50 L74 56" fill="none" stroke="#f0fdfa" stroke-width="3" stroke-linecap="round" stroke-linejoin="round"/>
+    <g fill="#2dd4bf"><rect x="86" y="30" width="8" height="8"/><rect x="96" y="30" width="8" height="8" fill="#5eead4"/><rect x="106" y="30" width="8" height="8"/><rect x="116" y="30" width="8" height="8" fill="#5eead4"/>
+    <rect x="86" y="40" width="8" height="8" fill="#5eead4"/><rect x="96" y="40" width="8" height="8"/><rect x="106" y="40" width="8" height="8" fill="#5eead4"/><rect x="116" y="40" width="8" height="8"/>
+    <rect x="86" y="50" width="8" height="8"/><rect x="96" y="50" width="8" height="8" fill="#5eead4"/><rect x="106" y="50" width="8" height="8"/><rect x="116" y="50" width="8" height="8" fill="#5eead4"/>
+    <rect x="86" y="60" width="8" height="8" fill="#5eead4"/><rect x="96" y="60" width="8" height="8"/><rect x="106" y="60" width="8" height="8" fill="#5eead4"/><rect x="116" y="60" width="8" height="8"/></g>
+    <circle cx="44" cy="96" r="7" fill="none" stroke="#f0fdfa" stroke-width="3"/>
+    <circle cx="96" cy="96" r="7" fill="none" stroke="#f0fdfa" stroke-width="3"/>
+    <circle cx="70" cy="122" r="7" fill="none" stroke="#f0fdfa" stroke-width="3"/>
+    <path d="M44 103 C44 112 70 108 70 115 M96 103 C96 112 70 108 70 115" fill="none" stroke="#f0fdfa" stroke-width="3"/>
+  </g>
+  <text x="222" y="98" font-family="ui-sans-serif, system-ui, -apple-system, Segoe UI, Helvetica, Arial, sans-serif" font-size="44" font-weight="700" fill="#ecfeff">adrenaline-native-res</text>
+  <text x="224" y="140" font-family="ui-sans-serif, system-ui, -apple-system, Segoe UI, Helvetica, Arial, sans-serif" font-size="24" fill="#99f6e4">Native Vita graphics, original PSP execution.</text>
+  <rect x="224" y="158" width="64" height="3" rx="1.5" fill="#2dd4bf"/>
+  <text x="224" y="188" font-family="ui-sans-serif, system-ui, -apple-system, Segoe UI, Helvetica, Arial, sans-serif" font-size="15" letter-spacing="1.5" fill="#6fb8ae">PSP GE · VITA GXM · NATIVE 960×544</text>
+  <rect x="812" y="26" width="112" height="34" rx="17" fill="none" stroke="#5eead4" stroke-width="2"/>
+  <text x="868" y="49" text-anchor="middle" font-family="ui-sans-serif, system-ui, -apple-system, Segoe UI, Helvetica, Arial, sans-serif" font-size="16" font-weight="700" letter-spacing="3" fill="#5eead4">FORK</text>
+</svg>

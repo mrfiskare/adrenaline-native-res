@@ -1,3 +1,38 @@
+<p align="center"><img src="docs/assets/banner.svg" alt="adrenaline-native-res fork banner: PSP pixels redrawn at the Vita's native resolution" width="760"></p>
+
+> ## About this fork
+>
+> **mrfiskare/adrenaline-native-res** is a fork of [Divi-0/adrenaline-native-res](https://github.com/Divi-0/adrenaline-native-res) (NativeRes).
+> It is the integration platform of a small PSP-to-Vita graphics ecosystem. Its goal is to make the
+> [ge-gxm](https://github.com/mrfiskare/ge-gxm) translation core the active secondary renderer, so PSP games are drawn at
+> 960×544 with GXM while Sony's GE, display lists and game-visible behaviour stay untouched.
+>
+> **Fork status: integration planned. Nothing is implemented beyond upstream yet.** This fork has no
+> releases of its own. The installation steps, `releases` link and supported-games page below are
+> upstream's, so use [upstream's releases](https://github.com/Divi-0/adrenaline-native-res/releases). The fork was set up from upstream `main` at
+> `8140645`.
+>
+> | Ecosystem repository | Role | Status |
+> |---|---|---|
+> | [ge-gxm](https://github.com/mrfiskare/ge-gxm) | PSP GE → Vita GXM translation core | In development |
+> | [ge-bench](https://github.com/mrfiskare/ge-bench) | Baselines, profiling and regression measurements | Planned · scaffold only |
+> | **adrenaline-native-res** (this fork) | Integration fork; the final product | Fork · integration planned |
+> | [ge-capture](https://github.com/mrfiskare/ge-capture) | Low-overhead, faithful live GE capture and transport | Planned · scaffold only |
+> | [ge-cache](https://github.com/mrfiskare/ge-cache) | Graphics resource reuse and invalidation | Planned · scaffold only |
+> | [ge-fast](https://github.com/mrfiskare/ge-fast) | Measured performance patches for ge-gxm | Planned · scaffold only |
+> | [ge-present](https://github.com/mrfiskare/ge-present) | Nonblocking frame delivery and pacing | Planned · scaffold only |
+>
+> - **Planned work:** [initial-one-shot.md](initial-one-shot.md) (integration prompt) ·
+>   [docs/references.md](docs/references.md) (verified sources)
+> - **Building and testing:** upstream's instructions below apply unchanged. No fork-specific commands
+>   exist yet.
+> - **License:** GPL-3.0-or-later, as upstream. All upstream credits below remain in force.
+> - **AI disclosure:** AI assistance is used for project planning, documentation and development.
+>   AI-generated changes are subject to testing and review; no claim of hardware validation is made
+>   without measured evidence. Contributions and issue reports are welcome.
+>
+> The rest of this file is upstream's README, unchanged.
+
 # adrenaline-native-res
 
 A renderer for PSP games in [Adrenaline](https://github.com/isage/Adrenaline) on the PS Vita that
