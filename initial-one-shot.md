@@ -47,6 +47,7 @@ Facts verified when this prompt was written (re-verify them; they may have moved
                            (fork; `upstream` = https://github.com/Divi-0/adrenaline-native-res)
   ge-bench/  ge-capture/  ge-cache/  ge-fast/  ge-present/
                            https://github.com/mrfiskare/<name>
+  ge-vita-companion/       https://github.com/mrfiskare/ge-vita-companion (optional hardware access)
 ```
 
 Optional inputs, all read-only and never committed:
@@ -59,6 +60,8 @@ Optional inputs, all read-only and never committed:
   reference PSP images) or another corpus you are allowed to use.
 - `NATIVERES_TESTS`: NativeRes's private frame-dump test directory (`dumps/<game>/<scene>.bin`,
   `expected.txt`, `expected-raw.txt`; see `replay/tests/regression.rs`).
+- `GE_VITA_COMPANION`: a checkout of ge-vita-companion (default `../ge-vita-companion`), which can run test
+  apps on a physical Vita and collect their logs. Its contract is in `docs/integration.md`.
 
 Sibling repositories other than `ge-gxm` and the fork may still be documentation-only scaffolds. Check
 before relying on them, and never make this project's core tests depend on them.
@@ -233,6 +236,10 @@ sections above.
 - Fix test failures or report them explicitly. Never redefine a failure as success.
 - Do not conflate desktop, Vita3K and physical-Vita results. Emulator runs are functional smoke tests,
   not handheld performance evidence.
+- For checks on a physical Vita, use ge-vita-companion if it is present: run
+  `python "$GE_VITA_COMPANION/tools/vitactl.py" status` first. If the checkout is missing or the exit code is
+  4, report the check as not run. Host tests and CI must never need it. Do not reboot the Vita, install
+  plugins or widen its configured limits without the owner's approval.
 
 ### Performance and correctness
 
