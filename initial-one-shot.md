@@ -236,6 +236,8 @@ sections above.
 - Fix test failures or report them explicitly. Never redefine a failure as success.
 - Do not conflate desktop, Vita3K and physical-Vita results. Emulator runs are functional smoke tests,
   not handheld performance evidence.
+- For Vita3K, use only the official build pinned in ge-gxm's `tools/vita3k.py` (build 4691, `8041ef142`), which that
+  script downloads and verifies. Never use another Vita3K found on the machine, modified or not.
 - For checks on a physical Vita, use ge-vita-companion if it is present: run
   `python "$GE_VITA_COMPANION/tools/vitactl.py" status` first. If the checkout is missing or the exit code is
   4, report the check as not run. Host tests and CI must never need it. Do not reboot the Vita, install
