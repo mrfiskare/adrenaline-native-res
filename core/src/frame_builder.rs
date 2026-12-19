@@ -134,6 +134,44 @@ impl DirectLists {
     }
 }
 
+/// Where the draws written so far end (`FrameBuilder::list_mark`).
+#[derive(Clone, Copy)]
+pub struct ListMark {
+    draws: u32,
+    indices: u32,
+    /// The newest draw's index count: a list's first draw may join it.
+    last_index_count: u32,
+    /// `DirectStats::prims`.
+    prims: u32,
+}
+
+/// The draws a list wrote (`FrameBuilder::list_draws`): `first..end` of
+/// `DirectLists::draws`, with the indices `first_index..index_end` of them
+/// only (its first draw may have joined the one before the list, and draws
+/// after the list may join its last).
+#[derive(Clone, Copy, Debug)]
+pub struct ListDraws {
+    first: u32,
+    end: u32,
+    first_index: u32,
+    index_end: u32,
+}
+
+impl ListDraws {
+    pub const EMPTY: ListDraws = ListDraws { first: 0, end: 0, first_index: 0, index_end: 0 };
+
+    /// The part of `draw` (one of `first..end`) the list wrote.
+    #[inline]
+    fn part_of(&self, draw: &Draw) -> Draw {
+        if draw.first_index & MEMO_INDICES != 0 {
+            return *draw; // its corners lie in the index memo, all its own
+        }
+        let first_index = draw.first_index.max(self.first_index);
+        let end = (draw.first_index + draw.index_count).min(self.index_end);
+        Draw { first_index, index_count: end - first_index, ..*draw }
+    }
+}
+
 /// The previous raw draw's table entries and what they were worked out
 /// from. A draw with the same vertex format, the same transform inputs (by
 /// their change numbers, `TransformInputs::changes`) and the same raw colours
@@ -698,6 +736,154 @@ impl FrameBuilder {
         Some(Ok(()))
     }
 
+    /// Where the draws written so far end; `None` while inactive.
+    pub fn list_mark(&self) -> Option<ListMark> {
+        let lists = self.lists.as_deref().filter(|_| self.active)?;
+        let last_index_count = (self.counts.draw_count as usize).checked_sub(1).map_or(0, |last| lists.draws[last].index_count);
+        Some(ListMark { draws: self.counts.draw_count, indices: self.counts.index_count, last_index_count, prims: self.stats.prims })
+    }
+
+    /// The draws written since `mark`, if `prims` PRIMs were walked since
+    /// and each was written here: `None` if the recorder has some of them,
+    /// some were left out, or nothing was written.
+    pub fn list_draws(&self, mark: &ListMark, prims: u32) -> Option<ListDraws> {
+        let lists = self.lists.as_deref().filter(|_| self.active)?;
+        if self.stats.prims - mark.prims != prims || self.counts.overflowed != 0 {
+            return None;
+        }
+        // The draw before may have grown by the list's first PRIMs.
+        let joined = (mark.draws as usize).checked_sub(1).map(|last| &lists.draws[last]).filter(|last| last.index_count != mark.last_index_count);
+        if joined.is_some_and(|last| last.first_index & MEMO_INDICES != 0) {
+            return None;
+        }
+        let first = mark.draws - joined.is_some() as u32;
+        let draws = ListDraws { first, end: self.counts.draw_count, first_index: mark.indices, index_end: self.counts.index_count };
+        (draws.first < draws.end).then_some(draws)
+    }
+
+    /// Writes the draws of a list again (`list_memo`), as walking it again
+    /// would: the same vertices, table entries and indices; `world`: with
+    /// this world matrix (rows) in place of theirs. False if they can't be
+    /// (no room; the GPU lights them, which depends on the world matrix):
+    /// nothing is written then.
+    pub fn repeat_draws(&mut self, frame: *mut Frame, stream: &mut DrawStream, from: &ListDraws, world: Option<[[f32; 4]; 3]>, prims: u32) -> bool {
+        let Some(lists) = self.lists.as_deref_mut().filter(|_| self.active) else {
+            return false;
+        };
+        let (draws, indices) = (from.end - from.first, from.index_end - from.first_index);
+        if self.order_count + 2 >= MAX_ORDER
+            || (self.counts.draw_count + draws) as usize > MAX_DRAWS
+            || (self.counts.index_count + indices) as usize > MAX_INDICES
+        {
+            return false;
+        }
+        // Safe: while active the raw tables are this thread's
+        // (`DrawStream::set_raw_tables_with_consumer`).
+        let mut tables = unsafe { Frame::raw_tables_raw(frame) };
+        if world.is_some() {
+            let unlit = |draw: &Draw| tables.raw_transform(draw.transform).is_some_and(|transform| transform.light_set == 0);
+            if !lists.draws[from.first as usize..from.end as usize].iter().all(unlit) || !tables.has_raw_transforms_for(draws) {
+                return false;
+            }
+        }
+        // As `try_record` starts a stretch after a fallback segment.
+        let before = self.order_count.checked_sub(1).map(|last| lists.order[last]);
+        let starts_stretch = !matches!(before, Some(Stretch::Direct { .. }));
+        if starts_stretch {
+            self.counts.merge_floor = self.counts.draw_count;
+            let first = self.counts.draw_count;
+            lists.order[self.order_count] = Stretch::Direct { first, end: first };
+            if let Some(board) = self.board.filter(|_| self.early) {
+                if let Some(Stretch::Fallback { segment }) = before {
+                    board.close_segment(segment, stream.queued_counts().0);
+                    stream.wake_consumer();
+                }
+                board.set_direct(self.order_count, first);
+            }
+            self.order_count += 1;
+        }
+        // The draws' old transform and what stands for it now.
+        let mut moved = (0, 0);
+        for number in from.first..from.end {
+            let mut draw = from.part_of(&lists.draws[number as usize]);
+            if let Some(world) = world {
+                if moved.0 != draw.transform {
+                    let place = tables.moved_raw_transform(draw.transform, world).expect("checked: room for one each");
+                    moved = (draw.transform, place);
+                }
+                draw.transform = moved.1;
+            }
+            if draw.first_index & MEMO_INDICES == 0 {
+                let (source, at) = (draw.first_index as usize, self.counts.index_count as usize);
+                lists.indices.copy_within(source..source + draw.index_count as usize, at);
+                draw.first_index = at as u32;
+                self.counts.index_count += draw.index_count;
+                // Joined with the draw before as `Geometry::finish_raw_draw`
+                // joins them.
+                if self.counts.draw_count > self.counts.merge_floor {
+                    let previous = &mut lists.draws[self.counts.draw_count as usize - 1];
+                    if previous.same_state(&draw)
+                        && previous.first_vertex == draw.first_vertex
+                        && previous.first_index + previous.index_count == draw.first_index
+                    {
+                        previous.index_count += draw.index_count;
+                        continue;
+                    }
+                }
+            }
+            lists.draws[self.counts.draw_count as usize] = draw;
+            self.counts.draw_count += 1;
+        }
+        // The next call goes on after other vertices than these.
+        self.last_run = None;
+        self.stats.prims += prims;
+        if self.early && (starts_stretch || self.counts.draw_count.wrapping_sub(self.checkpoint_draws) >= crate::early_frame::CHECKPOINT_DRAWS) {
+            self.publish_checkpoint(stream);
+        }
+        true
+    }
+
+    /// Whether the draws `new` (just written with the world matrix `world`)
+    /// are what `repeat_draws` would have made of `old`, but for where their
+    /// vertices were copied to (`list_memo`'s check mode).
+    pub fn same_list_draws(&self, frame: *mut Frame, old: &ListDraws, new: &ListDraws, world: &[f32; 12]) -> bool {
+        let Some(lists) = self.lists.as_deref() else {
+            return false;
+        };
+        // Safe: as in `repeat_draws`.
+        let tables = unsafe { Frame::raw_tables_raw(frame) };
+        let world = crate::transform::rows_of_4x3(world);
+        // Draws may have joined otherwise: compared run by run.
+        let runs = |list: &ListDraws| {
+            let list = *list;
+            lists.draws[list.first as usize..list.end as usize].iter().flat_map(move |draw| {
+                let part = list.part_of(draw);
+                let size = if part.flags & draw_flags::INDEX_RUNS != 0 { 3 } else { part.index_count.max(1) };
+                (0..part.index_count / size).map(move |run| (part, part.first_index + run * size, size))
+            })
+        };
+        let same = |(a, at_a, size): (Draw, u32, u32), (b, at_b, size_b): (Draw, u32, u32)| {
+            let (Some(ta), Some(tb)) = (tables.raw_transform(a.transform), tables.raw_transform(b.transform)) else {
+                return false;
+            };
+            let in_lists = (a.first_index | b.first_index) & MEMO_INDICES == 0 && a.flags & draw_flags::INDEX_RUNS != 0;
+            a.same_state(&Draw { transform: a.transform, ..b })
+                && size == size_b
+                && (ta.camera, ta.light_set, ta.lighting_key) == (tb.camera, tb.light_set, tb.lighting_key)
+                && tb.world == world
+                // Runs: the same primitive type and count.
+                && (!in_lists || lists.indices[at_a as usize..at_a as usize + 2] == lists.indices[at_b as usize..at_b as usize + 2])
+        };
+        let (mut a, mut b) = (runs(old), runs(new));
+        loop {
+            match (a.next(), b.next()) {
+                (None, None) => return true,
+                (Some(a), Some(b)) if same(a, b) => {}
+                _ => return false,
+            }
+        }
+    }
+
     /// Before the frame's end rewrites it in place (`finish_frame`, the
     /// palette hashes): the display drawing it early stops reading it
     /// (`EarlyBoard::close`).
@@ -1032,9 +1218,21 @@ impl<M: PspMemory> Writer<'_, '_, M> {
         let (number, colors_number, bones) = self.entries(format, inputs, colors)?;
         let place = self.zero_copy(span_start, span_length, format);
         let in_psp_ram = place.is_some();
-        if !in_psp_ram && taken {
-            // The memo's corners are for a span left in place: the indices
-            // are read after all (the same bounds).
+        // In place, counted from the PRIM's vertex address where
+        // `VERTEX_BASE` (the corners then the indices' low 16 bits): the
+        // place moves back to that address, in the span's block (else the
+        // span's first vertex, as without).
+        let base = place
+            .filter(|_| crate::raw_arena::VERTEX_BASE.load(Ordering::Relaxed) && highest < 65_536)
+            .map(|place| place.wrapping_sub(lowest.wrapping_mul(stride)))
+            .filter(|&base| crate::raw_arena::same_gpu_block(base, place.unwrap_or(0)));
+        // A memo entry's corners counted as this draw counts them (both ways
+        // alike when the span starts at vertex 0); else it is neither taken,
+        // compared nor stored again.
+        let counted_alike = found.as_ref().is_none_or(|found| found.from_vertex_address == base.is_some() || found.lowest == 0);
+        if taken && (!in_psp_ram || !counted_alike) {
+            // The memo's corners are for a span left in place: else the
+            // indices are read after all (the same bounds).
             taken = false;
             self.read_indices_again(read_at, skew, count, index_format, words)?;
         }
@@ -1054,7 +1252,8 @@ impl<M: PspMemory> Writer<'_, '_, M> {
         let (place, first, copy) = if let Some(place) = place {
             self.raw.stats.psp_ram += 1;
             self.raw.stats.psp_ram_bytes += span_length;
-            (place, 0, None)
+            // From the vertex address: corners = first + index - lowest.
+            (base.unwrap_or(place), if base.is_some() { lowest } else { 0 }, None)
         } else {
             let (placed, out) = self.raw.reserve(span_length, stride).ok_or(fallback::ARENA_FULL)?;
             (placed.window, placed.first_vertex(stride), Some(out.as_mut_ptr()))
@@ -1069,8 +1268,8 @@ impl<M: PspMemory> Writer<'_, '_, M> {
             // One call either way (the memo's corners, or converted and then
             // compared or remembered): no branch on the memo below this point.
             let memo = (self.memo.as_deref_mut(), &mut *self.stats, &mut *self.memory);
-            let note = memo_mode != 0 && in_psp_ram && (memo_mode == 2 || !strip_copy);
-            Self::write_corners(memo, (taken, note, found.as_ref()), (index_start, count, size), calls, (read_at, read_bytes), (indices, index_format), (lowest, highest), first, out);
+            let note = memo_mode != 0 && in_psp_ram && (memo_mode == 2 || !strip_copy) && counted_alike;
+            Self::write_corners(memo, (taken, note, found.as_ref()), (index_start, count, size), calls, (read_at, read_bytes), (indices, index_format), (lowest, highest), (first, base.is_some()), out);
         }
         if let Some(destination) = copy {
             if let Err(reason) = self.copy(span_start, span_length, destination, Layout::Plain) {
@@ -1085,16 +1284,26 @@ impl<M: PspMemory> Writer<'_, '_, M> {
         draw.raw_colors = colors_number;
         draw.bones = bones;
         // In PSP RAM the indices count from the span's first vertex (`first`
-        // 0): all below `highest - lowest + 1` (their own bounds).
-        let span_end = if in_psp_ram { highest - lowest + 1 } else { 0 };
+        // 0): all in `0..highest - lowest + 1` (their own bounds); from the
+        // vertex address, in `lowest..highest + 1`.
+        let span = if base.is_some() {
+            crate::frame::span_words(lowest, highest + 1)
+        } else if in_psp_ram {
+            crate::frame::span_words(0, highest - lowest + 1)
+        } else {
+            0
+        };
         in_phase(crate::phase::DIRECT_ARENA, || match memo_at {
             // (A strip's own length: `Found::corner_count`.)
             Some(at) => {
                 let found = found.as_ref().filter(|found| found.strip);
                 let length = found.map_or(corners, |found| found.corner_count);
-                self.geometry.finish_raw_memo_draw(draw, place, span_end, at, length, found.is_some())
+                // Strips join across their bridge only where every draw of
+                // a buffer counts from its vertex address.
+                let bridge = found.filter(|_| base.is_some()).map_or(0, |found| found.bridge);
+                self.geometry.finish_raw_memo_draw(draw, place, span, at, length, found.is_some(), bridge)
             }
-            None => self.geometry.finish_raw_listed_draw(draw, place, in_psp_ram, span_end),
+            None => self.geometry.finish_raw_listed_draw(draw, place, in_psp_ram, span),
         });
         Ok(())
     }
@@ -1134,7 +1343,7 @@ impl<M: PspMemory> Writer<'_, '_, M> {
         (read_at, read_bytes): (u32, u32),
         (indices, index_format): (&[u8], IndexFormat),
         bounds: (u32, u32),
-        first: u32,
+        (first, from_vertex_address): (u32, bool),
         out: &mut [u16],
     ) {
         if let (true, Some(found), Some(memo)) = (M::KEEPS_BLOCKS && taken, found, memo.as_deref()) {
@@ -1162,7 +1371,7 @@ impl<M: PspMemory> Writer<'_, '_, M> {
             stats.memo_differed += !same as u32;
         } else if let Some(kept) = memory.kept_fill(read_at, read_bytes) {
             let strips = crate::frame::LIST_STRIPS.load(Ordering::Relaxed) != 0;
-            memo.store(index_start, count, size, calls, kept, bounds, out, strips);
+            memo.store(index_start, count, size, calls, kept, bounds, out, strips, from_vertex_address);
             stats.memo_stores += 1;
         }
     }
@@ -1289,11 +1498,12 @@ impl<M: PspMemory> Writer<'_, '_, M> {
     ) -> Result<(), usize> {
         let sprites = call.count / 2;
         let drawable = crate::raw_arena::SPRITES.load(Ordering::Relaxed);
-        // The sprite program has neither lights nor FIX A (nativeres_raw_sprite_v.cg).
+        // The sprite program has neither lights, FIX A nor normals (nativeres_raw_sprite_v.cg).
         if !drawable
             || !crate::recorder::sprites_suit_raw(format, sprites)
             || colors.rules[0] == crate::raw_vertex::lighting::LIGHTS
             || colors.scale[3] != 0.0
+            || colors.texgen_from_normal()
         {
             return Err(fallback::SPRITES);
         }

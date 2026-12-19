@@ -24,7 +24,7 @@ use core::sync::atomic::{AtomicBool, AtomicI32, AtomicU32, AtomicU8, Ordering};
 
 use nativeres_core::black_texels::BlackOutside;
 use nativeres_core::blend::{self, StencilState, StencilWay, BLEND_ALPHA_ONLY, BLEND_ENABLED, BLEND_FIX_B_ALPHA, BLEND_WRITES_ALPHA};
-use nativeres_core::lit_tiles::{Tiles, COLUMNS, ROWS};
+use nativeres_core::lit_tiles::{TileRect, Tiles, COLUMNS, ROWS};
 use nativeres_core::texel_grid::{GridSampling, KeptCorners};
 use nativeres_core::frame::{
     draw_flags, read_variant, test_flags, Draw, Frame, DIRECTIONAL_LIGHT_FLOATS, FrameVertex, GpuLights, GpuTransform, RawCamera, RawColors, RawTransform, ReadVariant,
@@ -49,6 +49,7 @@ use crate::gxm::{self, ProgramParameter};
 use crate::programs::{AlphaOut, Kind, Programs, RawColor, RawUniforms, RawVariant, SPRITE_CORNERS};
 use crate::render_stats::stats;
 use crate::draw_ahead::{self, Ahead};
+use nativeres_core::kept::Kept;
 use crate::near_pieces::{self, NearPieces};
 use crate::{basic_programs, render_log, sys, SingleThreaded};
 
@@ -70,6 +71,36 @@ const PRIM_SPRITES: u16 = 6;
 /// bench runs (pictures are wrong then).
 pub static REDRAW_SKIP: AtomicU32 = AtomicU32::new(0);
 
+/// What a draw's preparation takes over from the draws before it instead of
+/// working it out again (`memos`, a bit each): a race frame of Need for Speed
+/// has ~800 draws of 23 kinds of state, ~250 objects and ~160 textures.
+/// Everything remembered is a function of what it is remembered by: the same
+/// picture. All on by default; debug `drawmemo <bits>`, 0 = as before.
+pub static DRAW_MEMO: AtomicU32 = AtomicU32::new(u32::MAX);
+
+/// The bits of `DRAW_MEMO`.
+pub mod memos {
+    /// The opaque check asks no vertices of a format without alpha.
+    pub const NO_ALPHA: u32 = 1;
+    /// Objects far from the camera (near_pieces.rs), and the helper's sweep
+    /// for the draws that need it (draw_ahead.rs).
+    pub const NEAR: u32 = 2;
+    /// A texture's words with the draw's filter, wrap mode and palette.
+    pub const TEXTURE: u32 = 4;
+    /// The raw program for a format, its colour rules and light set.
+    pub const PROGRAM: u32 = 8;
+    /// A raw draw's programs and fragment uniforms: those of an earlier draw
+    /// of the scene in the same state (`KINDS`).
+    pub const KINDS: u32 = 16;
+    /// The triangles next to the camera of an earlier draw of the scene with
+    /// the same triangles and object (`NEAR_FOUND`).
+    pub const NEAR_AGAIN: u32 = 32;
+}
+
+pub(crate) fn draw_memo(bit: u32) -> bool {
+    DRAW_MEMO.load(Ordering::Relaxed) & bit != 0
+}
+
 /// Debug `uniformreuse 0|1` (1, default): a frame-read draw keeps the
 /// fragment uniform buffer of the read draw before it when its program and
 /// every value it would write are the same (`ReadUniforms`), and a vertex
@@ -82,6 +113,16 @@ pub static UNIFORM_REUSE: AtomicU8 = AtomicU8::new(1);
 /// Fragment default uniform buffers reserved so far (display thread;
 /// wraps): a read draw's kept buffer must still be the one in use.
 static FRAGMENT_RESERVES: AtomicU32 = AtomicU32::new(0);
+/// The one in use: the last, or the one of a kind of draws (`KINDS`).
+static FRAGMENT_IN_USE: AtomicU32 = AtomicU32::new(0);
+
+/// Display thread: a fragment uniform buffer of its own is in use from now on.
+fn new_fragment_buffer() {
+    stats().fragment_reserves += 1;
+    let number = FRAGMENT_RESERVES.load(Ordering::Relaxed).wrapping_add(1);
+    FRAGMENT_RESERVES.store(number, Ordering::Relaxed);
+    FRAGMENT_IN_USE.store(number, Ordering::Relaxed);
+}
 
 /// The most uniforms a frame-read program gets (`read_fragment_uniforms`:
 /// stencil test 1, cut 9, dither 4, stencil 2, fog, alpha test, slope,
@@ -127,11 +168,13 @@ impl ReadUniforms {
 }
 
 /// The read uniforms as last written: for which fragment program, into the
-/// buffer of which reserve (`FRAGMENT_RESERVES` after it).
+/// buffer of which reserve (`FRAGMENT_RESERVES` after it), and where that is
+/// if it can be set again (null: GXM's ring has it).
 #[derive(Clone, Copy)]
 struct KeptReadUniforms {
     program: *const gxm::FragmentProgram,
     reserve: u32,
+    buffer: *const c_void,
     uniforms: ReadUniforms,
 }
 
@@ -145,6 +188,23 @@ pub static DRAW_ERRORS: AtomicU32 = AtomicU32::new(0);
 pub static LAST_DRAW_ERROR: AtomicU32 = AtomicU32::new(0);
 /// Debug "nodepth 1": every draw without the depth test (diagnosis).
 pub static NO_DEPTH: AtomicI32 = AtomicI32::new(0);
+
+/// A textured frame draw's `sceGxmDraw` (the programs, state and streams
+/// set), unless a debug tool issues it itself (`debug_hooks::Point::DrawIssue`,
+/// e.g. a joined draw drawn as its parts; nothing of it in the release build).
+///
+/// # Safety
+/// As `sceGxmDraw`: `indices` holds `count` indices the GPU may read.
+#[inline(always)]
+unsafe fn issue_draw(primitive: u32, indices: *const u16, count: u32, draw: &Draw, stream: *const c_void) {
+    if nativeres_core::debug_hooks::ENABLED {
+        let words = [indices as u32, count, primitive, draw.first_index, stream as u32, draw.vertex_format];
+        if nativeres_core::debug_hooks::call(nativeres_core::debug_hooks::Point::DrawIssue, words.as_ptr() as u32, 0) != 0 {
+            return;
+        }
+    }
+    note_draw_result(gxm::sceGxmDraw(context(), primitive, gxm::INDEX_FORMAT_U16, indices as *const c_void, count));
+}
 
 /// Counts and logs a refused frame draw.
 fn note_draw_result(result: i32) {
@@ -323,9 +383,15 @@ pub static SPECULAR_PROGRAM: AtomicU32 = AtomicU32::new(1);
 /// pixels. Debug `oneprogram`.
 pub static ONE_PROGRAM: AtomicU32 = AtomicU32::new(1);
 
+/// Textured draws into a 565 target that keep the larger of colour and
+/// target (core `ReadWay::Max`) by their own program (1, default) or the
+/// generic one (0); the same pixels. Debug `maxprogram`.
+pub static MAX_PROGRAM: AtomicU32 = AtomicU32::new(1);
+
 /// Raw 3D sprites added onto a 565 target by their own program (1, default;
-/// core `ReadWay::SpriteAdd`) or the one every draw takes (0); the same
-/// pixels. Debug `spriteprogram`.
+/// core `ReadWay::SpriteAdd`) or the one every draw takes (0: the sprites'
+/// alpha without core `SPRITE_FILTER_LOSS`, a hair too bright). Debug
+/// `spriteprogram`.
 pub static SPRITE_PROGRAM: AtomicU32 = AtomicU32::new(1);
 
 /// Whether textured `draw` may take the flat program: no fog, no specular
@@ -649,6 +715,25 @@ fn const_color(frame: &Frame, draw: &Draw) -> Option<u32> {
     nativeres_core::opaque_source::constant_color(vertices)
 }
 
+/// The alpha of raw `draw`'s vertices if they are all white with that one
+/// alpha, without fog and colour doubling: vertices without a colour of their
+/// own, coloured by the draw's rules (`RawColors::color`), not lit by the
+/// GPU's lights. For `ReadWay::AddWhite` (debug `short5551`).
+fn white_of_one_alpha(frame: &Frame, draw: &Draw) -> Option<u32> {
+    if !nativeres_core::frame::SHORT_5551.load(Ordering::Relaxed)
+        || draw.flags & (draw_flags::RAW_VERTICES | draw_flags::FOG | draw_flags::DOUBLE_COLOR) != draw_flags::RAW_VERTICES
+        || VertexFormat(draw.vertex_format).color_format_bits() != 0
+    {
+        return None;
+    }
+    let colors = frame.raw_colors_of(draw)?;
+    if colors.rules[0] == nativeres_core::raw_vertex::lighting::LIGHTS {
+        return None;
+    }
+    let color = colors.color(None);
+    (color & 0x00FF_FFFF == 0x00FF_FFFF).then_some(color >> 24)
+}
+
 /// True if textured `draw` samples only the first `rows` rows of its
 /// texture (the opaque ones, `texture::opaque_rows`): any draw when all
 /// are; else screen-space vertices with V clamped, by their largest v (core
@@ -829,10 +914,17 @@ fn vertices_reach(frame: &Frame, draw: &Draw, indices: DrawIndices, target: u8) 
     // Lit by the GPU: its light set decides the alpha (core
     // `lit_alpha_reaches`).
     let lights = frame.raw_light_set_of(draw);
+    let format = VertexFormat(draw.vertex_format);
+    // A format without vertex alpha (no colour, or 565: 255) asks no vertex:
+    // the rules decide, as they would after the span, the window and the
+    // marks were worked out (Need for Speed: 9 of 10 draws).
+    if draw_memo(memos::NO_ALPHA) && matches!(format.color_format_bits(), 0..=4) {
+        let alpha = (format.color_format_bits() == 4).then_some(0xFF);
+        return colors.alpha_reaches_lit(lights, alpha, target);
+    }
     let Some((base, region_end)) = raw_window(frame, draw) else {
         return false;
     };
-    let format = VertexFormat(draw.vertex_format);
     let layout = format.layout();
     let stride = layout.size as usize;
     // A span in the plugin's VRAM copy whose bytes are unchanged since it
@@ -843,19 +935,19 @@ fn vertices_reach(frame: &Frame, draw: &Draw, indices: DrawIndices, target: u8) 
     let memo_on = draw.flags & draw_flags::RAW_PSP_RAM != 0 && layout.color_offset.is_some() && memo_mode != 0 && stride != 0;
     let mut memo_said_yes = false;
     let mut memo_asked = false;
-    // A listed draw carries its span's end from the capture
-    // (`Draw::listed_span_end`): vertices 0..end hold every vertex it uses,
-    // so their lowest alpha bounds the used ones as the scanned span's does,
-    // without reading the draw's indices (MHF's quest: ~0.5 ms a frame for
-    // ~95 draws). Where it doesn't answer yes, the scanned span and the used
-    // vertices answer as before.
+    // A listed draw carries its span from the capture (`Draw::listed_span`):
+    // vertices first..end hold every vertex it uses, so their lowest alpha
+    // bounds the used ones as the scanned span's does, without reading the
+    // draw's indices (MHF's quest: ~0.5 ms a frame for ~95 draws). Where it
+    // doesn't answer yes, the scanned span and the used vertices answer as
+    // before.
     if memo_on && MEMO_CAPTURE_SPAN.load(Ordering::Relaxed) != 0 {
-        if let Some(end) = draw.listed_span_end() {
-            let stop = base + end as usize * stride;
+        if let Some((first, end)) = draw.listed_span() {
+            let (start, stop) = (base + first as usize * stride, base + end as usize * stride);
             if stop <= region_end {
                 memo_asked = true;
                 stats().opaque_memo_capture_spans += 1;
-                if let Some(lowest) = copy_span_lowest(draw, base, stop, format) {
+                if let Some(lowest) = copy_span_lowest(draw, start, stop, format) {
                     if colors.alpha_reaches_lit(lights, Some(lowest), target) {
                         if memo_mode != 2 {
                             return true;
@@ -953,7 +1045,7 @@ pub static OPAQUE_MEMO: AtomicI32 = AtomicI32::new(1);
 static SPAN_MEMO: SingleThreaded<nativeres_core::opaque_memo::SpanMemo> =
     SingleThreaded::new(nativeres_core::opaque_memo::SpanMemo::new());
 /// Listed raw draws in PSP RAM ask the memo with the span the capture
-/// bounded (`Draw::listed_span_end`) before any index is read; 1 = on
+/// bounded (`Draw::listed_span`) before any index is read; 1 = on
 /// (default), 0 = the span from the indices (`raw_vertex_span`), as before
 /// (A/B). Debug `memospan`.
 pub static MEMO_CAPTURE_SPAN: AtomicI32 = AtomicI32::new(1);
@@ -1693,8 +1785,8 @@ struct GxmState {
     texture: Option<gxm::Texture>,
     scissor: Option<[u32; 4]>,
     depth: Option<(u32, u32)>,
-    /// The depth bias units as set (`CPU_DEPTH_BIAS`).
-    depth_bias: Option<i32>,
+    /// The depth bias as set: factor, units (`CPU_DEPTH_SLOPE`, `CPU_DEPTH_BIAS`).
+    depth_bias: Option<[i32; 2]>,
     cull: Option<u32>,
     /// The transform and texture coordinate scale the 3D / raw programs'
     /// uniforms were set for.
@@ -1721,7 +1813,55 @@ struct GxmState {
     /// The scissor clip slot bound as the vertex programs' uniform buffer 1
     /// (`bind_clip_slot`; None: not known).
     clip_slot: Option<usize>,
+    /// The last raw draw's program (`memos::PROGRAM`).
+    raw_choice: Option<RawChoice>,
 }
+
+/// A raw draw's program with all it was chosen by (the numbers: entries of
+/// the frame's tables, which stay as they are while the scene is drawn).
+#[derive(Clone, Copy)]
+struct RawChoice {
+    format: u32,
+    raw_colors: u32,
+    light_set: u16,
+    clips: bool,
+    variant: RawVariant,
+    color: RawColor,
+    program: *mut c_void,
+}
+
+/// Texture words kept (`memos::TEXTURE`), by the texture's number in the frame.
+const TEXTURE_WORDS: usize = 128;
+
+/// The words of a texture as a draw set them, and what they were made from.
+#[derive(Clone, Copy)]
+struct TextureKey {
+    words: [u32; 4],
+    palette: usize,
+    /// The draw's flags that go into the words.
+    flags: u32,
+    /// Bit 0: filtered linearly, bit 1: the program names the level.
+    sampling: u32,
+}
+
+impl TextureKey {
+    fn same(&self, other: &Self) -> bool {
+        self.palette == other.palette && self.flags == other.flags && self.sampling == other.sampling && same_words(&self.words, &other.words)
+    }
+}
+
+struct KeptTexture {
+    key: TextureKey,
+    texture: gxm::Texture,
+}
+
+const NO_TEXTURE: KeptTexture = KeptTexture {
+    key: TextureKey { words: [0; 4], palette: 0, flags: u32::MAX, sampling: 0 },
+    texture: gxm::Texture { control_words: [0; 4] },
+};
+
+/// Display thread only (`draw_textured`).
+static KEPT_TEXTURES: SingleThreaded<[KeptTexture; TEXTURE_WORDS]> = SingleThreaded::new([NO_TEXTURE; TEXTURE_WORDS]);
 
 const FORGOTTEN: GxmState = GxmState {
     vertex_program: null(),
@@ -1742,6 +1882,7 @@ const FORGOTTEN: GxmState = GxmState {
     textured_far: 0.0,
     read_uniforms: None,
     clip_slot: None,
+    raw_choice: None,
 };
 
 /// The scissor clip slots' use (`clip_slot_for`): the scene each was last
@@ -1782,6 +1923,9 @@ pub struct Draws {
     /// This frame's decision: draws keep the target's alpha (the PSP's
     /// stencil) unless they write it.
     pub keep_target_alpha: bool,
+    /// The depth bias levels of the frame's flat draws so far (core
+    /// `tie_levels`; `begin_frame_ties` starts them anew).
+    ties: nativeres_core::tie_levels::TieLevels,
     /// The alpha-test program's range uniform as last set (bits).
     alpha_test_cache: [u32; 4],
     /// The draw's SLOPE_LOD sibling (setting `slopemip`): its uTexSize and
@@ -1832,6 +1976,7 @@ static DRAWS: SingleThreaded<Draws> = SingleThreaded::new(Draws {
     programs_psp_depth: false,
     state: FORGOTTEN,
     keep_target_alpha: false,
+    ties: nativeres_core::tie_levels::TieLevels::new(),
     alpha_test_cache: [0; 4],
     slope_uniform: None,
     alpha_log: [(0, 0, 0); ALPHA_LOG_KINDS],
@@ -1875,6 +2020,23 @@ pub fn set_target_size(width: u32, height: u32, surface_width: u32, surface_heig
     unsafe { gxm::sceGxmSetViewport(context(), half_width + origin_x as f32, half_width, half_height, -half_height, 0.5, 0.5) };
     draws.state.raw_viewport = None;
     draws.state.scissor = None;
+}
+
+/// `sceGxmSetViewport`, its values first shown to the debug hook `Viewport`.
+///
+/// # Safety
+/// Display thread, its context.
+#[inline(always)]
+unsafe fn set_viewport(context: *mut gxm::Context, x_offset: f32, x_scale: f32, y_offset: f32, y_scale: f32, z_offset: f32, z_scale: f32) {
+    use nativeres_core::debug_hooks;
+    if debug_hooks::ENABLED {
+        let mut values = [x_offset, x_scale, y_offset, y_scale, z_offset, z_scale];
+        debug_hooks::call(debug_hooks::Point::Viewport, values.as_mut_ptr() as u32, 0);
+        let [x_offset, x_scale, y_offset, y_scale, z_offset, z_scale] = values;
+        gxm::sceGxmSetViewport(context, x_offset, x_scale, y_offset, y_scale, z_offset, z_scale);
+    } else {
+        gxm::sceGxmSetViewport(context, x_offset, x_scale, y_offset, y_scale, z_offset, z_scale);
+    }
 }
 
 /// The drawing state. Display thread only (every entry point below, and
@@ -1938,8 +2100,7 @@ pub fn reserve_vertex_uniforms() -> *mut c_void {
 
 fn reserve_fragment_uniforms() -> *mut c_void {
     let mut buffer = null_mut();
-    stats().fragment_reserves += 1;
-    FRAGMENT_RESERVES.store(FRAGMENT_RESERVES.load(Ordering::Relaxed).wrapping_add(1), Ordering::Relaxed);
+    new_fragment_buffer();
     // Safe: the display thread's context.
     if unsafe { gxm::sceGxmReserveFragmentDefaultUniformBuffer(context(), &mut buffer) } < 0 {
         stats().reserve_failures += 1;
@@ -1947,6 +2108,71 @@ fn reserve_fragment_uniforms() -> *mut c_void {
     }
     buffer
 }
+
+/// A fragment default uniform buffer for `program` in the frame pool, in use
+/// from now on: a later draw of the frame can set it again
+/// (`Draws::draw_known_kind`), which a buffer in GXM's ring is not made for.
+/// Null: no room, or no program set (`REDRAW_SKIP` 2 leaves them out, but a
+/// draw in parts still asks for its later parts' uniforms).
+fn pooled_fragment_uniforms(program: *const gxm::FragmentProgram) -> *mut c_void {
+    if program.is_null() {
+        return null_mut();
+    }
+    // Safe: a program made by the patcher; the display thread's context, the
+    // pool's memory as long as the GPU reads this frame's draws.
+    unsafe {
+        let buffer = frame_pool_alloc(gxm::sceGxmProgramGetDefaultUniformBufferSize(gxm::sceGxmFragmentProgramGetProgram(program)), UNIFORM_ALIGN);
+        if buffer.is_null() || gxm::sceGxmSetFragmentDefaultUniformBuffer(context(), buffer) < 0 {
+            return null_mut();
+        }
+        new_fragment_buffer();
+        buffer
+    }
+}
+
+/// A cache line: what one draw's uniforms share with no other's.
+const UNIFORM_ALIGN: u32 = 32;
+
+/// What `near_pieces` answered for a draw of these index words.
+#[derive(Clone, Copy)]
+struct NearFound {
+    stored: *const [u16],
+    pieces: Option<NearPieces>,
+}
+
+/// The scene's answers of `near_pieces`, by all they depend on: the object
+/// (`RawTransform::same_object`), where the vertices lie, their format, the colour rules,
+/// how the index words are meant, and those. Half the draws of a race frame
+/// of Need for Speed repeat an earlier one's triangles with another texture.
+/// Display thread only.
+static NEAR_FOUND: SingleThreaded<Kept<5, 64, NearFound>> = SingleThreaded::new(Kept::new(NearFound { stored: &[], pieces: None }));
+
+/// How draws of one kind are drawn (`Draws::kind_of`).
+#[derive(Clone, Copy)]
+struct DrawKind {
+    set: RawSetChoice,
+    program: *mut c_void,
+    fragment: *const c_void,
+    uniforms: KindUniforms,
+}
+
+/// The fragment uniforms of a `DrawKind`.
+#[derive(Clone, Copy)]
+enum KindUniforms {
+    /// A frame-read program's, in buffer `reserve` (`KeptReadUniforms`).
+    Kept { reserve: u32, buffer: *const c_void },
+    /// What `textured_fragment_uniforms` is asked with.
+    Textured { tested: bool, mask: bool, flat: bool, alpha_range: [f32; 4], stencil_value: Option<u8> },
+}
+
+/// The scene's kinds of raw draws (`Draws::kind_of`; a race frame of Need for
+/// Speed has 26). Display thread only.
+static KINDS: SingleThreaded<Kept<8, 64, DrawKind>> = SingleThreaded::new(Kept::new(DrawKind {
+    set: RawSetChoice::Sprites,
+    program: null_mut(),
+    fragment: null(),
+    uniforms: KindUniforms::Kept { reserve: 0, buffer: null() },
+}));
 
 /// The program's colour scale and fog colour: rgb the fog colour as the
 /// GE's 8-bit values (0..255, as `GeShade` computes with them), a colour
@@ -1978,6 +2204,13 @@ pub(crate) fn run_triangles(primitive: u16, count: u16) -> u32 {
 /// passes, none draws through what is in front (2026-11-29); GXM's field
 /// wraps at 16.
 pub static CPU_DEPTH_BIAS: AtomicI32 = AtomicI32::new(8);
+/// Draws whose bias is a level's are counted (renderstats `tie_draws=`; the
+/// plain rule worked out a second time for it). Debug `tiestats`.
+pub static TIE_STATS: AtomicBool = AtomicBool::new(false);
+/// The slope factor that goes with those units (core
+/// `frame::cpu_corner_bias`; debug `cpudepthslope`, 0: none, before
+/// 2026-12-17).
+pub static CPU_DEPTH_SLOPE: AtomicI32 = AtomicI32::new(1);
 
 const DEPTH_FUNCTIONS: [u32; 8] = [
     gxm::DEPTH_FUNC_NEVER,
@@ -1990,26 +2223,6 @@ const DEPTH_FUNCTIONS: [u32; 8] = [
     gxm::DEPTH_FUNC_GREATER_EQUAL,
 ];
 
-/// True if a fragment with alpha 0 leaves the target as it was: no depth
-/// (or stencil) write, and blending that weights the source by its alpha
-/// and keeps the destination (factor 1 - source alpha or 1, added; alpha
-/// blends the same way). A test that only rejects alpha 0 then needs no
-/// discard: the fragments it throws away change nothing. Worth it: the
-/// discard program costs the GPU (2026-11-10, MTX race, `ALPHA_SHADER` 0:
-/// ~30 ms per frame with it, ~14-18 without); a discarding draw can't
-/// use the PowerVR GPU's early hidden-surface removal.
-fn alpha_zero_changes_nothing(draw: &Draw) -> bool {
-    let writes_depth = draw.tests & test_flags::DEPTH_TEST != 0 && draw.tests & test_flags::DEPTH_WRITE_DISABLED == 0;
-    let blend = draw.blend;
-    let destination = (blend >> 4) & 0xF;
-    !writes_depth
-        && draw.tests & test_flags::STENCIL_TEST == 0
-        && blend & BLEND_ENABLED != 0
-        && (blend >> 8) & 7 == 0 // add
-        && blend & 0xF == 4 // source alpha
-        && (destination == 5 || destination == 1) // one minus source alpha, one
-}
-
 /// Main memory the second program set takes, made only when a game needs
 /// the PSP-depth programs (`Draws::choose_programs`; memcheck: opt-in).
 #[no_mangle]
@@ -2020,6 +2233,11 @@ pub static nativeres_plan_optin_psp_depth_programs: u32 = sys::pages(core::mem::
 impl Draws {
     fn forget_state(&mut self) {
         self.state = FORGOTTEN;
+        // Safe: display thread only.
+        unsafe {
+            KINDS.get().forget();
+            NEAR_FOUND.get().forget();
+        }
     }
 
     /// Before anything is drawn in a pass: the program set the running game
@@ -2207,10 +2425,10 @@ impl Draws {
 
     /// A draw's depth test and depth writes. Like on the PSP, depth is
     /// written only by draws with the depth test on (clears: "always").
-    fn use_depth(&mut self, vertices: &[FrameVertex], draw: &Draw) {
+    fn use_depth(&mut self, vertices: &[FrameVertex], draw: &Draw, stored: Option<&[u16]>) {
         if draw.tests & test_flags::DEPTH_TEST == 0 || NO_DEPTH.load(Ordering::Relaxed) != 0 {
             self.set_depth(gxm::DEPTH_FUNC_ALWAYS, gxm::DEPTH_WRITE_DISABLED);
-            self.set_depth_bias(0);
+            self.set_depth_bias([0, 0]);
             return;
         }
         let write = draw.tests & test_flags::DEPTH_WRITE_DISABLED == 0;
@@ -2218,18 +2436,24 @@ impl Draws {
             DEPTH_FUNCTIONS[((draw.tests >> test_flags::DEPTH_FUNCTION_SHIFT) & 7) as usize],
             if write { gxm::DEPTH_WRITE_ENABLED } else { gxm::DEPTH_WRITE_DISABLED },
         );
-        // CPU-made corners drawn "or equal" over the GPU's: a few units toward
-        // passing (core `cpu_corner_depth_bias`).
-        self.set_depth_bias(nativeres_core::frame::cpu_corner_depth_bias(draw, vertices, CPU_DEPTH_BIAS.load(Ordering::Relaxed)));
+        // CPU-made corners drawn "or equal" over the GPU's: a few units and
+        // the slope toward passing (core `cpu_corner_bias`); flat ones over
+        // a turned flat one, and that one, by levels (core `tie_levels`).
+        let (units, slope) = (CPU_DEPTH_BIAS.load(Ordering::Relaxed), CPU_DEPTH_SLOPE.load(Ordering::Relaxed));
+        let bias = self.ties.bias(draw, vertices, stored, units, slope);
+        if TIE_STATS.load(Ordering::Relaxed) && bias != nativeres_core::frame::cpu_corner_bias(draw, vertices, units, slope) {
+            stats().tie_draws += 1;
+        }
+        self.set_depth_bias(bias);
     }
 
-    fn set_depth_bias(&mut self, units: i32) {
-        if self.state.depth_bias == Some(units) {
+    fn set_depth_bias(&mut self, bias: [i32; 2]) {
+        if self.state.depth_bias == Some(bias) {
             return;
         }
         // Safe: the display's context.
-        unsafe { gxm::sceGxmSetFrontDepthBias(context(), 0, units) };
-        self.state.depth_bias = Some(units);
+        unsafe { gxm::sceGxmSetFrontDepthBias(context(), bias[0], bias[1]) };
+        self.state.depth_bias = Some(bias);
     }
 
     /// Limits drawing to the PSP scissor rectangle (inclusive PSP pixels).
@@ -2475,7 +2699,7 @@ impl Draws {
         stats.alpha_tested += 1;
         let passes_all = !outside && lo <= 0.0 && hi >= 255.0;
         let rejects_only_zero = !outside && lo == 1.0 && hi >= 255.0; // greater 0, not equal 0
-        if passes_all || (rejects_only_zero && alpha_zero_changes_nothing(draw)) {
+        if passes_all || (rejects_only_zero && zero_alpha::rejecting_zero_changes_nothing(draw)) {
             stats.alpha_test_skipped += 1;
             return None;
         }
@@ -2760,18 +2984,19 @@ impl Draws {
         let program_set = self.state.fragment_program;
         if reuse
             && self.state.read_uniforms.as_ref().is_some_and(|kept| {
-                kept.program == program_set && kept.reserve == FRAGMENT_RESERVES.load(Ordering::Relaxed) && kept.uniforms.same(&list)
+                kept.program == program_set && kept.reserve == FRAGMENT_IN_USE.load(Ordering::Relaxed) && kept.uniforms.same(&list)
             })
         {
             // The buffer in use holds these values for this program.
             stats().fragment_kept += 1;
             return;
         }
-        let buffer = reserve_fragment_uniforms();
+        let pooled = if draw_memo(memos::KINDS) { pooled_fragment_uniforms(program_set) } else { null_mut() };
+        let buffer = if pooled.is_null() { reserve_fragment_uniforms() } else { pooled };
         list.write(buffer);
         // (No buffer: nothing in use holds these values.)
         self.state.read_uniforms =
-            (reuse && !buffer.is_null()).then(|| KeptReadUniforms { program: program_set, reserve: FRAGMENT_RESERVES.load(Ordering::Relaxed), uniforms: list });
+            (reuse && !buffer.is_null()).then(|| KeptReadUniforms { program: program_set, reserve: FRAGMENT_IN_USE.load(Ordering::Relaxed), buffer: pooled, uniforms: list });
     }
 
     /// The 3D program with `transform` (a draw in model space) and
@@ -2820,7 +3045,7 @@ impl Draws {
         }
         let (half_width, half_height) = (self.target_size.0 as f32 / 2.0, self.target_size.1 as f32 / 2.0);
         // Safe: the display's context.
-        unsafe { gxm::sceGxmSetViewport(context(), half_width + self.origin_x as f32, half_width, half_height, -half_height, offset, scale) };
+        unsafe { set_viewport(context(), half_width + self.origin_x as f32, half_width, half_height, -half_height, offset, scale) };
         self.state.raw_viewport = Some([offset, scale]);
     }
 
@@ -2832,7 +3057,7 @@ impl Draws {
         }
         let (half_width, half_height) = (self.target_size.0 as f32 / 2.0, self.target_size.1 as f32 / 2.0);
         // Safe: the display's context.
-        unsafe { gxm::sceGxmSetViewport(context(), half_width + self.origin_x as f32, half_width, half_height, -half_height, 0.5, 0.5) };
+        unsafe { set_viewport(context(), half_width + self.origin_x as f32, half_width, half_height, -half_height, 0.5, 0.5) };
         self.state.raw_viewport = None;
     }
 
@@ -2880,6 +3105,7 @@ impl Draws {
             set_raw_uniforms(buffer, &uniforms, matrix, (transform, camera), uv_scale, &format_uniform, &raw_uv, colors);
             if let Some(skinning) = skinning {
                 set_uniform(buffer, skinning.scale, 4, floats(&colors.scale));
+                set_uniform(buffer, skinning.texgen_v, 4, floats(&colors.texgen_v));
                 if skinning.variant.lights() {
                     if let Some(lights) = raw_light_set(frame, transform) {
                         // The point-light programs read the whole set, the others
@@ -2897,6 +3123,70 @@ impl Draws {
             self.state.uv_scale = uv_scale;
         }
         self.use_raw_viewport(camera);
+    }
+
+    /// The smallest raw program that takes `draw`'s weights and lights, and its
+    /// program for the draw's format (null: no place for it). Remembered from
+    /// the draw before (`memos::PROGRAM`).
+    fn raw_program(&mut self, frame: &Frame, draw: &Draw, colors: Option<&RawColors>) -> (RawVariant, RawColor, *mut c_void) {
+        let transform = frame.raw_transform_of(draw).map(|(transform, _)| transform);
+        let light_set = transform.map_or(0, |transform| transform.light_set);
+        let clips = self.state.clip_slot.is_some_and(|slot| slot != 0);
+        let known = self.state.raw_choice.filter(|known| {
+            known.format == draw.vertex_format && known.raw_colors == draw.raw_colors && known.light_set == light_set && known.clips == clips && !clips
+        });
+        if let Some(known) = known.filter(|_| draw_memo(memos::PROGRAM)) {
+            stats().fixed_color_draws += (known.color != RawColor::Any) as u32;
+            return (known.variant, known.color, known.program);
+        }
+        let weights = if (draw.vertex_format >> 9) & 3 != 0 { ((draw.vertex_format >> 14) & 7) + 1 } else { 0 };
+        let lit_with_lights = !colors.is_some_and(|colors| colors.rules[0] < 2.5);
+        let plain = RAW_PLAIN.load(Ordering::Relaxed) != 0;
+        let variants = RAW_VARIANTS.load(Ordering::Relaxed) != 0;
+        // Texture coordinates from the normal: only its own program has
+        // them (recorded raw only while that exists, `make_arenas`).
+        let normal_texgen = colors.is_some_and(RawColors::texgen_from_normal);
+        let mut variant = if normal_texgen { RawVariant::NormalTexgen } else { raw_variant(weights, lit_with_lights, plain, variants) };
+        // Point lights: only the point-light programs take them (core
+        // `LightingRegisters::raw_ready`: at most four bones; recorded
+        // so only while they exist, `make_arenas`).
+        let point = lit_with_lights
+            && frame.raw_transform_of(draw).and_then(|(transform, _)| raw_light_set(frame, transform)).is_some_and(has_point_lights);
+        if point {
+            variant = variant.point();
+        } else if variant != variant.flat() && RAW_FLAT_LIGHTS.load(Ordering::Relaxed) != 0 {
+            let flat = frame.raw_transform_of(draw).and_then(|(transform, _)| raw_light_set(frame, transform)).is_some_and(flat_lights);
+            if flat && self.programs.raw_set(variant.flat(), RawColor::Any).ready() {
+                variant = variant.flat();
+            }
+        }
+        if !self.programs.raw_set(variant, RawColor::Any).ready() {
+            variant = RawVariant::Full;
+        }
+        // Under a scissor the region clip can't give exactly, the
+        // program with clip distances: the generic one
+        // (nativeres_raw_v.cg SCISSOR_CLIP; `draw_state` bound the
+        // draw's clip slot already). Point lights and texgen from the normal
+        // only their own programs take, which have none: counted.
+        let clips = self.state.clip_slot.is_some_and(|slot| slot != 0);
+        if clips && !variant.point_lights() && !normal_texgen {
+            variant = RawVariant::Full;
+        } else if clips {
+            stats().scissor_clip_missed += 1;
+        }
+        // The program for the draw's colour format, if there is one.
+        let mut color = RawColor::Any;
+        if !clips && variant.fixed_index().is_some() && RAW_FIXED_COLOR.load(Ordering::Relaxed) != 0 {
+            let fixed = RawColor::of_format(draw.vertex_format);
+            if self.programs.raw_set(variant, fixed).ready() {
+                color = fixed;
+            }
+        }
+        stats().fixed_color_draws += (color != RawColor::Any) as u32;
+        let program = self.programs.raw_set(variant, color).program_for(draw.vertex_format) as *mut c_void;
+        // (Not a missing one: the next draw asks again.)
+        self.state.raw_choice = (!program.is_null()).then_some(RawChoice { format: draw.vertex_format, raw_colors: draw.raw_colors, light_set, clips, variant, color, program });
+        (variant, color, program)
     }
 
     /// The raw programs' bones and uSkin (nativeres_raw_v.cg): the programs
@@ -3292,16 +3582,45 @@ impl Draws {
         if self.state.clip_slot.is_some_and(|slot| slot != 0) || self.programs.textured.vertex.is_null() {
             return None;
         }
+        // What an earlier draw of the scene got, its answer kept for the later ones.
+        let again = match (source.stored, frame.raw_transform(draw.transform)) {
+            (Some(stored), Some(object)) if draw_memo(memos::NEAR_AGAIN) && uv_scale == [1.0, 1.0] && draw.flags & draw_flags::RAW_VERTICES != 0 => {
+                let meant = draw.flags & (draw_flags::INDEX_RUNS | draw_flags::RAW_PSP_RAM | draw_flags::RAW_SPRITES) | Frame::stored_strip(draw) as u32;
+                let words = [draw.transform, draw.first_vertex, draw.vertex_format, draw.raw_colors, meant];
+                Some((object.object_hash() ^ nativeres_core::kept::hash([draw.first_vertex, stored.len() as u32]), words, stored, object))
+            }
+            _ => None,
+        };
+        // Safe: display thread only.
+        let found = unsafe { NEAR_FOUND.get() };
         // Worked out ahead (its corners' coordinates times 1).
         if let Some((pieces, counts)) = ahead.and_then(|entry| entry.near.as_ref()).filter(|_| uv_scale == [1.0, 1.0]) {
             stats().near.add(counts);
+            if let Some((hash, words, stored, _)) = again {
+                found.keep(hash, words, NearFound { stored, pieces: *pieces });
+            }
             return *pieces;
+        }
+        if let Some((hash, words, stored, object)) = &again {
+            let same = |kept: &[u32; 5]| {
+                kept[1..] == words[1..] && (kept[0] == words[0] || frame.raw_transform(kept[0]).is_some_and(|kept| kept.same_object(object)))
+            };
+            // Safe: index words of the frame being drawn, or of the memo they
+            // were taken from, as long as this scene.
+            if let Some(known) = found.find_by(*hash, same).filter(|known| core::ptr::eq(known.stored, *stored) || unsafe { &*known.stored } == *stored) {
+                stats().near_again += 1;
+                return known.pieces;
+            }
         }
         let mut counts = near_pieces::Counts::default();
         let start = draw_clock();
         let pieces = near_pieces::find(frame, draw, source.stored, uv_scale, &mut self.near_view, &mut frame_pool_alloc, &mut counts);
         stats().near.add(&counts);
         stats().near_us += draw_clock().wrapping_sub(start);
+        // (Not what had no room: the next one may have.)
+        if let Some((hash, words, stored, _)) = again.filter(|_| counts.missed == 0) {
+            found.keep(hash, words, NearFound { stored, pieces });
+        }
         pieces
     }
 
@@ -3449,6 +3768,20 @@ impl Draws {
                 (indices, index_count) = (list, count);
             }
         }
+        // A draw in the state of an earlier one: drawn as that was.
+        let plain = near.is_none() && grid.is_none() && black.is_none() && lit_tiles.is_none() && !from_target && uv_scale == [1.0, 1.0];
+        let kind = if plain { self.kind_of(frame, draw, opaque_rows, lowest_alpha) } else { None };
+        if let Some((hash, words)) = &kind {
+            // Safe: display thread only.
+            if let Some(known) = unsafe { KINDS.get() }.find(*hash, words).copied() {
+                self.draw_known_kind(frame, draw, &known, texture, palette, indices, index_count);
+                return;
+            }
+        }
+        // What follows asked the draw's own vertices or object: the answer is
+        // no other draw's.
+        let mut by_vertices = false;
+        let alpha_in_vertices = !matches!(VertexFormat(draw.vertex_format).color_format_bits(), 0..=4);
         // The alpha test in the fragment program where the draw has one.
         let programs_ready = self.programs.textured_ready();
         let mut alpha_range = [0.0f32; 4];
@@ -3470,10 +3803,17 @@ impl Draws {
         if tested && matches!(choice, Some(ReadVariant::Fast { way: ReadWay::FixB, .. })) {
             choice = Some(ReadVariant::Generic);
         }
-        // Nor has the one, one, add program (and the PSP-depth set has none).
-        if matches!(choice, Some(ReadVariant::Fast { way: ReadWay::One, .. }))
-            && (tested || crate::shaders::psp_depth() || ONE_PROGRAM.load(Ordering::Relaxed) == 0)
-        {
+        // Nor have the one, one, add and the MAX program (and the PSP-depth
+        // set has neither).
+        let single = match choice {
+            Some(ReadVariant::Fast { way: ReadWay::One, .. }) => Some(&ONE_PROGRAM),
+            Some(ReadVariant::Fast { way: ReadWay::Max, .. }) => {
+                stats().max_draws += 1;
+                Some(&MAX_PROGRAM)
+            }
+            _ => None,
+        };
+        if single.is_some_and(|program| tested || crate::shaders::psp_depth() || program.load(Ordering::Relaxed) == 0) {
             choice = Some(ReadVariant::Generic);
         }
         // An opaque texture and vertices of alpha 255: every fragment has
@@ -3511,6 +3851,7 @@ impl Draws {
             && OPAQUE_SOURCES.load(Ordering::Relaxed) != 0;
         let untest = tested && !masked && alpha_test_lets_255_pass(alpha_range) && OPAQUE_UNTESTED.load(Ordering::Relaxed) != 0;
         if opaque_rows != 0 && (unblend || untest) {
+            by_vertices |= alpha_in_vertices;
             let start = draw_clock();
             // Raw draws: the texture first (a flag for them) so that a draw
             // whose texture isn't opaque reads no vertices from PSP RAM;
@@ -3539,6 +3880,7 @@ impl Draws {
         if tested && !masked && OPAQUE_UNTESTED.load(Ordering::Relaxed) != 0 && LOWEST_UNTESTED.load(Ordering::Relaxed) != 0 {
             let start = draw_clock();
             if let Some(vertex_needed) = alpha_test_passes_from(alpha_range).and_then(|needed| vertex_alpha_needed(lowest_alpha, needed)) {
+                by_vertices |= alpha_in_vertices;
                 if vertices_reach(frame, draw, source, vertex_needed) {
                     tested = false;
                     stats().lowest_untested_draws += 1;
@@ -3593,8 +3935,11 @@ impl Draws {
         // `fog_proven`): the program's twin without the fog step, the same
         // pixels.
         if let Some(twin) = choice.and_then(ReadVariant::fogless_twin) {
-            if draw.flags & (draw_flags::FOG | draw_flags::TEXTURED) == draw_flags::FOG | draw_flags::TEXTURED && fog_proven(frame, draw, source) {
-                choice = Some(twin);
+            if draw.flags & (draw_flags::FOG | draw_flags::TEXTURED) == draw_flags::FOG | draw_flags::TEXTURED {
+                by_vertices = true;
+                if fog_proven(frame, draw, source) {
+                    choice = Some(twin);
+                }
             }
         }
         // Alpha-tested raw sprites added onto a 565 target: flat, so the program that
@@ -3602,14 +3947,26 @@ impl Draws {
         if tested
             && snap.is_none()
             && programs_ready
-            && draw.flags & (draw_flags::RAW_VERTICES | draw_flags::RAW_SPRITES | draw_flags::DOUBLE_COLOR) == draw_flags::RAW_VERTICES | draw_flags::RAW_SPRITES
             && SPRITE_PROGRAM.load(Ordering::Relaxed) != 0
             && !crate::shaders::psp_depth()
         {
-            if let Some(sprites) = choice.and_then(ReadVariant::for_sprites) {
+            if let Some(sprites) = choice.and_then(|variant| nativeres_core::frame::sprite_program(draw.flags, variant)) {
                 if self.programs.factor_sprites.ready() && self.programs.read_program(true, tested, sprites).is_some() {
                     choice = Some(sprites);
                     stats().sprite_add_draws += 1;
+                }
+            }
+        }
+        // A light laid over the picture: white of one alpha times an opaque
+        // texture, added with dither (`ReadWay::AddWhite`).
+        let mut read_fog = fog_and_scale(draw);
+        if !tested && snap.is_none() && programs_ready && opaque_rows == ALL_ROWS_OPAQUE && !crate::shaders::psp_depth() {
+            if let Some((white, alpha)) = choice.and_then(ReadVariant::for_white_add).zip(white_of_one_alpha(frame, draw)) {
+                if self.programs.read_program(true, false, white).is_some() {
+                    choice = Some(white);
+                    let [factor, offset] = nativeres_core::frame::add_white_uniform(alpha);
+                    read_fog = [factor, offset, 0.0, 0.0];
+                    stats().add_white_draws += 1;
                 }
             }
         }
@@ -3972,53 +4329,15 @@ impl Draws {
                 n if n <= frame.raw_colors_count => frame.raw_colors.get(n as usize - 1),
                 _ => None,
             };
+            let mut raw_program = None;
             // The smallest raw program that takes the draw's weights and lights.
             let set = if sprites {
                 if read && matches!(read_variant, ReadVariant::Fast { way: ReadWay::SpriteAdd, .. }) { RawSetChoice::FactorSprites } else { RawSetChoice::Sprites }
             } else {
-                let weights = if (draw.vertex_format >> 9) & 3 != 0 { ((draw.vertex_format >> 14) & 7) + 1 } else { 0 };
-                let lit_with_lights = !colors.is_some_and(|colors| colors.rules[0] < 2.5);
-                let plain = RAW_PLAIN.load(Ordering::Relaxed) != 0;
-                let variants = RAW_VARIANTS.load(Ordering::Relaxed) != 0;
-                let mut variant = raw_variant(weights, lit_with_lights, plain, variants);
-                // Point lights: only the point-light programs take them (core
-                // `LightingRegisters::raw_ready`: at most four bones; recorded
-                // so only while they exist, `make_arenas`).
-                let point = lit_with_lights
-                    && frame.raw_transform_of(draw).and_then(|(transform, _)| raw_light_set(frame, transform)).is_some_and(has_point_lights);
-                if point {
-                    variant = variant.point();
-                } else if variant != variant.flat() && RAW_FLAT_LIGHTS.load(Ordering::Relaxed) != 0 {
-                    let flat = frame.raw_transform_of(draw).and_then(|(transform, _)| raw_light_set(frame, transform)).is_some_and(flat_lights);
-                    if flat && self.programs.raw_set(variant.flat(), RawColor::Any).ready() {
-                        variant = variant.flat();
-                    }
-                }
-                if !self.programs.raw_set(variant, RawColor::Any).ready() {
-                    variant = RawVariant::Full;
-                }
-                // Under a scissor the region clip can't give exactly, the
-                // program with clip distances: the generic one
-                // (nativeres_raw_v.cg SCISSOR_CLIP; `draw_state` bound the
-                // draw's clip slot already). Point lights only the point-light
-                // programs take, which have none: counted.
-                let clips = self.state.clip_slot.is_some_and(|slot| slot != 0);
-                if clips && !variant.point_lights() {
-                    variant = RawVariant::Full;
-                } else if clips {
-                    stats().scissor_clip_missed += 1;
-                }
-                // The program for the draw's colour format, if there is one.
-                let mut color = RawColor::Any;
-                if !clips && variant != RawVariant::Full && !variant.point_lights() && RAW_FIXED_COLOR.load(Ordering::Relaxed) != 0 {
-                    let fixed = RawColor::of_format(draw.vertex_format);
-                    if self.programs.raw_set(variant, fixed).ready() {
-                        color = fixed;
-                        stats().fixed_color_draws += 1;
-                    }
-                }
+                let (variant, color, program) = self.raw_program(frame, draw, colors);
+                raw_program = Some(program);
                 match variant {
-                    RawVariant::Plain | RawVariant::Plain4 => stats().plain_draws += 1,
+                    RawVariant::Plain | RawVariant::Plain4 | RawVariant::NormalTexgen => stats().plain_draws += 1,
                     RawVariant::Lit1 | RawVariant::Lit4 => stats().lit_variant_draws += 1,
                     RawVariant::Lit1Flat | RawVariant::Lit4Flat => {
                         stats().lit_variant_draws += 1;
@@ -4035,7 +4354,7 @@ impl Draws {
             let program = match set {
                 RawSetChoice::Sprites => self.programs.sprites.program_for(draw.vertex_format),
                 RawSetChoice::FactorSprites => self.programs.factor_sprites.program_for(draw.vertex_format),
-                RawSetChoice::Raw(variant, color) => self.programs.raw_set(variant, color).program_for(draw.vertex_format),
+                RawSetChoice::Raw(..) => raw_program.unwrap_or(null_mut()),
             };
             let in_psp_ram = draw.flags & draw_flags::RAW_PSP_RAM != 0;
             let (Some(blocks), Some(colors)) = (frame.raw_transform_of(draw), colors) else {
@@ -4084,12 +4403,25 @@ impl Draws {
                     if snap_first.is_some() {
                         self.slope_uniform = snap_first;
                     }
-                    self.read_fragment_uniforms(frame, draw, read_variant, tested, Some((fog_and_scale(draw), read_alpha_range)), read_stencil, ge_size);
+                    self.read_fragment_uniforms(frame, draw, read_variant, tested, Some((read_fog, read_alpha_range)), read_stencil, ge_size);
                 } else {
                     if snap_first.is_some() {
                         self.slope_uniform = snap_first;
                     }
                     self.textured_fragment_uniforms(tested, mask_program, flat, const_tint, fog_and_scale(draw), alpha_range, draw.blend, stencil_value, ge_size, ge_target_read);
+                }
+                if let Some((hash, words)) = kind.filter(|_| !by_vertices && !sprites && ge_size.is_none() && const_tint.is_none() && !slope_levels) {
+                    let uniforms = if !read {
+                        Some(KindUniforms::Textured { tested, mask: mask_program, flat, alpha_range, stencil_value })
+                    } else {
+                        let in_use = FRAGMENT_IN_USE.load(Ordering::Relaxed);
+                        let kept = self.state.read_uniforms.as_ref().filter(|kept| kept.reserve == in_use && !kept.buffer.is_null());
+                        kept.map(|kept| KindUniforms::Kept { reserve: kept.reserve, buffer: kept.buffer })
+                    };
+                    if let Some(uniforms) = uniforms {
+                        // Safe: display thread only.
+                        unsafe { KINDS.get() }.keep(hash, words, DrawKind { set, program, fragment, uniforms });
+                    }
                 }
             }
         } else if !fragment.is_null() {
@@ -4155,7 +4487,7 @@ impl Draws {
                     if snap_first.is_some() {
                         self.slope_uniform = snap_first;
                     }
-                    self.read_fragment_uniforms(frame, draw, read_variant, tested, Some((fog_and_scale(draw), read_alpha_range)), read_stencil, ge_size);
+                    self.read_fragment_uniforms(frame, draw, read_variant, tested, Some((read_fog, read_alpha_range)), read_stencil, ge_size);
                 } else {
                     if snap_first.is_some() {
                         self.slope_uniform = snap_first;
@@ -4173,7 +4505,6 @@ impl Draws {
 
         // Filter and wrap mode are per draw on the PSP, so set them on a copy.
         if !skip(4) {
-            let mut gxm_texture = texture.gxm;
             // GE_FILTER programs filter themselves from point samples; their
             // GE_WIDE siblings from the texture unit's 16-bit lerps, their
             // GE_GATHER siblings from the four texels of its footprint, as
@@ -4188,44 +4519,7 @@ impl Draws {
             if wide_texture && !wide_filter && linear {
                 stats().ge_wide_inexact += 1;
             }
-            let filter = if linear { gxm::TEXTURE_FILTER_LINEAR } else { gxm::TEXTURE_FILTER_POINT };
-            let address = |clamp: u32| if draw.flags & clamp != 0 { gxm::TEXTURE_ADDR_CLAMP } else { gxm::TEXTURE_ADDR_REPEAT };
-            // Safe: our copy of the texture state.
-            unsafe {
-                gxm::sceGxmTextureSetMinFilter(&mut gxm_texture, filter);
-                gxm::sceGxmTextureSetMagFilter(&mut gxm_texture, filter);
-                gxm::sceGxmTextureSetUAddrMode(&mut gxm_texture, address(draw_flags::CLAMP_U));
-                gxm::sceGxmTextureSetVAddrMode(&mut gxm_texture, address(draw_flags::CLAMP_V));
-                // Mip levels (menu "NativeRes Distant Textures"): the GPU picks
-                // the level; blended between two with the GE's "mip linear"
-                // filters; the bias from the capture (lod bias field 31 + 8 x
-                // levels, measured with `draw_mip_test`). Textures without
-                // levels have a mip count of 0.
-                if draw.flags & draw_flags::MIPS != 0 && gxm::sceGxmTextureGetMipmapCount(&gxm_texture) > 1 {
-                    let mip_filter = if draw.flags & draw_flags::MIP_LINEAR != 0 {
-                        gxm::TEXTURE_MIP_FILTER_ENABLED
-                    } else {
-                        gxm::TEXTURE_MIP_FILTER_DISABLED
-                    };
-                    gxm::sceGxmTextureSetMipFilter(&mut gxm_texture, mip_filter);
-                    if draw.flags & draw_flags::MIP_SLOPE != 0 {
-                        // Slope mode: the SLOPE_LOD program names the level
-                        // (no bias: its bits hold the slope base); without
-                        // one, level 0 only.
-                        gxm::sceGxmTextureSetLodBias(&mut gxm_texture, 31);
-                        if !slope_levels {
-                            gxm::sceGxmTextureSetMipmapCount(&mut gxm_texture, 1);
-                        }
-                    } else {
-                        let bias = 31 + ((draw.flags & draw_flags::MIP_BIAS_MASK) >> draw_flags::MIP_BIAS_SHIFT) as u8 as i8 as i32;
-                        gxm::sceGxmTextureSetLodBias(&mut gxm_texture, bias.clamp(0, 63) as u32);
-                    }
-                }
-                if !palette.is_null() {
-                    gxm::sceGxmTextureSetPalette(&mut gxm_texture, palette);
-                }
-            }
-            self.use_texture(&gxm_texture);
+            self.use_draw_texture(draw, texture, palette, linear, slope_levels);
         }
 
         if checks && !check_region.is_null() && check_stride != 0 {
@@ -4282,7 +4576,7 @@ impl Draws {
                     if first != 0 {
                         self.slope_uniform = Some((parameter, snap_size(size, offset)));
                         if read {
-                            self.read_fragment_uniforms(frame, draw, read_variant, tested, Some((fog_and_scale(draw), read_alpha_range)), read_stencil, ge_size);
+                            self.read_fragment_uniforms(frame, draw, read_variant, tested, Some((read_fog, read_alpha_range)), read_stencil, ge_size);
                         } else {
                             self.textured_fragment_uniforms(tested, mask_program, flat, const_tint, fog_and_scale(draw), alpha_range, draw.blend, stencil_value, ge_size, ge_target_read);
                         }
@@ -4300,7 +4594,7 @@ impl Draws {
                 _ => false,
             };
             if index_count != 0 && !in_tiles {
-                note_draw_result(gxm::sceGxmDraw(context(), primitive, gxm::INDEX_FORMAT_U16, indices as *const c_void, index_count));
+                issue_draw(primitive, indices, index_count, draw, out as *const c_void);
             }
             nativeres_core::debug_hooks::call(nativeres_core::debug_hooks::Point::Draw, indices as u32, index_count | primitive);
             if let Some(near) = near.filter(|near| near.corner_count != 0) {
@@ -4312,7 +4606,7 @@ impl Draws {
                 self.set_textured_depth_far(draw);
                 self.slope_uniform = slope_uniform;
                 if read {
-                    self.read_fragment_uniforms(frame, draw, read_variant, tested, Some((fog_and_scale(draw), read_alpha_range)), read_stencil, ge_size);
+                    self.read_fragment_uniforms(frame, draw, read_variant, tested, Some((read_fog, read_alpha_range)), read_stencil, ge_size);
                 } else {
                     self.textured_fragment_uniforms(tested, mask_program, flat, const_tint, fog_and_scale(draw), alpha_range, draw.blend, stencil_value, ge_size, ge_target_read);
                 }
@@ -4324,6 +4618,152 @@ impl Draws {
                 gxm::sceGxmDraw(context(), primitive, gxm::INDEX_FORMAT_U16, indices as *const c_void, index_count);
             }
         }
+    }
+
+    /// Puts `texture` on unit 0 with `draw`'s filter (`linear`), wrap mode, mip
+    /// levels (`slope_levels`: the program names the level) and `palette`.
+    fn use_draw_texture(&mut self, draw: &Draw, texture: &TextureObject, palette: *const c_void, linear: bool, slope_levels: bool) {
+        let mut gxm_texture = texture.gxm;
+        const KEPT_FLAGS: u32 =
+            draw_flags::CLAMP_U | draw_flags::CLAMP_V | draw_flags::MIPS | draw_flags::MIP_LINEAR | draw_flags::MIP_SLOPE | draw_flags::MIP_BIAS_MASK;
+        let key = TextureKey { words: gxm_texture.control_words, palette: palette as usize, flags: draw.flags & KEPT_FLAGS, sampling: linear as u32 | (slope_levels as u32) << 1 };
+        // Safe: display thread only.
+        let kept = &mut unsafe { KEPT_TEXTURES.get() }[draw.texture as usize % TEXTURE_WORDS];
+        if draw_memo(memos::TEXTURE) && kept.key.same(&key) {
+            gxm_texture = kept.texture;
+        } else {
+            let filter = if linear { gxm::TEXTURE_FILTER_LINEAR } else { gxm::TEXTURE_FILTER_POINT };
+            let address = |clamp: u32| if draw.flags & clamp != 0 { gxm::TEXTURE_ADDR_CLAMP } else { gxm::TEXTURE_ADDR_REPEAT };
+            // Safe: our copy of the texture state.
+            unsafe {
+                gxm::sceGxmTextureSetMinFilter(&mut gxm_texture, filter);
+                gxm::sceGxmTextureSetMagFilter(&mut gxm_texture, filter);
+                gxm::sceGxmTextureSetUAddrMode(&mut gxm_texture, address(draw_flags::CLAMP_U));
+                gxm::sceGxmTextureSetVAddrMode(&mut gxm_texture, address(draw_flags::CLAMP_V));
+                // Mip levels (menu "NativeRes Distant Textures"): the GPU picks
+                // the level; blended between two with the GE's "mip linear"
+                // filters; the bias from the capture (lod bias field 31 + 8 x
+                // levels, measured with `draw_mip_test`). Textures without
+                // levels have a mip count of 0.
+                if draw.flags & draw_flags::MIPS != 0 && gxm::sceGxmTextureGetMipmapCount(&gxm_texture) > 1 {
+                    let mip_filter = if draw.flags & draw_flags::MIP_LINEAR != 0 {
+                        gxm::TEXTURE_MIP_FILTER_ENABLED
+                    } else {
+                        gxm::TEXTURE_MIP_FILTER_DISABLED
+                    };
+                    gxm::sceGxmTextureSetMipFilter(&mut gxm_texture, mip_filter);
+                    if draw.flags & draw_flags::MIP_SLOPE != 0 {
+                        // Slope mode: the SLOPE_LOD program names the level
+                        // (no bias: its bits hold the slope base); without
+                        // one, level 0 only.
+                        gxm::sceGxmTextureSetLodBias(&mut gxm_texture, 31);
+                        if !slope_levels {
+                            gxm::sceGxmTextureSetMipmapCount(&mut gxm_texture, 1);
+                        }
+                    } else {
+                        let bias = 31 + ((draw.flags & draw_flags::MIP_BIAS_MASK) >> draw_flags::MIP_BIAS_SHIFT) as u8 as i8 as i32;
+                        gxm::sceGxmTextureSetLodBias(&mut gxm_texture, bias.clamp(0, 63) as u32);
+                    }
+                }
+                if !palette.is_null() {
+                    gxm::sceGxmTextureSetPalette(&mut gxm_texture, palette);
+                }
+            }
+            *kept = KeptTexture { key, texture: gxm_texture };
+        }
+        self.use_texture(&gxm_texture);
+    }
+
+    /// What decides how a raw draw on its own vertices is drawn, apart from its
+    /// object, texture and triangles (`KINDS`): all that `draw_textured` asks
+    /// from the alpha test to the fragment uniforms, where it asks no vertices.
+    /// None: it asks more for this one (a separate program for its region clip,
+    /// the texture's size or level), or something is measured.
+    #[inline(always)]
+    fn kind_of(&self, frame: &Frame, draw: &Draw, opaque_rows: u16, lowest_alpha: u8) -> Option<(u32, [u32; 8])> {
+        // What only the indices, the culling and the texture's words depend on.
+        const FREE: u32 = draw_flags::INDEX_RUNS
+            | draw_flags::CULL
+            | draw_flags::CULL_CCW
+            | draw_flags::RAW_PSP_RAM
+            | draw_flags::CLAMP_U
+            | draw_flags::CLAMP_V
+            | draw_flags::MIPS
+            | draw_flags::MIP_LINEAR
+            | draw_flags::MIP_BIAS_MASK;
+        let flags = draw.flags;
+        if !draw_memo(memos::KINDS)
+            || flags & (draw_flags::RAW_VERTICES | draw_flags::RAW_SPRITES | draw_flags::MIP_SLOPE) != draw_flags::RAW_VERTICES
+            || self.state.clip_slot != Some(0)
+            || crate::shaders::psp_depth()
+            || REDRAW_SKIP.load(Ordering::Relaxed) & 2 != 0
+            || (DRAW_CHECKS.load(Ordering::Relaxed) | DRAW_REPEAT.load(Ordering::Relaxed)) != 0
+        {
+            return None;
+        }
+        let light_set = frame.raw_transform(draw.transform)?.light_set;
+        let words = [
+            flags & !FREE,
+            draw.blend,
+            draw.tests,
+            if flags & draw_flags::FOG != 0 { draw.fog_color } else { 0 },
+            draw.vertex_format,
+            draw.raw_colors,
+            light_set as u32 | (opaque_rows as u32) << 16,
+            lowest_alpha as u32 | ((draw.framebuffer == shown_framebuffer_of(frame)) as u32) << 8,
+        ];
+        Some((nativeres_core::kept::hash(words), words))
+    }
+
+    /// The rest of `draw_textured` for a draw of a `kind` seen before.
+    #[inline(never)]
+    #[allow(clippy::too_many_arguments)]
+    fn draw_known_kind(&mut self, frame: &Frame, draw: &Draw, kind: &DrawKind, texture: &TextureObject, palette: *const c_void, indices: *const u16, index_count: u32) {
+        let (Some(blocks), Some(colors)) = (frame.raw_transform_of(draw), frame.raw_colors_of(draw)) else {
+            return; // can't happen (as in `draw_textured`)
+        };
+        let vertices = if draw.flags & draw_flags::RAW_PSP_RAM != 0 {
+            let Some((place, ..)) = arenas::psp_ram_for_gpu(draw.first_vertex) else { return };
+            place as *const c_void
+        } else {
+            let (raw_vertices, length) = raw_vertices_of(frame);
+            if raw_vertices.is_null() || draw.first_vertex >= length {
+                return;
+            }
+            // Safe: inside the raw arena.
+            unsafe { raw_vertices.add(draw.first_vertex as usize) as *const c_void }
+        };
+        self.use_raw_transform(frame, draw, kind.set, kind.program, blocks, colors, [1.0, 1.0], kind.fragment);
+        match kind.uniforms {
+            KindUniforms::Kept { reserve, buffer } => {
+                if FRAGMENT_IN_USE.load(Ordering::Relaxed) != reserve {
+                    // Safe: in the frame pool, filled for this program.
+                    unsafe { gxm::sceGxmSetFragmentDefaultUniformBuffer(context(), buffer) };
+                    FRAGMENT_IN_USE.store(reserve, Ordering::Relaxed);
+                }
+                self.state.tint = None; // the cached default buffer is no longer the one in use
+            }
+            KindUniforms::Textured { tested, mask, flat, alpha_range, stencil_value } => {
+                self.textured_fragment_uniforms(tested, mask, flat, None, fog_and_scale(draw), alpha_range, draw.blend, stencil_value, None, false);
+            }
+        }
+        if !skip(4) {
+            self.use_draw_texture(draw, texture, palette, draw.flags & draw_flags::LINEAR_FILTER != 0 || smooth_textures(), false);
+        }
+        stats().kind_draws += 1;
+        if skip(1) {
+            return;
+        }
+        let primitive = self.index_primitive;
+        // Safe: the vertices and indices the draw was recorded with, for the
+        // programs set above.
+        unsafe {
+            gxm::sceGxmSetVertexStream(context(), 0, vertices);
+            if index_count != 0 {
+                issue_draw(primitive, indices, index_count, draw, vertices);
+            }
+        }
+        nativeres_core::debug_hooks::call(nativeres_core::debug_hooks::Point::Draw, indices as u32, index_count | primitive);
     }
 
     /// The add of a glow buffer (its state set) over the screen: where the
@@ -4533,6 +4973,40 @@ impl Draws {
         }
     }
 
+    /// Writes depth `depth` (0..1) into the tiles `tiles` of the screen's
+    /// target, whatever is there; no colour. False: the frame pool is full.
+    fn fill_depth(&mut self, tiles: &TileRect, depth: f32) -> bool {
+        const TILE: usize = nativeres_core::scissor::TILE as usize;
+        let [left, top, right, bottom] =
+            [tiles.x * TILE, tiles.y * TILE, (tiles.x + tiles.width) * TILE, (tiles.y + tiles.height) * TILE];
+        let vertices = frame_pool_alloc(4 * core::mem::size_of::<basic_programs::ColorVertex>() as u32, 16) as *mut [basic_programs::ColorVertex; 4];
+        let indices = frame_pool_alloc(4 * core::mem::size_of::<u16>() as u32, 16) as *mut [u16; 4];
+        let Some(basic) = basic_programs::get().filter(|_| !vertices.is_null() && !indices.is_null()) else {
+            return false;
+        };
+        // As `draw_depth_only` makes a draw's.
+        let z = gpu_depth(if crate::shaders::psp_depth() { floored_depth(depth) } else { depth });
+        let corner = |x: usize, y: usize| basic_programs::ColorVertex { x: x as f32, y: y as f32, z, color: 0 };
+        self.set_depth(gxm::DEPTH_FUNC_ALWAYS, gxm::DEPTH_WRITE_ENABLED);
+        self.set_depth_bias([0, 0]);
+        self.set_cull(gxm::CULL_NONE);
+        self.use_default_viewport();
+        self.use_programs(basic.color_vertex, basic.color_wvp, basic_programs::ORTHO.as_ptr(), basic.color_fragment);
+        // Safe: room from the pool for both; the display's context, inside the
+        // scene, the programs set.
+        unsafe {
+            vertices.write([corner(left, top), corner(right, top), corner(left, bottom), corner(right, bottom)]);
+            indices.write([0, 1, 2, 3]);
+            gxm::sceGxmSetRegionClip(context(), gxm::REGION_CLIP_OUTSIDE, left as u32, top as u32, right as u32 - 1, bottom as u32 - 1);
+            gxm::sceGxmSetFrontFragmentProgramEnable(context(), gxm::FRAGMENT_PROGRAM_DISABLED);
+            gxm::sceGxmSetVertexStream(context(), 0, vertices as *const c_void);
+            note_draw_result(gxm::sceGxmDraw(context(), gxm::PRIMITIVE_TRIANGLE_STRIP, gxm::INDEX_FORMAT_U16, indices as *const c_void, 4));
+            gxm::sceGxmSetFrontFragmentProgramEnable(context(), gxm::FRAGMENT_PROGRAM_ENABLED);
+        }
+        self.state.scissor = None; // the next draw sets its own
+        true
+    }
+
     /// The GPU-readable block of the GPU tests (index, mip): 1 MiB
     /// phycont, non-cached (no stale CPU cache lines for the GPU), made at
     /// the first test and kept. Null if there is no memory.
@@ -4562,6 +5036,23 @@ impl Draws {
             }
         }
         self.test_block
+    }
+
+    /// The GPU tests asked for (debug `indextest`, `miptest`, `shadetest`, `depthtest`).
+    fn run_gpu_tests(&mut self) {
+        let due = |frames: &AtomicI32| frames.load(Ordering::Relaxed) > 0 && frames.fetch_sub(1, Ordering::Relaxed) > 0;
+        if due(&INDEX_TEST_FRAMES) {
+            self.draw_index_test();
+        }
+        if due(&MIP_TEST_FRAMES) {
+            self.draw_mip_test();
+        }
+        if due(&SHADE_TEST_FRAMES) {
+            self.draw_shade_test();
+        }
+        if due(&DEPTH_ONLY_TEST_FRAMES) {
+            self.draw_depth_only_test();
+        }
     }
 
     /// Are 16-bit index values from 64000 on
@@ -4803,6 +5294,11 @@ impl Draws {
                     for parameter in &generic.dither {
                         set_uniform(buffer, *parameter, 4, [0.0f32; 4].as_ptr());
                     }
+                    // No stencil state: everything passes, the alpha as blended
+                    // (left unset, what the buffer held before decided).
+                    for (parameter, values) in generic.stencil.iter().zip(&blend::stencil_uniforms(None)) {
+                        set_uniform(buffer, *parameter, 4, values.as_ptr());
+                    }
                     set_uniform(buffer, read.blend_fix, 4, [1.0f32, 0.0, 0.0, 0.0].as_ptr());
                 }
                 self.state.tint = None; // the cached default buffer is no longer the one in use
@@ -5000,10 +5496,11 @@ struct RawSkinning {
     lights: *const ProgramParameter,
     skin: *const ProgramParameter,
     bones: *const ProgramParameter,
+    texgen_v: *const ProgramParameter,
 }
 
 fn raw_skinning(set: &crate::programs::RawSet) -> RawSkinning {
-    RawSkinning { variant: set.variant, scale: set.scale, lights: set.lights, skin: set.skin, bones: set.bones }
+    RawSkinning { variant: set.variant, scale: set.scale, lights: set.lights, skin: set.skin, bones: set.bones, texgen_v: set.texgen_v }
 }
 
 /// The uniforms all raw programs (and the sprite program) share.
@@ -5276,6 +5773,12 @@ fn keep_filter_inside_sprites(vertices: &mut [FrameVertex], texture: &gxm::Textu
 // targets.rs, unswizzle.rs, benches.rs), all on the display thread
 // ------------------------------------------------------------------------
 
+/// A frame's drawing begins: no flat draw of it has a depth bias level yet
+/// (core `tie_levels`).
+pub fn begin_frame_ties() {
+    draws().ties.clear();
+}
+
 /// A scene began (other code drew in between): the GXM state is unknown.
 pub fn forget_gxm_state() {
     draws().forget_state();
@@ -5295,11 +5798,12 @@ pub fn set_keep_target_alpha(keep: bool) {
 }
 
 /// A draw's scissor, depth test and culling; `vertices`: its frame's
-/// (`Frame::vertices`, for the depth bias; empty: corners not known).
-pub fn draw_state(vertices: &[FrameVertex], draw: &Draw) {
+/// (`Frame::vertices`, for the depth bias; empty: corners not known),
+/// `indices`: the draw's.
+pub fn draw_state(vertices: &[FrameVertex], draw: &Draw, indices: DrawIndices) {
     let draws = draws();
     draws.set_scissor(draw);
-    draws.use_depth(vertices, draw);
+    draws.use_depth(vertices, draw, indices.stored);
     draws.use_cull(draw);
     nativeres_core::debug_hooks::call(nativeres_core::debug_hooks::Point::DepthState, draw as *const Draw as u32, 0);
 }
@@ -5339,25 +5843,19 @@ pub fn draw_depth_only(frame: &Frame, draw: &Draw, indices: DrawIndices) {
     draws().draw_depth_only(frame, draw, indices);
 }
 
-/// After a frame's draws: the GPU tests (index, mip) and the
-/// alpha log.
+/// Writes depth `depth` into the tiles `tiles` of the screen's target, before
+/// a draw's `draw_state` (core `covered_tiles`). Inside its scene. False: no
+/// room, nothing written.
+pub fn fill_depth(tiles: &TileRect, depth: f32) -> bool {
+    draws().fill_depth(tiles, depth)
+}
+
+/// After a frame's draws: the GPU tests (index, mip, shade, depth only;
+/// profiling builds only, they are ~6 KiB) and the alpha log.
 pub fn draw_tests() {
     let draws = draws();
-    if INDEX_TEST_FRAMES.load(Ordering::Relaxed) > 0 {
-        INDEX_TEST_FRAMES.fetch_sub(1, Ordering::Relaxed);
-        draws.draw_index_test();
-    }
-    if MIP_TEST_FRAMES.load(Ordering::Relaxed) > 0 {
-        MIP_TEST_FRAMES.fetch_sub(1, Ordering::Relaxed);
-        draws.draw_mip_test();
-    }
-    if SHADE_TEST_FRAMES.load(Ordering::Relaxed) > 0 {
-        SHADE_TEST_FRAMES.fetch_sub(1, Ordering::Relaxed);
-        draws.draw_shade_test();
-    }
-    if DEPTH_ONLY_TEST_FRAMES.load(Ordering::Relaxed) > 0 {
-        DEPTH_ONLY_TEST_FRAMES.fetch_sub(1, Ordering::Relaxed);
-        draws.draw_depth_only_test();
+    if nativeres_core::bench::INSTRUMENTED {
+        draws.run_gpu_tests();
     }
     if ALPHA_LOG.load(Ordering::Relaxed) != 0 {
         draws.write_alpha_log();
@@ -5370,7 +5868,7 @@ pub fn draw_tests() {
 pub fn end_draws() {
     let draws = draws();
     draws.use_default_viewport();
-    draws.set_depth_bias(0);
+    draws.set_depth_bias([0, 0]);
     draws.clip_none();
     // Safe: display thread only.
     let ring = unsafe { CLIP_RING.get() };
@@ -5446,6 +5944,9 @@ pub fn make_arenas(phycont: bool) {
             let point = draws.programs.raw_set(RawVariant::Lit1Point, RawColor::Any).ready()
                 && draws.programs.raw_set(RawVariant::Lit4Point, RawColor::Any).ready();
             nativeres_core::lighting::POINT_LIGHTS_GPU.store(point, Ordering::Relaxed);
+            // Texgen from the normal the same (its program writes no PSP depth).
+            let normal_texgen = !crate::shaders::psp_depth() && draws.programs.raw_set(RawVariant::NormalTexgen, RawColor::Any).ready();
+            nativeres_core::transform::RAW_TEXGEN_NORMAL.store(normal_texgen, Ordering::Relaxed);
             crate::capture::set_zero_copy(arenas::map_psp_ram_for_gpu() as u32);
             // The index memo's corners, read in place (`index_memo`).
             crate::capture::map_index_memo_for_gpu_when(true);

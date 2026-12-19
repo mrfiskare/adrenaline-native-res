@@ -15,7 +15,8 @@
 //! - the 3D program (nativeres_3d_v.cg): the same outputs for vertices in
 //!   model space (the GPU transform and lighting);
 //! - the raw programs (nativeres_raw_v.cg and its variants _raw_plain_v,
-//!   _raw_lit1_v, _raw_lit4_v, _raw_lit1flat_v, _raw_lit4flat_v, _raw_lit1point_v, _raw_lit4point_v): raw PSP vertices, one patched program per
+//!   _raw_lit1_v, _raw_lit4_v, _raw_lit1flat_v, _raw_lit4flat_v, _raw_lit1point_v, _raw_lit4point_v,
+//!   _raw_normaltexgen_v): raw PSP vertices, one patched program per
 //!   PSP vertex format;
 //! - the raw sprite programs (nativeres_raw_sprite_v.cg);
 //! - blend programs: GXM bakes blending into the fragment program, so every
@@ -380,6 +381,11 @@ pub enum RawVariant {
     /// colour only, no fixed-colour programs: few vertices, little memory).
     Lit1Point,
     Lit4Point,
+    /// `Plain` with texture coordinates from the vertex's normal (core
+    /// `RawColors::texgen_from_normal`; nativeres_raw_normaltexgen_v.cg:
+    /// uTexgenV, aNormal instead of aTexcoord; generic colour only, no
+    /// PSP-depth twin).
+    NormalTexgen,
 }
 
 impl RawVariant {
@@ -388,13 +394,13 @@ impl RawVariant {
         match self {
             RawVariant::Full => 8,
             RawVariant::Plain4 | RawVariant::Lit4 | RawVariant::Lit4Flat | RawVariant::Lit4Point => 4,
-            RawVariant::Plain | RawVariant::Lit1 | RawVariant::Lit1Flat | RawVariant::Lit1Point => 1,
+            RawVariant::Plain | RawVariant::Lit1 | RawVariant::Lit1Flat | RawVariant::Lit1Point | RawVariant::NormalTexgen => 1,
         }
     }
 
     /// Whether the program lights with directional lights (uLights, aNormal).
     pub fn lights(self) -> bool {
-        !matches!(self, RawVariant::Plain | RawVariant::Plain4)
+        !matches!(self, RawVariant::Plain | RawVariant::Plain4 | RawVariant::NormalTexgen)
     }
 
     /// Whether the program takes only draws lit with directional lights
@@ -415,14 +421,15 @@ impl RawVariant {
             RawVariant::Lit4Flat => " (flat lights, four bones)",
             RawVariant::Lit1Point => " (point lights, one bone)",
             RawVariant::Lit4Point => " (point lights, four bones)",
+            RawVariant::NormalTexgen => " (normal texgen)",
         }
     }
 
     /// The place among the variants with fixed-colour programs
-    /// (`fixed_raw_sets`); None for the full program.
-    fn fixed_index(self) -> Option<usize> {
+    /// (`fixed_raw_sets`); None for those with the generic colour only.
+    pub fn fixed_index(self) -> Option<usize> {
         match self {
-            RawVariant::Full | RawVariant::Lit1Point | RawVariant::Lit4Point => None,
+            RawVariant::Full | RawVariant::Lit1Point | RawVariant::Lit4Point | RawVariant::NormalTexgen => None,
             RawVariant::Plain => Some(0),
             RawVariant::Plain4 => Some(1),
             RawVariant::Lit1 => Some(2),
@@ -543,6 +550,7 @@ fn raw_gxp(variant: RawVariant, color: RawColor) -> *const gxm::Program {
         (Full, _) => gxp(&shaders::nativeres_raw_v),
         (Lit1Point, _) => gxp(&shaders::nativeres_raw_lit1point_v),
         (Lit4Point, _) => gxp(&shaders::nativeres_raw_lit4point_v),
+        (NormalTexgen, _) => gxp(&shaders::nativeres_raw_normaltexgen_v),
         (Plain, Any) => gxp(&shaders::nativeres_raw_plain_v),
         (Plain, Material) => gxp(&shaders::nativeres_raw_plain_none_v),
         (Plain, Bits5650) => gxp(&shaders::nativeres_raw_plain_5650_v),
@@ -641,6 +649,8 @@ pub struct RawSet {
     pub skin: *const ProgramParameter,
     pub bones: *const ProgramParameter,
     pub scale: *const ProgramParameter,
+    /// uTexgenV (`RawVariant::NormalTexgen` only, else null).
+    pub texgen_v: *const ProgramParameter,
     formats: [u32; RAW_PROGRAMS],
     programs: [*mut gxm::VertexProgram; RAW_PROGRAMS],
     count: usize,
@@ -826,7 +836,7 @@ impl GenericUniforms {
 }
 
 /// Fast frame-read ways of the 16-bit targets (`ReadWay` up to `SpriteAdd`).
-const READ_WAYS: usize = 10;
+const READ_WAYS: usize = 11;
 
 /// The 8-bit targets' ways (`wide_way`): normal, add, FIX B (any other:
 /// no program).
@@ -861,12 +871,32 @@ fn wide_way(way: ReadWay) -> usize {
 /// textured the same, the fast ones also with and without the alpha test
 /// (`ReadWay::Invisible` is untextured only, its textured slots stay
 /// unused; most ways have programs for some targets only).
-const READ_PROGRAMS: usize = READ_TEXTURED + 1 + 2 * READ_FAST_SLOTS + READ_WHITE_SLOTS;
+const READ_PROGRAMS: usize = READ_TEXTURED + 1 + 2 * READ_FAST_SLOTS + READ_SHORT_SLOTS + READ_WHITE_SLOTS;
 
 /// `ReadWay::NormalWhite`: untextured, 5551, dithered only (alpha kept or
 /// not), after all others in `read_index` (outside the ways' grid, which
 /// would give it slots for every target and texturedness).
 const READ_WHITE_SLOTS: usize = 2;
+
+/// The textured 5551 programs without fog (core `SHORT_5551`), before the
+/// white ones: normal, off, `ReadWay::AddWhite`; undithered but for the last,
+/// without the alpha test, the alpha written.
+const READ_SHORT_SLOTS: usize = 3;
+
+/// `variant` as a program exists for it: a 5551 draw without fog that has
+/// the alpha test takes the program with fog (the fog step then changes
+/// nothing), and so does every one in the PSP-depth set, which has no twins
+/// of the programs without it.
+fn with_made_fog(tested: bool, variant: ReadVariant) -> ReadVariant {
+    match variant {
+        ReadVariant::Fast { way: way @ (ReadWay::Normal | ReadWay::Off), keep_alpha, dither, green6: false, fogless: true, wide: false, stencil_test }
+            if tested || shaders::psp_depth() =>
+        {
+            ReadVariant::Fast { way, keep_alpha, dither, green6: false, fogless: false, wide: false, stencil_test }
+        }
+        other => other,
+    }
+}
 
 /// The first textured one in `read_index` (the textured generic program).
 const READ_TEXTURED: usize = 1 + READ_FAST_SLOTS;
@@ -892,7 +922,15 @@ fn read_index(textured: bool, tested: bool, variant: ReadVariant) -> usize {
             (2 * way as usize + keep_alpha as usize) * 2 + dither as usize
         }
     };
-    match (textured, variant) {
+    match (textured, with_made_fog(tested, variant)) {
+        (true, ReadVariant::Fast { way, green6: false, fogless: true, wide: false, .. }) => {
+            let slot = match way {
+                ReadWay::Normal => 0,
+                ReadWay::Off => 1,
+                _ => 2, // AddWhite
+            };
+            READ_PROGRAMS - READ_WHITE_SLOTS - READ_SHORT_SLOTS + slot
+        }
         // Untextured dithered 5551 only (`ReadVariant::for_white_source`);
         // a textured one takes the normal program's slot (`read_gxp`).
         (false, ReadVariant::Fast { way: ReadWay::NormalWhite, keep_alpha, .. }) => READ_PROGRAMS - READ_WHITE_SLOTS + keep_alpha as usize,
@@ -1009,9 +1047,9 @@ fn read_snap_gxp(tested: bool, variant: ReadVariant) -> Option<*const gxm::Progr
 }
 
 fn read_gxp(textured: bool, tested: bool, variant: ReadVariant) -> *const gxm::Program {
-    use ReadWay::{Add, FixB, Invisible, Normal, NormalSpecular, NormalWhite, Off, OffSpecular, One, Precut, Subtract};
+    use ReadWay::{Add, AddWhite, FixB, Invisible, Max, Normal, NormalSpecular, NormalWhite, Off, OffSpecular, One, Precut, Subtract};
     use shaders::*;
-    let ReadVariant::Fast { way, keep_alpha, dither, green6, fogless, wide, stencil_test } = variant else {
+    let ReadVariant::Fast { way, keep_alpha, dither, green6, fogless, wide, stencil_test } = with_made_fog(tested, variant) else {
         return if textured { gxp(&nativeres_textured_read_f) } else { gxp(&nativeres_color_read_f) };
     };
     // The 8-bit targets' normal way with the stencil test (core
@@ -1103,6 +1141,10 @@ fn read_gxp(textured: bool, tested: bool, variant: ReadVariant) -> *const gxm::P
     if way == One {
         return if green6 && fogless && textured && !dither && !tested { gxp(&nativeres_textured_read_one565nofog_f) } else { null() };
     }
+    // `ReadWay::Max`, as `One`.
+    if way == Max {
+        return if green6 && fogless && textured && !dither && !tested { gxp(&nativeres_textured_read_max565nofog_f) } else { null() };
+    }
     if green6 && fogless && textured {
         // Textured 565 draws without fog.
         return match (way, tested, dither) {
@@ -1118,7 +1160,7 @@ fn read_gxp(textured: bool, tested: bool, variant: ReadVariant) -> *const gxm::P
             (Off | Precut, true, false) => gxp(&nativeres_textured_read_off565nofogtest_f),
             (Off | Precut, false, true) => gxp(&nativeres_textured_read_off565nofogdither_f),
             (Off | Precut, true, true) => gxp(&nativeres_textured_read_off565nofogtestdither_f),
-            (Subtract | One | NormalSpecular | OffSpecular | ReadWay::SpriteAdd | FixB | NormalWhite, _, _) => null(), // above; FixB: 8-bit targets only
+            (Subtract | One | Max | NormalSpecular | OffSpecular | ReadWay::SpriteAdd | FixB | NormalWhite | AddWhite, _, _) => null(), // above; FixB: 8-bit targets only
         };
     }
     if green6 {
@@ -1144,7 +1186,7 @@ fn read_gxp(textured: bool, tested: bool, variant: ReadVariant) -> *const gxm::P
             (true, Off | Precut, true, false) => gxp(&nativeres_textured_read_off565test_f),
             (true, Off | Precut, false, true) => gxp(&nativeres_textured_read_off565dither_f),
             (true, Off | Precut, true, true) => gxp(&nativeres_textured_read_off565testdither_f),
-            (_, Subtract | One | NormalSpecular | OffSpecular | ReadWay::SpriteAdd | FixB | NormalWhite, _, _) => null(), // above; FixB: 8-bit targets only
+            (_, Subtract | One | Max | NormalSpecular | OffSpecular | ReadWay::SpriteAdd | FixB | NormalWhite | AddWhite, _, _) => null(), // above; FixB: 8-bit targets only
         };
     }
     if !textured {
@@ -1163,7 +1205,16 @@ fn read_gxp(textured: bool, tested: bool, variant: ReadVariant) -> *const gxm::P
             (Invisible, true, false) => gxp(&nativeres_color_read_invisiblekeep_f),
             (Invisible, false, true) => gxp(&nativeres_color_read_invisibledither_f),
             (Invisible, true, true) => gxp(&nativeres_color_read_invisiblekeepdither_f),
-            (Subtract | One | NormalSpecular | OffSpecular | ReadWay::SpriteAdd | FixB | NormalWhite, _, _) => null(), // above; FixB: 8-bit targets only
+            (Subtract | One | Max | NormalSpecular | OffSpecular | ReadWay::SpriteAdd | FixB | NormalWhite | AddWhite, _, _) => null(), // above; FixB: 8-bit targets only
+        };
+    }
+    // Without fog (`SHORT_5551`).
+    if fogless {
+        return match (way, keep_alpha, tested, dither) {
+            (Normal, false, false, false) => gxp(&nativeres_textured_read_normalnofog_f),
+            (Off, false, false, false) => gxp(&nativeres_textured_read_offnofog_f),
+            (AddWhite, false, false, true) => gxp(&nativeres_textured_read_addwhitedither_f),
+            _ => null(),
         };
     }
     // `ReadWay::Invisible` is untextured only (a textured draw never gets
@@ -1189,7 +1240,7 @@ fn read_gxp(textured: bool, tested: bool, variant: ReadVariant) -> *const gxm::P
         (Add, true, true, true) => gxp(&nativeres_textured_read_addkeeptestdither_f),
         (Off | Precut, _, false, true) => gxp(&nativeres_textured_read_offdither_f),
         (Off | Precut, _, true, true) => gxp(&nativeres_textured_read_offtestdither_f),
-        (Subtract | One | NormalSpecular | OffSpecular | ReadWay::SpriteAdd | FixB | NormalWhite, _, _, _) => null(), // above; FixB: 8-bit targets only
+        (Subtract | One | Max | NormalSpecular | OffSpecular | ReadWay::SpriteAdd | FixB | NormalWhite | AddWhite, _, _, _) => null(), // above; FixB: 8-bit targets only
     }
 }
 
@@ -1339,6 +1390,7 @@ pub struct Programs {
     pub raw_lit4_flat: RawSet,
     pub raw_lit1_point: RawSet,
     pub raw_lit4_point: RawSet,
+    pub raw_normal_texgen: RawSet,
     /// The variants with a fixed colour format (`fixed_raw_sets`).
     raw_fixed: [RawSet; FIXED_VARIANTS * FIXED_COLORS],
     pub sprites: SpriteSet,
@@ -1389,6 +1441,7 @@ impl RawSet {
             skin: null(),
             bones: null(),
             scale: null(),
+            texgen_v: null(),
             formats: [0; RAW_PROGRAMS],
             programs: [null_mut(); RAW_PROGRAMS],
             count: 0,
@@ -1423,6 +1476,8 @@ impl RawSet {
         self.skin = parameter(program, b"uSkin\0");
         self.bones = parameter(program, b"uBones\0");
         self.scale = parameter(program, b"uScale\0");
+        self.texgen_v = parameter(program, b"uTexgenV\0");
+        let normal_texgen = self.variant == RawVariant::NormalTexgen;
         self.uniforms = RawUniforms::find(program);
         let bones = self.variant.bones();
         // The lit-only programs have no unlit colour rules: no uAmbient,
@@ -1430,7 +1485,8 @@ impl RawSet {
         let unlit_rules = !self.variant.lights_only();
         // A fixed colour format reads only its own attribute (none without colour).
         if self.position.is_null()
-            || self.texcoord.is_null()
+            || (!normal_texgen && self.texcoord.is_null())
+            || (normal_texgen && (self.normal.is_null() || self.texgen_v.is_null()))
             || (self.color.reads_bytes() && self.color_bytes.is_null())
             || (self.color.reads_32() && self.color32.is_null())
             || (unlit_rules && (self.scale.is_null() || !self.uniforms.unlit_rules_found()))
@@ -1480,7 +1536,12 @@ impl RawSet {
         let weights1_format = if weights > 4 { WEIGHT_FORMATS[weight_type] } else { gxm::ATTRIBUTE_FORMAT_U8 };
         let position = attribute(0, layout.position_offset, POSITION_FORMATS[((format >> 7) & 3) as usize], 3, self.position);
         let mut attributes = [position; 8];
-        attributes[1] = attribute(0, texcoord_offset, texcoord_format, 2, self.texcoord);
+        let normal = attribute(0, normal_offset, POSITION_FORMATS[((format >> 5) & 3) as usize], 3, self.normal);
+        // Texture coordinates from the normal: no attribute of their own.
+        attributes[1] = match self.variant {
+            RawVariant::NormalTexgen => normal,
+            _ => attribute(0, texcoord_offset, texcoord_format, 2, self.texcoord),
+        };
         let mut used = 2;
         if self.color.reads_bytes() {
             attributes[used] = attribute(0, color_offset, gxm::ATTRIBUTE_FORMAT_U8, 2, self.color_bytes);
@@ -1505,7 +1566,7 @@ impl RawSet {
             }
         }
         if self.variant.lights() {
-            attributes[used] = attribute(0, normal_offset, POSITION_FORMATS[((format >> 5) & 3) as usize], 3, self.normal);
+            attributes[used] = normal;
             used += 1;
         }
         let vertices = VertexStream { stride: layout.size as u16, index_source: gxm::INDEX_SOURCE_INDEX_16BIT };
@@ -1711,6 +1772,7 @@ impl Programs {
             raw_lit4_flat: RawSet::new(RawVariant::Lit4Flat, RawColor::Any),
             raw_lit1_point: RawSet::new(RawVariant::Lit1Point, RawColor::Any),
             raw_lit4_point: RawSet::new(RawVariant::Lit4Point, RawColor::Any),
+            raw_normal_texgen: RawSet::new(RawVariant::NormalTexgen, RawColor::Any),
             raw_fixed: fixed_raw_sets(),
             sprites: SpriteSet::new(false),
             factor_sprites: SpriteSet::new(true),
@@ -1747,6 +1809,7 @@ impl Programs {
         addr_of_mut!((*place).raw_lit4_flat).write(RawSet::new(RawVariant::Lit4Flat, RawColor::Any));
         addr_of_mut!((*place).raw_lit1_point).write(RawSet::new(RawVariant::Lit1Point, RawColor::Any));
         addr_of_mut!((*place).raw_lit4_point).write(RawSet::new(RawVariant::Lit4Point, RawColor::Any));
+        addr_of_mut!((*place).raw_normal_texgen).write(RawSet::new(RawVariant::NormalTexgen, RawColor::Any));
         let fixed = addr_of_mut!((*place).raw_fixed) as *mut RawSet;
         for i in 0..FIXED_VARIANTS * FIXED_COLORS {
             fixed.add(i).write(fixed_raw_set(i));
@@ -2054,6 +2117,7 @@ impl Programs {
             RawVariant::Lit4Flat => &mut self.raw_lit4_flat,
             RawVariant::Lit1Point => &mut self.raw_lit1_point,
             RawVariant::Lit4Point => &mut self.raw_lit4_point,
+            RawVariant::NormalTexgen => &mut self.raw_normal_texgen,
         }
     }
 

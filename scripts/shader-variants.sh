@@ -9,6 +9,8 @@
 #   nativeres_raw_lit4flat_v.cg     nativeres_raw_v.cg + RAW_LIT4_FLAT (RAW_LIT4, coefficient <= 0, 3 lights)
 #   nativeres_raw_lit1point_v.cg    nativeres_raw_v.cg + RAW_LIT1_POINT (RAW_LIT1 with point lights; generic colour only)
 #   nativeres_raw_lit4point_v.cg    nativeres_raw_v.cg + RAW_LIT4_POINT (RAW_LIT4 with point lights; generic colour only)
+#   nativeres_raw_normaltexgen_v.cg nativeres_raw_v.cg + RAW_PLAIN RAW_TEXGEN_NORMAL (texture coordinates from
+#                                   the normal; generic colour only, no PSP-depth twin)
 #   nativeres_raw_<variant>_<colour>_v.cg  each of these six + RAW_COLOR_<colour> (none, 5650,
 #                                   5551, 4444, 8888: the vertex colour format fixed)
 #   nativeres_textured_fix_f.cg     nativeres_textured_f.cg + BLEND_FIX (grey FIX B blending)
@@ -42,10 +44,16 @@
 #   nativeres_color_read_normalwhite[keep]dither_f.cg
 #                                   UNTEXTURED READ_WHITE READ_DITHER (5551 dithered normal blends of
 #                                   a white source with vertex alphas <= 15)
+#   nativeres_textured_read_{normal,off}nofog_f.cg
+#                                   the 5551 normal and off ways + NO_FOG (draws without fog, undithered, untested)
+#   nativeres_textured_read_addwhitedither_f.cg
+#                                   READ_ADD_WHITE READ_DITHER (5551 dithered adds of a white source of one alpha)
 #   nativeres_textured_read_{normal[keep],off}[test][dither]snap_f.cg
 #                                   the 5551 normal and off ways + TEXEL_SNAP (sprites and triangles on the texel grid)
 #   nativeres_textured_read_one565nofog_f.cg
 #                                   READ_ONE READ_565 NO_FOG (one, one, add)
+#   nativeres_textured_read_max565nofog_f.cg
+#                                   READ_MAX READ_565 NO_FOG (the larger of colour and target)
 #   nativeres_textured_read_{normal,off}spec565nofog[test]_f.cg
 #                                   the 565 normal and off ways + READ_SPECULAR (LIGHTMODE 1's separate specular)
 #   nativeres_textured_read_{normal,off}565nofog[test|dither]centre_f.cg
@@ -83,7 +91,8 @@ variant nativeres_raw_v RAW_LIT1_FLAT nativeres_raw_lit1flat_v
 variant nativeres_raw_v RAW_LIT4_FLAT nativeres_raw_lit4flat_v
 variant nativeres_raw_v RAW_LIT1_POINT nativeres_raw_lit1point_v
 variant nativeres_raw_v RAW_LIT4_POINT nativeres_raw_lit4point_v
-# Each of them with a fixed vertex colour format (RAW_COLOR_*).
+variant nativeres_raw_v "RAW_PLAIN RAW_TEXGEN_NORMAL" nativeres_raw_normaltexgen_v
+# Each of them but that one with a fixed vertex colour format (RAW_COLOR_*).
 for v in PLAIN:plain PLAIN4:plain4 LIT1:lit1 LIT4:lit4 LIT1_FLAT:lit1flat LIT4_FLAT:lit4flat; do
   for color in NONE 5650 5551 4444 8888; do
     lower=$(echo $color | tr A-Z a-z)
@@ -138,6 +147,8 @@ for dither in "" dither; do
   # One, one, add: textured 565, undithered, without fog only (ReadWay::One).
   if [ -z "$dither" ]; then
     variant nativeres_textured_read_f "READ_ONE READ_565 NO_FOG" nativeres_textured_read_one565nofog_f
+    # The larger of colour and target, for the same draws (ReadWay::Max).
+    variant nativeres_textured_read_f "READ_MAX READ_565 NO_FOG" nativeres_textured_read_max565nofog_f
     # The normal and off ways with the separate specular colour (ReadWay::NormalSpecular, OffSpecular).
     for way in normal off; do
       WAY=READ_$(echo $way | tr a-z A-Z)
@@ -152,6 +163,12 @@ for dither in "" dither; do
   if [ -n "$dither" ]; then
     variant nativeres_textured_read_f "UNTEXTURED READ_WHITE $DITHER" nativeres_color_read_normalwhite${dither}_f
     variant nativeres_textured_read_f "UNTEXTURED READ_WHITE READ_KEEP_ALPHA $DITHER" nativeres_color_read_normalwhitekeep${dither}_f
+    # Textured 5551: adds of a white source of one alpha (ReadWay::AddWhite).
+    variant nativeres_textured_read_f "READ_ADD_WHITE $DITHER" nativeres_textured_read_addwhite${dither}_f
+  else
+    # 5551 draws without fog (ReadVariant::Fast `fogless`), undithered and untested only.
+    variant nativeres_textured_read_f "READ_NORMAL NO_FOG" nativeres_textured_read_normalnofog_f
+    variant nativeres_textured_read_f "READ_OFF NO_FOG" nativeres_textured_read_offnofog_f
   fi
 done
 # PSP-depth twins last (they copy the variants above): each program in

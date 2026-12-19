@@ -246,7 +246,7 @@ fn fallback_reason(
     // raw_off).
     if format.morph_count() != 1 {
         fallback::MORPH
-    } else if prepared.texgen.is_some_and(|texgen| texgen.raw_form(format).is_none()) {
+    } else if prepared.texgen.is_some_and(|texgen| !texgen.goes_raw(format, inputs.lighting().is_some())) {
         fallback::TEXGEN
     } else if !prepared.gpu_transform {
         fallback::UNTEXTURED
@@ -351,8 +351,16 @@ impl LoadedPalette {
     }
 
     /// What tells loaded palettes apart: address and length.
-    fn key(&self) -> (u32, u32) {
+    pub(crate) fn key(&self) -> (u32, u32) {
         (self.address, self.word_count)
+    }
+
+    /// The palette with this `key` loaded again (as `load`).
+    pub(crate) fn load_again(&mut self, key: (u32, u32)) {
+        if key != self.key() {
+            (self.address, self.word_count) = key;
+            self.generation = self.generation.wrapping_add(1);
+        }
     }
 
     /// The words restored from a saved state (`given`), for a fill from
@@ -493,6 +501,8 @@ pub struct Recorder<'a> {
     /// The curves queued with raw rooms, whose tiles the next same curve
     /// copies (`patch::MEMO`); `None`: none copied.
     pub curve_memo: Option<&'a mut crate::patch::CurveMemo>,
+    /// Lists called again in this walk (`list_memo`); `None`: all walked.
+    pub lists: Option<&'a mut crate::list_memo::ListMemo>,
 }
 
 impl CommandVisitor for Recorder<'_> {
@@ -521,9 +531,41 @@ impl CommandVisitor for Recorder<'_> {
         self.visit_prims_now(prims, ge, memory);
         crate::cycles::add(crate::cycles::PRIMS, started);
     }
+
+    #[inline(always)]
+    fn enter_list<M: PspMemory>(&mut self, target: u32, ge: &mut GeState, memory: &mut M) -> bool {
+        self.lists.is_some() && self.repeat_list(target, ge, memory)
+    }
+
+    #[inline(always)]
+    fn list_returned(&mut self, pc: u32, ge: &mut GeState) {
+        if self.lists.is_some() {
+            self.remember_list(pc, ge);
+        }
+    }
 }
 
 impl Recorder<'_> {
+    /// `ListMemo::enter` with what this recorder records into.
+    #[inline(never)]
+    fn repeat_list<M: PspMemory>(&mut self, target: u32, ge: &mut GeState, memory: &mut M) -> bool {
+        let (Some(lists), Some(frame), Some(builder)) = (self.lists.as_deref_mut(), self.frame.as_deref_mut(), self.builder.as_deref_mut()) else {
+            return false;
+        };
+        let mut walked = crate::list_memo::Walked { ge, builder, stream: self.stream, frame, palette: self.palette, stats: self.stats };
+        lists.enter(target, &mut walked, memory)
+    }
+
+    /// `ListMemo::returned`, likewise.
+    #[inline(never)]
+    fn remember_list(&mut self, pc: u32, ge: &mut GeState) {
+        let (Some(lists), Some(frame), Some(builder)) = (self.lists.as_deref_mut(), self.frame.as_deref_mut(), self.builder.as_deref_mut()) else {
+            return;
+        };
+        let mut walked = crate::list_memo::Walked { ge, builder, stream: self.stream, frame, palette: self.palette, stats: self.stats };
+        lists.returned(physical(pc), &mut walked);
+    }
+
     fn visit_now<M: PspMemory>(&mut self, command: Command, ge: &GeState, memory: &mut M) {
         crate::phase::enter(crate::phase::RECORD);
         match command.opcode() {
@@ -539,7 +581,13 @@ impl Recorder<'_> {
                 self.stats.visit(command, ge, memory);
                 self.visit_curve(command, ge, memory);
             }
-            _ => self.stats.visit(command, ge, memory),
+            _ => {
+                // A transfer may write lists or vertices (`list_memo`).
+                if let Some(lists) = self.lists.as_deref_mut().filter(|_| command.opcode() == op::TRANSFER_START) {
+                    lists.clear();
+                }
+                self.stats.visit(command, ge, memory)
+            }
         }
     }
 
@@ -1919,6 +1967,7 @@ fn prepare_now(
     let format = ge.vertex_format();
     let texel_scale = if format.is_through() { state.texel_scale } else { (1.0, 1.0) };
     let mut ambient_lighting = None;
+    let mut lit_with_lights = false;
     let texgen = if textured && !format.is_through() { Texgen::of(ge, format) } else { None };
     if !format.is_through() && !crate::bench::experiment(crate::bench::SKIP_TRANSFORM_LOOKUP) {
         let transform = draw_states.transforms.get(ge, format);
@@ -1940,9 +1989,10 @@ fn prepare_now(
         // shader adds the specular part after texturing) and for untextured
         // draws (clamped parts added, the same as clamping the sum).
         // Texgen: raw only where the raw program's texture coordinates do
-        // it (`Texgen::raw_form`), else the CPU route (texgen_run.rs); its
+        // it (`Texgen::goes_raw`), else the CPU route (texgen_run.rs); its
         // draws never take the GPU transform runs (`record_3d_run`).
-        let raw_texgen = texgen.is_none_or(|texgen| texgen.raw_form(format).is_some());
+        lit_with_lights = transform.lighting().is_some();
+        let raw_texgen = texgen.is_none_or(|texgen| texgen.goes_raw(format, lit_with_lights));
         let gpu_lit = draw_states.gpu_transform && textured && !format.is_through() && raw_texgen;
         match transform.lighting() {
             Some(lights) if lights.approximated() && textured && !(gpu_lit && lights.raw_ready(format)) => {
@@ -1973,7 +2023,7 @@ fn prepare_now(
         gpu_transform: draw_states.gpu_transform
             && textured
             && !format.is_through()
-            && texgen.is_none_or(|texgen| texgen.raw_form(format).is_some()),
+            && texgen.is_none_or(|texgen| texgen.goes_raw(format, lit_with_lights)),
         ambient_lighting,
         texgen,
     })
@@ -2103,6 +2153,7 @@ fn record_on_cpu(
                     } else {
                         geometry.finish_draw(draw);
                     }
+                    stats.long_runs += (count as usize > RUN_VERTICES) as u32;
                     return;
                 }
                 Run::FrameFull => {
@@ -2954,8 +3005,27 @@ fn texgen_pass_direct(
     }
 }
 
-/// Most vertices `record_3d_run` takes; longer draws take the general path.
+/// Most vertices `record_3d_run` takes of a batch; longer PRIMs are runs of
+/// their own (`LONG_RUNS`).
 const RUN_VERTICES: usize = 64;
+
+/// Most vertices of a long run; longer PRIMs take the general path.
+const LONG_RUN_VERTICES: usize = 4096;
+
+/// A single PRIM of more than `RUN_VERTICES` vertices decoded on the CPU is
+/// one run too where the memory can lend its words in one piece (true,
+/// default), instead of going corner by corner through the general path
+/// (false). The same triangles either way. Need for Speed Underground
+/// Rivals' cars have untextured strips of some hundred vertices. Debug
+/// `longruns`, replay NATIVERES_LONG_RUNS.
+pub static LONG_RUNS: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(true);
+
+/// Runs lit on the CPU whose vertices have neither a normal nor a colour,
+/// under directional lights only, light one vertex for all of them (true,
+/// default) or each on its own (false, the same colour every time). Need for
+/// Speed Underground Rivals' cars: black parts of bare positions, half of the
+/// recorder's time at a race start. Debug `litonce`, replay NATIVERES_LIT_ONCE.
+pub static LIT_ONCE: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(true);
 
 /// Words a run can span: the biggest vertex (8 float weights, float texture
 /// coordinates, colour, float normal and position: 68 bytes) times
@@ -2993,7 +3063,7 @@ pub(crate) fn triangle_count(primitive_type: u32, count: u32) -> u32 {
 /// triangles added as indices. Leaves the geometry unchanged and answers
 /// `NotHandled` for what the general path does differently: a vertex
 /// behind the near plane (its triangles are cut), unreadable data, more
-/// than RUN_VERTICES vertices.
+/// than RUN_VERTICES vertices in a batch (a single PRIM: `LONG_RUNS`).
 ///
 /// Gives the triangles the general path gives, in the same order. (In a
 /// batch the vertices of a PRIM's incomplete last triangle are stored too,
@@ -3069,15 +3139,19 @@ fn record_3d_run_now(
     if used == 0 {
         return Run::Recorded { transform: 0, cached: None };
     }
-    if used > RUN_VERTICES {
+    // Long runs are transformed here, as the general path does it: not for the
+    // GPU transform and not cached (both made for runs of RUN_VERTICES).
+    let long = used > RUN_VERTICES;
+    if long && (calls.len() != 1 || used > LONG_RUN_VERTICES || !LONG_RUNS.load(core::sync::atomic::Ordering::Relaxed)) {
         return Run::NotHandled;
     }
+    let gpu = if long { GpuRun { wanted: false, cache: None, ..gpu } } else { gpu };
     let stride = layout.size;
     let address = calls[0].vertex_address;
     let skew = address & 3;
     let span = skew + stride * (used as u32 - 1) + format.bytes_used(layout);
     let word_count = span.div_ceil(4) as usize;
-    if word_count > RUN_WORDS {
+    if word_count > RUN_WORDS && !long {
         return Run::NotHandled;
     }
 
@@ -3251,6 +3325,8 @@ fn record_3d_run_now(
                 // as they are; only where the range couldn't be read whole).
                 None => match memory.borrow_words(first_word, word_count) {
                     Some(words) => place(geometry, words, words, None),
+                    // Too long for the copy below.
+                    None if long => return Run::NotHandled,
                     None => {
                         // Across two memory blocks: copied first.
                         let mut copy = [0u32; RUN_WORDS];
@@ -3344,10 +3420,15 @@ fn raw_color_fields(
         return None;
     }
     // Texgen from the texture coordinates: its scale and offset in place of
-    // the camera's (`Texgen::raw_form`).
-    let (texgen, texgen_source) = match prepared.texgen.and_then(|texgen| texgen.raw_form(format)) {
-        Some(uv) => (uv, [1.0, 0.0, 0.0, 0.0]),
-        None => ([0.0; 4], [0.0; 4]),
+    // the camera's (`Texgen::raw_form`); from the normal: its rows
+    // (`Texgen::raw_rows`).
+    let (texgen, texgen_v, texgen_source) = match prepared.texgen {
+        None => ([0.0; 4], [0.0; 4], [0.0; 4]),
+        Some(texgen) => match (texgen.raw_form(format), texgen.raw_rows(format, lights.is_some())) {
+            (Some(uv), _) => (uv, [0.0; 4], [1.0, 0.0, 0.0, 0.0]),
+            (None, Some([u, v])) => (u, v, [2.0, 0.0, 0.0, 0.0]),
+            (None, None) => return None, // can't happen: `may_go_raw`
+        },
     };
     if lights.is_some() {
         let opaque = prepared.gpu_lighting()?;
@@ -3360,6 +3441,7 @@ fn raw_color_fields(
             rules: [lighting::LIGHTS, if opaque { 1.0 } else { 0.0 }, replace::NONE, 0.0],
             scale: [0.0; 4],
             texgen,
+            texgen_v,
             texgen_source,
         });
     }
@@ -3384,7 +3466,7 @@ fn raw_color_fields(
         let [r, g, b, _] = channels(scale);
         [r, g, b, 1.0]
     });
-    Some(RawColors { material, ambient, emissive, rules: [lit, opaque, replacing, doubled], scale, texgen, texgen_source })
+    Some(RawColors { material, ambient, emissive, rules: [lit, opaque, replacing, doubled], scale, texgen, texgen_v, texgen_source })
 }
 
 /// Whether a draw's runs can go raw (`raw_color_fields` gives colour rules),
@@ -3396,9 +3478,9 @@ fn raw_color_fields(
 /// programs can light with them (`LightingRegisters::raw_ready`).
 fn may_go_raw(prepared: &Prepared, lights_gpu_ready: Option<bool>, format: VertexFormat) -> bool {
     // Texgen draws only where the raw program's texture coordinates do it
-    // (`Texgen::raw_form`); the others stay on the CPU route (texgen_run.rs).
+    // (`Texgen::goes_raw`); the others stay on the CPU route (texgen_run.rs).
     // Logic ops' white sources too (their colours are made on the CPU).
-    if format.morph_count() != 1 || prepared.texgen.is_some_and(|texgen| texgen.raw_form(format).is_none()) || prepared.source_white {
+    if format.morph_count() != 1 || prepared.texgen.is_some_and(|texgen| !texgen.goes_raw(format, lights_gpu_ready.is_some())) || prepared.source_white {
         return false;
     }
     match lights_gpu_ready {
@@ -3462,7 +3544,7 @@ fn record_raw_draw(
                 (RawPlace::Arena(window), false) => geometry.finish_raw_draw(draw, window),
                 (RawPlace::PspRam(address), false) => geometry.finish_raw_psp_draw(draw, address, layout.size),
                 (RawPlace::Arena(window), true) => geometry.finish_raw_listed_draw(draw, window, false, 0),
-                (RawPlace::PspRam(address), true) => geometry.finish_raw_listed_draw(draw, address, true, placed.span_end),
+                (RawPlace::PspRam(address), true) => geometry.finish_raw_listed_draw(draw, address, true, crate::frame::span_words(0, placed.span_end)),
             }
             true
         }
@@ -3501,8 +3583,8 @@ fn record_raw_sprites(
     let Some(colors) = raw_colors_if_enabled(prepared, material_color, inputs.lighting(), format) else {
         return false;
     };
-    // The sprite program has neither lights nor FIX A (nativeres_raw_sprite_v.cg).
-    if colors.rules[0] == crate::raw_vertex::lighting::LIGHTS || colors.scale[3] != 0.0 {
+    // The sprite program has neither lights, FIX A nor normals (nativeres_raw_sprite_v.cg).
+    if colors.rules[0] == crate::raw_vertex::lighting::LIGHTS || colors.scale[3] != 0.0 || colors.texgen_from_normal() {
         return false;
     }
     let Some(raw) = cache.and_then(|cache| cache.raw.as_mut()) else {
@@ -4520,7 +4602,15 @@ fn store_lit_run<const GPU: bool>(
     run_color: &RunColor,
 ) -> Run {
     let has_normals = layout.normal_offset.is_some();
+    // Vertices with nothing to light them by but the draw's own state: one
+    // colour, worked out once.
+    let alike = !has_normals && layout.color_offset.is_none() && lighting.same_without_normals() && LIT_ONCE.load(core::sync::atomic::Ordering::Relaxed);
+    let blank = Raw3d { position: [0.0; 3], texcoord: [0.0; 2], color: None, weights: [0.0; MAX_WEIGHTS] };
+    let shared = alike.then(|| run_color.of(Some(lighting.color(&blank, None))));
     let color = |bytes: &VertexBytes, raw: &Raw3d| {
+        if shared.is_some() {
+            return shared;
+        }
         let normal = if has_normals { Some(format.decode_normal(bytes, layout)?) } else { None };
         Some(run_color.of(Some(lighting.color(raw, normal))))
     };
@@ -5600,6 +5690,7 @@ mod tests {
             builder: None,
             curves: None,
             curve_memo: None,
+            lists: None,
         };
         recorder.visit(cmd(op::CLUT_LOAD, blocks), ge, &mut TestMemory::default());
     }
@@ -6675,6 +6766,135 @@ mod tests {
         }
     }
 
+    /// PRIMs of more than RUN_VERTICES vertices as one run (`LONG_RUNS`): the
+    /// triangles of the general path, bit by bit, for strips, lists and fans,
+    /// unlit and lit; one with a vertex behind the near plane still takes the
+    /// general path.
+    #[test]
+    fn long_prims_are_one_run_with_the_same_triangles() {
+        use core::sync::atomic::Ordering::Relaxed;
+        let float24 = |value: f32| value.to_bits() >> 8;
+        let count = 347u32; // a list's last two vertices make no triangle
+        for lit in [false, true] {
+            for primitive_type in [primitive::TRIANGLES, primitive::TRIANGLE_STRIP, primitive::TRIANGLE_FAN] {
+                for behind in [false, true] {
+                    let mut ge = ge_for_3d();
+                    // 8888 colour, float normal, float position.
+                    ge.set_register(cmd(op::VERTEX_TYPE, (7 << 2) | (3 << 5) | (3 << 7)));
+                    ge.vertex_address = VERTICES;
+                    if lit {
+                        for (register, value) in [
+                            (op::LIGHTING_ENABLE, 1),
+                            (op::LIGHT_ENABLE_0, 1),
+                            (op::LIGHT_TYPE_0, 1),
+                            (op::LIGHT_X_0, float24(0.3)),
+                            (op::LIGHT_X_0 + 2, float24(1.0)),
+                            (op::LIGHT_AMBIENT_0 + 1, 0xC0_C0C0),
+                            (op::LIGHT_AMBIENT_0 + 2, 0x80_8080),
+                            (op::MATERIAL_UPDATE, 3),
+                            (op::MATERIAL_SPECULAR, 0xFF_FFFF),
+                            (op::MATERIAL_SPECULAR_COEFFICIENT, float24(4.0)),
+                            (op::AMBIENT_COLOR, 0x20_2020),
+                        ] {
+                            ge.set_register(cmd(register, value));
+                        }
+                    }
+                    let words: Vec<u32> = (0..count)
+                        .flat_map(|i| {
+                            let turn = i as f32 * 0.37;
+                            let z = if behind && i == 200 { -3.0 } else { 0.4 * (turn * 1.7).sin() };
+                            let (x, y) = (3.0 * turn.cos(), 2.0 * turn.sin() + i as f32 * 0.013);
+                            let color = 0x8000_0000 | i.wrapping_mul(0x0012_3457) & 0x7FFF_FFFF;
+                            [color, turn.sin().to_bits(), 0.2f32.to_bits(), turn.cos().to_bits(), x.to_bits(), y.to_bits(), z.to_bits()]
+                        })
+                        .collect();
+                    let record = |long: bool| {
+                        LONG_RUNS.store(long, Relaxed);
+                        let mut memory = Lending { base: VERTICES, words: words.clone() };
+                        let (mut frame, mut stats) = (new_boxed_frame(), FrameStats::new());
+                        record_now(&mut frame, &mut stats, &mut LoadedPalette::new(), &mut DrawStateCache::new(), &ge, &mut memory, &[cmd(op::PRIM, primitive_type << 16 | count)]);
+                        LONG_RUNS.store(true, Relaxed);
+                        let corners: Vec<[u32; 8]> = frame
+                            .draws()
+                            .iter()
+                            .flat_map(|draw| frame.screen_corners(draw))
+                            .map(|v| [v.x, v.y, v.z, v.w, v.u, v.v, f32::from_bits(v.color), v.fog].map(f32::to_bits))
+                            .collect();
+                        (corners, stats.long_runs)
+                    };
+                    let ((old, old_runs), (new, new_runs)) = (record(false), record(true));
+                    let case = format!("lit {lit}, primitive {primitive_type}, behind {behind}");
+                    assert!(old.len() > 300, "{case}: {} corners", old.len());
+                    assert!(old == new, "{case}: other triangles");
+                    assert_eq!((old_runs, new_runs), (0, !behind as u32), "{case}: long runs");
+                }
+            }
+        }
+    }
+
+    /// Bare positions lit by the CPU light one vertex for all (`LIT_ONCE`): the
+    /// colours of lighting each, under directional lights; a point light
+    /// still gives each vertex its own.
+    #[test]
+    fn bare_positions_are_lit_once() {
+        use core::sync::atomic::Ordering::Relaxed;
+        let float24 = |value: f32| value.to_bits() >> 8;
+        for point in [false, true] {
+            for skinned in [false, true] {
+                let mut ge = ge_for_3d();
+                // Float positions; skinned: one float weight before them.
+                ge.set_register(cmd(op::VERTEX_TYPE, (3 << 7) | if skinned { 3 << 9 } else { 0 }));
+                ge.vertex_address = VERTICES;
+                if skinned {
+                    ge.set_register(cmd(op::BONE_MATRIX_NUMBER, 0));
+                    for value in [1.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0] {
+                        ge.set_register(cmd(op::BONE_MATRIX_DATA, float24(value)));
+                    }
+                }
+                for (register, value) in [
+                    (op::LIGHTING_ENABLE, 1),
+                    (op::LIGHT_ENABLE_0, 1),
+                    (op::LIGHT_TYPE_0, if point { 0x101 } else { 1 }),
+                    (op::LIGHT_X_0, float24(0.3)),
+                    (op::LIGHT_X_0 + 2, float24(2.0)),
+                    (op::LIGHT_ATTENUATION_A_0, float24(0.5)),
+                    (op::LIGHT_ATTENUATION_A_0 + 1, float24(0.3)),
+                    (op::LIGHT_AMBIENT_0 + 1, 0xC0_A060),
+                    (op::LIGHT_AMBIENT_0 + 2, 0x80_8080),
+                    (op::MATERIAL_AMBIENT, 0x10_2030),
+                    (op::MATERIAL_DIFFUSE, 0x60_8040),
+                    (op::MATERIAL_SPECULAR, 0x20_2020),
+                    (op::MATERIAL_SPECULAR_COEFFICIENT, float24(4.0)),
+                    (op::AMBIENT_COLOR, 0x20_2020),
+                ] {
+                    ge.set_register(cmd(register, value));
+                }
+                let words: Vec<u32> = (0..90)
+                    .flat_map(|i| {
+                        let turn = i as f32 * 0.37;
+                        let position = [3.0 * turn.cos(), 2.0 * turn.sin(), 0.3 * (turn * 1.7).sin()].map(f32::to_bits);
+                        skinned.then_some(1f32.to_bits()).into_iter().chain(position)
+                    })
+                    .collect();
+                let record = |once: bool| {
+                    LIT_ONCE.store(once, Relaxed);
+                    let mut memory = Lending { base: VERTICES, words: words.clone() };
+                    let mut frame = new_boxed_frame();
+                    record_now(&mut frame, &mut FrameStats::new(), &mut LoadedPalette::new(), &mut DrawStateCache::new(), &ge, &mut memory, &[cmd(op::PRIM, primitive::TRIANGLE_STRIP << 16 | 90)]);
+                    LIT_ONCE.store(true, Relaxed);
+                    frame.draws().iter().flat_map(|draw| frame.screen_corners(draw)).collect::<Vec<FrameVertex>>()
+                };
+                let (each, once) = (record(false), record(true));
+                let case = format!("point light {point}, skinned {skinned}");
+                assert!(each.len() >= 88 * 3 - 6, "{case}: {} corners", each.len());
+                assert!(each == once, "{case}: other vertices");
+                let colors = each.iter().map(|vertex| vertex.color).collect::<std::collections::BTreeSet<_>>();
+                assert_eq!(colors.len() == 1, !point, "{case}: {} colours", colors.len());
+                assert!(colors.iter().all(|color| color & 0xFF_FFFF != 0), "{case}: lit");
+            }
+        }
+    }
+
     /// Monster Hunter Freedom draws everything indexed (one triangle per
     /// PRIM): the CPU path took ~150 ms per village frame on the Vita.
     /// Indexed PRIMs go raw: the arena holds the vertices the indices name,
@@ -7051,5 +7271,66 @@ mod tests {
         assert_eq!(colors.color(Some(0x80FF_FFFF)), crate::blend::scale_color(0x80FF_FFFF, 0x00C8_C8C8));
         let ground = Prepared { source_scale: None, ..water };
         assert_eq!(raw_color_fields(&ground, 0xFFFF_FFFF, inputs.lighting(), format).expect("raw").scale, [0.0; 4]);
+    }
+
+    /// Need for Speed Underground Rivals' cars: the environment map is added
+    /// over the paint with an equal-depth GEQUAL, texgen from the normal.
+    /// Transformed on the CPU, a corner could snap to the next step of the
+    /// GPU's sub-pixel grid than the paint's, which tilts its triangle's
+    /// depth by its slope over that step (up to hundreds of times the depth
+    /// bias, in a model of the grid with 1/16 pixel): the
+    /// whole triangle failed the test for a frame, a dark wedge in the
+    /// window. The overlay must go raw as the paint does, at the same
+    /// position bit for bit, with the texgen's own texture coordinates.
+    #[test]
+    fn texgen_from_the_normal_goes_raw_like_the_paint_it_covers() {
+        let mut ge = ge_for_3d();
+        // 16-bit positions and normals, 16-bit texture coordinates, no colour
+        // (NFS UR's car format).
+        let format = VertexFormat(0x142);
+        ge.set_register(cmd(op::VERTEX_TYPE, format.0));
+        ge.set_register(cmd(op::TEXTURE_MAP_MODE, 1 | 2 << 8));
+        ge.set_register(cmd(op::TEXGEN_MATRIX_NUMBER, 0));
+        // One of the game's matrices (race-start.bin): both coordinates from x and y.
+        for value in [-0.0849f32, -0.0043, 0.0, -0.4923, 0.0205, 0.0, 0.0195, 0.4996, 0.0, 0.5, -0.15, 1.0] {
+            ge.set_register(cmd(op::TEXGEN_MATRIX_DATA, value.to_bits() >> 8));
+        }
+        let inputs = crate::transform::TransformInputs::of(&ge, format);
+        let texgen = Texgen::of(&ge, format).expect("texgen");
+        let paint = Prepared { gpu_transform: true, ..Prepared::EMPTY };
+        let overlay = Prepared { texgen: Some(texgen), blending: true, ..paint };
+        assert!(may_go_raw(&overlay, None, format), "the overlay stays on the CPU route");
+        let colors = |prepared: &Prepared| raw_color_fields(prepared, 0xFF40_8020, inputs.lighting(), format).expect("raw");
+        let (under, over) = (colors(&paint), colors(&overlay));
+
+        let layout = format.layout();
+        let stride = layout.size as usize;
+        let mut seed = 12345u32;
+        let bytes: Vec<u8> = (0..300 * stride)
+            .map(|_| {
+                seed = seed.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+                (seed >> 16) as u8
+            })
+            .collect();
+        let mut frame = new_boxed_frame();
+        let (transform, camera) = {
+            let (mut geometry, _) = frame.split();
+            let tables = geometry.raw_tables().expect("tables");
+            let number = crate::raw_blocks::raw_transform(tables, &inputs, None).expect("transform");
+            assert_eq!(number, 1);
+            (frame.raw_transforms[0], frame.raw_cameras[0])
+        };
+        let corners = |colors| -> Vec<FrameVertex> {
+            crate::raw_vertex::RawCorners::new(&frame, 0, format.0, (transform, camera), colors, &[], 0..300u16, false).over(&bytes).collect()
+        };
+        let (under, over) = (corners(under), corners(over));
+        assert_eq!((under.len(), over.len()), (300, 300));
+        for (k, (a, b)) in under.iter().zip(&over).enumerate() {
+            assert_eq!([a.x, a.y, a.z, a.w].map(f32::to_bits), [b.x, b.y, b.z, b.w].map(f32::to_bits), "vertex {k}");
+            let fields = crate::raw_vertex::decode_raw(&bytes, k * stride, format, &layout).unwrap();
+            let raw = crate::vertex::Raw3d { position: fields.position, texcoord: fields.texcoord, color: None, weights: fields.weights };
+            let (u, v) = texgen.uv(&raw, Some(fields.normal));
+            assert!((b.u - u).abs() < 1.0e-6 && (b.v - v).abs() < 1.0e-6, "vertex {k}: {} {} for {u} {v}", b.u, b.v);
+        }
     }
 }

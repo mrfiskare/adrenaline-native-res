@@ -149,6 +149,9 @@ pub struct FrameStats {
     /// Corners of curve tiles that took a vertex already made for an earlier
     /// triangle of the tile (`patch::SHARED_CORNERS`).
     pub curve_corners_shared: u32,
+    /// PRIMs of more than 64 vertices decoded on the CPU as one run
+    /// (`recorder::LONG_RUNS`).
+    pub long_runs: u32,
     /// Curves queued for the recorder thread to tessellate (`patch::SPLIT`).
     pub curves_to_recorder: u32,
     /// Curve jobs' tiles drawn raw (`patch::RAW_TILES`).
@@ -220,6 +223,8 @@ pub struct FrameStats {
     pub cache: crate::vertex_cache::CacheStats,
     /// The raw draws the capture thread wrote itself (`frame_builder`).
     pub direct: crate::frame_builder::DirectStats,
+    /// Lists called again (`list_memo`).
+    pub lists: crate::list_memo::ListStats,
 
     // Frame building (phase 2 renderer), only counted when it runs.
     /// 3D draws not rendered: skinned ones (bone weights).
@@ -305,6 +310,7 @@ impl FrameStats {
             curves: 0,
             curve_draws: 0,
             curve_corners_shared: 0,
+            long_runs: 0,
             curves_to_recorder: 0,
             curve_raw_tiles: 0,
             curve_memo_hits: 0,
@@ -339,6 +345,7 @@ impl FrameStats {
             transfers_skipped: 0,
             cache: crate::vertex_cache::CacheStats { hits: 0, misses: 0, stored: 0, full: 0, cpu_only: 0, changing: 0, quick: 0, repeated: 0, raw_runs: 0, raw_bytes: 0, raw_full: 0, raw_lit: 0, raw_psp_ram: 0, raw_psp_ram_bytes: 0, raw_converted: 0, raw_gathered: 0, raw_full_at: [0; 4], raw_kept: 0 },
             direct: crate::frame_builder::DirectStats::EMPTY,
+            lists: crate::list_memo::ListStats::EMPTY,
             skipped_3d_draws: 0,
             skipped_point_line_draws: 0,
             unreadable_draws: 0,

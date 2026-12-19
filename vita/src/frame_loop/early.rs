@@ -64,6 +64,20 @@ pub static EARLY_DRAW: AtomicU32 = AtomicU32::new(1);
 /// off (decoded at the frame's lookups).
 pub static TEXTURE_PREFETCH: AtomicU32 = AtomicU32::new(1);
 
+/// Debug `texahead`: 1 = in the same waits, the textures the next frame would
+/// re-check are re-checked (`textures::check_ahead`, default): in Need for
+/// Speed's race ~1 ms less between a frame's publish and its picture; 0 = all at
+/// the frame's lookups.
+pub static CHECK_AHEAD: AtomicU32 = AtomicU32::new(1);
+/// Not begun later than this before the wait's end (a 64 KiB texture takes
+/// ~0.8 ms; the pass after the wait has this much slack).
+const CHECK_AHEAD_BEFORE_US: u64 = 1_000;
+
+/// Debug `earlyrecheck`: 1 = an early scene opens only if the frame's end
+/// hasn't begun while its start waited for the GPU (`start_early`, default);
+/// 0 = opened all the same (before 2026-12-18).
+pub static EARLY_RECHECK: AtomicU32 = AtomicU32::new(1);
+
 /// How long a wait with an early scene open is held past its refresh (once):
 /// one PSP refresh. The pass it skips would only show the last frame again
 /// (at 30 fps the frame being recorded is published just after it, MHF's
@@ -185,6 +199,11 @@ pub fn wait_drawing_early(timeout_us: u32) -> i32 {
         }
         if prefetch && state.early.is_none() {
             state.prefetch_step(targets, deadline);
+        }
+        if state.early.is_none() && CHECK_AHEAD.load(Ordering::Relaxed) != 0 && options::renderer_enabled() != 0 && GPU_DRAW.load(Ordering::Relaxed) != 0 {
+            let start = now();
+            while now() + CHECK_AHEAD_BEFORE_US < deadline && !crate::frames::has_new_frame() && textures::check_ahead() {}
+            stats().check_ahead_us += now() - start;
         }
         let time = now();
         if time >= deadline {
@@ -553,6 +572,7 @@ impl FrameLoop {
         let Some(mut cursor) = EarlyCursor::start(board) else {
             return refuse(1);
         };
+        draw::begin_frame_ties();
         // Its draw 0 must be ready: a recorded draw painting the whole
         // screen (the clear).
         let Poll::Run(run) = cursor.poll(board) else {
@@ -590,6 +610,19 @@ impl FrameLoop {
         };
         // As `render_frame` and `draw_frame` begin a frame.
         frame_pool::fence_frame(render_count);
+        // The fence waits for the GPU's frame before last: in a GPU-bound
+        // scene for a long time (MHF's dragon landing in its dust cloud,
+        // 18-26 ms), in which the capture may end the frame. A scene opened
+        // then draws nothing (its first draw finds the board closed) and is
+        // given up at the deadline with its render count used: the frame's
+        // own render then waits for one GPU frame more, and the display fell
+        // a frame behind (the dust's three early scenes given up empty were
+        // its three PSP frames never shown, 2026-12-18). Not opened then:
+        // the frame's render finds the fence met.
+        if EARLY_RECHECK.load(Ordering::Relaxed) != 0 && !cursor.still_open(board) {
+            stats().early_closed += 1;
+            return false;
+        }
         self.render_count = render_count;
         let start = now();
         LOOP_START_US.store(start as u32, Ordering::Relaxed);
@@ -686,7 +719,7 @@ impl FrameLoop {
         {
             early.alpha_read = true;
         }
-        draw::draw_state(frame.vertices(), draw);
+        draw::draw_state(frame.vertices(), draw, indices);
         if HIDE_DRAWS.load(Ordering::Relaxed) == 1 && hidden_draws::colourless_depth_only(draw) {
             stats().depth_only_draws += 1;
             draw::draw_depth_only(frame, draw, indices);
@@ -792,7 +825,9 @@ impl FrameLoop {
             smooth: SMOOTH_TEXTURES.load(Ordering::Relaxed) != 0,
             wide: false,
             trace_address: TRACE_TEXTURE.load(Ordering::Relaxed),
-            loop_start_us: LOOP_START_US.load(Ordering::Relaxed),
+            // The rest's texture work counts from the publish
+            // (`TextureCache::resume_lookups`): the early scene began a wait ago.
+            loop_start_us: start as u32,
             render_targets: [0; super::MAX_RENDER_TARGETS],
         };
         textures::for_frame(frame, &info, &mut self.textures, &mut self.waiting, true);

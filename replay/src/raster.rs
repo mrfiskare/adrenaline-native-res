@@ -21,6 +21,7 @@ use nativeres_core::blend::{channel_mask, reads_destination_alpha, samples_targe
 use nativeres_core::frame::{draw_flags, ge_blend_term, test_flags, texture_flags, wide_variant, Draw, Frame, FrameVertex, TextureDescriptor};
 use nativeres_core::black_texels;
 use nativeres_core::zero_alpha;
+use nativeres_core::covered_tiles;
 use nativeres_core::hidden_draws::{self, HiddenDraws};
 use nativeres_core::offscreen;
 use nativeres_core::texture::{data_size, decode_texture, format, ALL_ROWS_OPAQUE};
@@ -67,6 +68,9 @@ thread_local! {
     // TexelMask), as draw.rs `texel_test`; counted in `ZERO_TEXEL_COUNT`.
     static ZERO_TEXELS: bool = std::env::var("REPLAY_ZERO_TEXELS").is_ok_and(|value| value == "1");
     static ZERO_TEXEL_COUNT: std::cell::Cell<u32> = const { std::cell::Cell::new(0) };
+    // `HOLE`: the 2x pixels [left, right) x [top, bottom) the draw leaves out (core
+    // covered_tiles: a later draw covers them), as their depth test does on the Vita.
+    static HOLE: std::cell::Cell<Option<[i32; 4]>> = const { std::cell::Cell::new(None) };
     // Debugging: REPLAY_REGION_CLIP=<pixels>: the scissor rounded out to tiles
     // of that many 2x pixels, as GXM's region clip applies it (the Vita: 32);
     // the pixels this changes are drawn past the PSP's scissor on the Vita.
@@ -224,6 +228,25 @@ pub fn render_frame(frame: &Frame, memory: &mut DumpMemory, previous: Option<&Or
         }
     }
 
+    // Debugging: REPLAY_TIE_LEVELS=1 prints the draws whose depth bias on
+    // the Vita is a level's (core `tie_levels`) and not the plain rule's.
+    if std::env::var_os("REPLAY_TIE_LEVELS").is_some() {
+        let mut levels = nativeres_core::tie_levels::TieLevels::new();
+        let (mut levelled, mut turned) = (0, 0);
+        for (index, draw) in frame.draws().iter().enumerate() {
+            let stored = frame.stored_indices(draw);
+            let bias = levels.bias(draw, frame.vertices(), stored, 8, 1);
+            let plain = nativeres_core::frame::cpu_corner_bias(draw, frame.vertices(), 8, 1);
+            if bias != plain {
+                let shape = stored.and_then(|stored| nativeres_core::tie_levels::flat_shape(draw, frame.vertices(), stored));
+                levelled += 1;
+                turned += shape.is_some_and(|shape| shape.turned) as u32;
+                println!("tie level: draw {index} bias {bias:?} plain {plain:?} tests {:x} {shape:?}", draw.tests);
+            }
+        }
+        println!("tie levels: {levelled} draws, {turned} of them turned");
+    }
+
     // Debugging: REPLAY_WINDING=1 prints per draw its triangles' screen
     // windings (signed area > 0 / < 0 / 0) and their x, y extent.
     if std::env::var_os("REPLAY_WINDING").is_some() {
@@ -314,6 +337,11 @@ pub fn render_frame(frame: &Frame, memory: &mut DumpMemory, previous: Option<&Or
     // them all in full, for comparing.
     let mut hidden = Box::new(HiddenDraws::new());
     let hiding = std::env::var_os("REPLAY_NO_HIDE").is_none();
+    // The tiles a later draw covers (core covered_tiles) are left out of the
+    // draws before it, as on the Vita. REPLAY_COVERED=0: not; 2: painted
+    // magenta right before that draw, which must not change the picture.
+    let covered_mode = std::env::var("REPLAY_COVERED").ok().and_then(|value| value.parse::<u8>().ok()).unwrap_or(1);
+    let mut cover = None;
     if hiding {
         let rows = |index: usize| -> u16 {
             let descriptor = &frame.textures()[index];
@@ -325,6 +353,17 @@ pub fn render_frame(frame: &Frame, memory: &mut DumpMemory, previous: Option<&Or
             }
         };
         hidden_draws::find(frame, &rows, &mut hidden);
+        let boxes = |index: usize| match textures.get(index) {
+            Some(Some(texture)) if rows(index) != ALL_ROWS_OPAQUE && matches!(frame.textures()[index].format, format::DXT1 | format::DXT5) => {
+                let opaque = texture.pixels.chunks(texture.width.max(1)).map(|row| row.iter().take_while(|&&texel| texel >> 24 == 0xFF).count() as u32);
+                nativeres_core::texture::OpaqueBox::from_rows(texture.width as u32, opaque)
+            }
+            _ => Default::default(),
+        };
+        cover = covered_tiles::find(frame, &rows, &boxes).filter(|_| covered_mode != 0);
+        if let Some(cover) = &cover {
+            println!("covered tiles: {cover:?}");
+        }
         if hidden.count() > 0 {
             let list: Vec<usize> = (0..frame.draws().len()).filter(|&index| hidden.is_hidden(index)).collect();
             println!("hidden draws: {} (painted over by a later draw): {list:?}", hidden.count());
@@ -469,6 +508,14 @@ pub fn render_frame(frame: &Frame, memory: &mut DumpMemory, previous: Option<&Or
             ),
         };
         GE_FILTER_DRAW.store(ge_filter, std::sync::atomic::Ordering::Relaxed);
+        // The Vita's program for added sprites takes the GE filter's loss off
+        // their alpha (core `SPRITE_FILTER_LOSS`; not where the GE's filter
+        // itself is modelled).
+        let sprite = SPRITE_LOSS.load(std::sync::atomic::Ordering::Relaxed)
+            && !ge_filter
+            && draw.tests & test_flags::ALPHA_TEST != 0
+            && nativeres_core::frame::sprite_program(draw.flags, nativeres_core::frame::read_variant(draw.flags, draw.blend, reads_target_alpha, true)).is_some();
+        ALPHA_LOSS.store(if sprite { nativeres_core::frame::SPRITE_FILTER_LOSS } else { 0 }, std::sync::atomic::Ordering::Relaxed);
         // On the PSP's pixel grid one texel per pixel: the nearest texel, as
         // the Vita draws it (core texel_grid; replay --no-texel-grid: off).
         // Per triangle the GE's offset from the texel's centre (core
@@ -510,6 +557,18 @@ pub fn render_frame(frame: &Frame, memory: &mut DumpMemory, previous: Option<&Or
                 draw.framebuffer, texture.address, texture.width, texture.height, texture.format, texture.flags,
                 draw.flags, draw.blend, draw.tests, draw.vertex_count, draw.flags & draw_flags::LINEAR_FILTER != 0
             );
+        }
+        let hole_pixels = |cover: &covered_tiles::Cover| {
+            let tile = nativeres_core::scissor::TILE as usize;
+            let hole = cover.hole;
+            [hole.x * tile, hole.y * tile, (hole.x + hole.width) * tile, (hole.y + hole.height) * tile].map(|edge| edge as i32)
+        };
+        HOLE.with(|cell| cell.set(cover.filter(|cover| draw.framebuffer == frame.shown_framebuffer && cover.covers(index)).map(|cover| hole_pixels(&cover))));
+        if let Some(cover) = cover.filter(|cover| covered_mode == 2 && cover.draw == index) {
+            let [left, top, right, bottom] = hole_pixels(&cover);
+            for y in top..bottom {
+                screen[y as usize * WIDTH + left as usize..y as usize * WIDTH + right as usize].fill(0x00FF_00FF);
+            }
         }
         NATIVE_DRAW.store(
             match native_mode() {
@@ -568,7 +627,32 @@ pub fn render_frame(frame: &Frame, memory: &mut DumpMemory, previous: Option<&Or
             // tests the depths the screen's draws left (core
             // `offscreen::shares_screen_depth`; it writes none).
             if shared_depth.contains(&draw.framebuffer) {
-                draw_one(picture, &mut depth, frame, draw_textures, draw);
+                // REPLAY_DEPTH_TILES=<depth>: the glow buffer's draws see
+                // that depth outside the tiles the Vita fills the screen's
+                // into (core `Feedback::depth_tiles`, region-clip blocks):
+                // the same picture with 0 and 1 = no draw tests depth there.
+                let poison = std::env::var("REPLAY_DEPTH_TILES").ok().and_then(|value| value.parse::<f32>().ok());
+                match poison.filter(|_| draw.framebuffer == frame.feedback.framebuffer) {
+                    Some(value) => {
+                        let run = offscreen::runs(frame.draws()).map(|(_, range)| range).find(|range| range.contains(&index)).unwrap_or(index..index + 1);
+                        let tiles = frame.feedback.depth_tiles(frame.draws(), run, 0);
+                        let mut inside = vec![false; WIDTH * HEIGHT];
+                        let side = nativeres_core::lit_tiles::TILE * 2;
+                        for rect in tiles.blocks().rects() {
+                            for y in rect.y * side..((rect.y + rect.height) * side).min(HEIGHT) {
+                                inside[y * WIDTH + rect.x * side..y * WIDTH + ((rect.x + rect.width) * side).min(WIDTH)].fill(true);
+                            }
+                        }
+                        let mut seen: Vec<f32> = depth.iter().zip(&inside).map(|(&depth, &inside)| if inside { depth } else { value }).collect();
+                        draw_one(picture, &mut seen, frame, draw_textures, draw);
+                        for ((depth, seen), inside) in depth.iter_mut().zip(seen).zip(inside) {
+                            if inside {
+                                *depth = seen;
+                            }
+                        }
+                    }
+                    None => draw_one(picture, &mut depth, frame, draw_textures, draw),
+                }
             } else {
                 draw_one(picture, picture_depth, frame, draw_textures, draw);
             }
@@ -1088,8 +1172,12 @@ fn draw_triangle(
         && channel_mask(draw.blend).rgb
         && SIXTEEN_BIT_GE_BLEND.load(std::sync::atomic::Ordering::Relaxed);
     let native = NATIVE_DRAW.load(std::sync::atomic::Ordering::Relaxed);
+    let hole = HOLE.with(|hole| hole.get());
     for y in min_y..max_y {
         for x in min_x..max_x {
+            if hole.is_some_and(|[left, top, right, bottom]| x >= left && x < right && y >= top && y < bottom) {
+                continue;
+            }
             let center = if native {
                 ((x & !1) as f32 + 1.0, (y & !1) as f32 + 1.0) // REPLAY_NATIVE: the PSP pixel's centre
             } else {
@@ -1217,6 +1305,9 @@ fn draw_triangle(
             if alpha_test {
                 let alpha = (source.a.clamp(0.0, 1.0) * 255.0 + 0.5) as u32;
                 if !passes(alpha_function, alpha & alpha_mask, alpha_reference & alpha_mask) {
+                    if lab_zero_test() {
+                        note_zero_test(draw, alpha, target_bits, dither_matrix, index, screen[index]);
+                    }
                     if counting {
                         frag_stats::alpha_killed();
                     }
@@ -1305,6 +1396,10 @@ fn draw_triangle(
 /// (`ge_math::GE_EXACT_DEPTH`), 9 the same with float clip coordinates and
 /// the GE's viewport steps, 10 the GE's clip coordinates and a float
 /// viewport; 3 (default) as above.
+/// A triangle with one depth at its corners has it at every pixel (true),
+/// or its plane's (false: `--plane-flat-depth`, before 2026-12-18).
+pub static FLAT_DEPTH: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(true);
+
 fn psp_depth(linear: [f32; 3], corners: &[FrameVertex; 3]) -> f32 {
     let mode = DEPTH_MODE.with(|mode| *mode);
     let vertex = |corner: &FrameVertex| {
@@ -1315,7 +1410,21 @@ fn psp_depth(linear: [f32; 3], corners: &[FrameVertex; 3]) -> f32 {
             _ => z,
         }
     };
-    let plane = linear[0] * vertex(&corners[0]) + linear[1] * vertex(&corners[1]) + linear[2] * vertex(&corners[2]);
+    // Corners at one depth: that depth at every pixel, as on the GE (whole
+    // numbers) and, by its bias levels, on the Vita (core `tie_levels`).
+    // The plane's float weights don't add up to 1 everywhere: far from
+    // off-screen corners it came out a whole unit nearer, and the next
+    // draw at that depth failed there (NFS UR's race settings: five pixels
+    // of the needle under the panel).
+    let [a, b, c] = [vertex(&corners[0]), vertex(&corners[1]), vertex(&corners[2])];
+    if a == b && b == c && FLAT_DEPTH.load(std::sync::atomic::Ordering::Relaxed) {
+        return match mode {
+            2 | 5 | 7 => a,
+            1 | 3 | 8..=10 => a.floor(),
+            _ => a.round(),
+        } / 65535.0;
+    }
+    let plane = linear[0] * a + linear[1] * b + linear[2] * c;
     // + 0.01: a flat draw's plane lands on its whole value, give or take the
     // float weights' rounding (PPSSPP's fragment rounding does the same).
     (match mode {
@@ -1354,7 +1463,7 @@ fn ge_shade(texel: Color, vertex: Color, specular: Option<Color>, fog: f32, draw
         modulate(vertex.r, texel.r, scale, specular[0]),
         modulate(vertex.g, texel.g, scale, specular[1]),
         modulate(vertex.b, texel.b, scale, specular[2]),
-        modulate(vertex.a, texel.a, 1, 0),
+        (modulate(vertex.a, texel.a, 1, 0) - ALPHA_LOSS.load(std::sync::atomic::Ordering::Relaxed) as i32).max(0),
     ];
     if draw.flags & draw_flags::FOG != 0 {
         let f8 = ((fog.clamp(0.0, 1.0) * 256.0 + 0.01).floor() as i32).min(255);
@@ -1403,6 +1512,53 @@ fn blend(packed: u32, source: Color, destination: Color) -> Color {
 thread_local! {
     /// Lab: REPLAY_BLEND_STATS=1 counts the pixels of blends the Vita leaves to GXM, per kind.
     static BLEND_STATS: std::cell::RefCell<std::collections::BTreeMap<String, (u64, std::collections::BTreeSet<usize>)>> = Default::default();
+}
+
+thread_local! {
+    /// Lab: REPLAY_ZERO_TEST=1, per draw: alpha-test rejects of alpha 0 and
+    /// the ones that would change the pixel if drawn (`note_zero_test`).
+    static ZERO_TEST: std::cell::RefCell<std::collections::BTreeMap<usize, (u64, u64)>> = Default::default();
+}
+
+fn lab_zero_test() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("REPLAY_ZERO_TEST").is_some())
+}
+
+/// A fragment of alpha 0 that `draw`'s alpha test rejected, where the test
+/// rejects only alpha 0 and the Vita may draw without it
+/// (`zero_alpha::rejecting_zero_changes_nothing`, 16-bit dithered targets):
+/// would the dither and cut change the pixel?
+fn note_zero_test(draw: &Draw, alpha: u32, target_bits: Option<[u32; 4]>, dither_matrix: u64, index: usize, pixel: u32) {
+    let function = draw.tests >> test_flags::ALPHA_FUNCTION_SHIFT & 7;
+    let reference = draw.tests >> test_flags::ALPHA_REFERENCE_SHIFT & 0xFF;
+    let mask = draw.tests >> test_flags::ALPHA_MASK_SHIFT & 0xFF;
+    let only_zero = mask == 0xFF && matches!((function, reference), (3, 0) | (6, 0) | (7, 1));
+    let undithered = Draw { flags: draw.flags & !draw_flags::DITHER, ..*draw };
+    if alpha != 0 || !only_zero || draw.flags & draw_flags::DITHER == 0 || !zero_alpha::rejecting_zero_changes_nothing(&undithered) {
+        return;
+    }
+    let Some(bits) = target_bits else { return };
+    let dither = nativeres_core::frame::dither_value(dither_matrix, (index % WIDTH) / 2, (index / WIDTH) / 2);
+    let changed = [0, 8, 16].iter().zip(bits).any(|(&shift, bits)| {
+        let value = (pixel >> shift) & 0xFF;
+        nativeres_core::frame::quantize_like_the_ge(value as i32, dither, bits) as u32 != value
+    });
+    ZERO_TEST.with(|stats| {
+        let mut stats = stats.borrow_mut();
+        let entry = stats.entry(CURRENT_DRAW.with(|d| d.get())).or_default();
+        entry.0 += 1;
+        entry.1 += changed as u64;
+    });
+}
+
+/// Prints `ZERO_TEST` (REPLAY_ZERO_TEST).
+pub fn print_zero_test() {
+    ZERO_TEST.with(|stats| {
+        for (draw, (rejected, changed)) in stats.borrow().iter() {
+            println!("zerotest draw {draw}: rejected {rejected} changed {changed}");
+        }
+    });
 }
 
 fn lab_blend_stats() -> bool {
@@ -1482,6 +1638,10 @@ fn native_mode() -> u8 {
     *MODE.get_or_init(|| std::env::var("REPLAY_NATIVE").ok().and_then(|value| value.parse().ok()).unwrap_or(0))
 }
 
+/// Added sprites with the Vita program's alpha (`--no-sprite-loss`: off).
+pub static SPRITE_LOSS: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(true);
+/// What the draw being drawn loses of its alpha after the texture function.
+static ALPHA_LOSS: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
 /// Whether the draw being drawn filters as the GE does (`Filter::Ge`).
 static GE_FILTER_DRAW: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 /// The draw being drawn takes the nearest texel whatever its filter (core

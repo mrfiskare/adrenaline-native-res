@@ -47,8 +47,14 @@ pub const KEEP_FRAMES: u32 = 120;
 /// thread (up to 600 KiB, ~1.6 ms) made Final Fantasy's battle-start rays
 /// miss every third vblank.
 pub const RECENT_FRAMES: u32 = 2;
-/// Blocks after an unready one that are requested with it.
-pub const LOOKAHEAD_BLOCKS: usize = 64;
+/// Blocks after an unready one that are requested with it. A model's lists
+/// and vertices often lie together: Monster Hunter Freedom's dragon reads
+/// from 0x0414E000 to past 0x0415E000, and with 64 blocks its vertices
+/// beyond them missed after the walk's first wait, so its arrival frame was
+/// held back (2026-12-18). The copy of 64 KiB more adds ~0.7 ms to such a
+/// wait (MHF's quest, a list block missed every 15-25 s: 2.7-3.0 -> 3.4-3.9
+/// ms).
+pub const LOOKAHEAD_BLOCKS: usize = 128;
 /// A ready block read again after this many frames without reads is
 /// distrusted for [`DISTRUST_FRAMES`] frames. The plugin keeps only the
 /// recently read ranges current at each enqueue (copied whole, or checked in
@@ -90,6 +96,10 @@ pub const MAX_SPAN_BYTES: u32 = 1024;
 /// All spans together at most: the plugin copies every one of them at each
 /// list enqueue, in the game's thread (~7 us per KiB).
 pub const SPAN_LIST_BYTES: u32 = 16 * 1024;
+
+/// A palette pool is listed in spans of this size (what the plugin copies at
+/// once with interrupts off, `psp_copy::COPY_PIECE_BYTES`).
+const POOL_PIECE_BYTES: u32 = crate::psp_copy::COPY_PIECE_BYTES;
 
 /// Unready spans' blocks remembered per frame (`VramRequests::span_ready`);
 /// past that, their reads ask for the blocks.
@@ -138,7 +148,11 @@ impl Plan {
 /// distrust after a pause, unlike blocks). Spans unread for [`KEEP_FRAMES`]
 /// frames leave the list. A read that can't be a span (too big, across a
 /// block, list full) is not handled here: the caller asks for its blocks.
+///
+/// Where a game keeps its palettes in one place ([`PalettePool`]), that
+/// place is listed as a whole.
 pub struct SpanRequests {
+    pool: PalettePool,
     entries: [SpanEntry; MAX_SPANS],
     /// Entries in use, sorted by (offset, size).
     count: usize,
@@ -146,6 +160,104 @@ pub struct SpanRequests {
     bytes: u32,
     /// The list differs from the one last published.
     changed: bool,
+}
+
+/// **A game's palette pool** (`game_quirks::palette_pool`): the part of VRAM
+/// it keeps all its palettes in, copied as a whole at each list enqueue once
+/// one of them is read, instead of palette by palette.
+///
+/// Need for Speed Underground Rivals keeps ~160 palettes in the last 46 KiB
+/// of VRAM. A palette not on the list yet makes the walk wait until the
+/// plugin's copy thread runs, i.e. until the game idles: 12-21 ms with the
+/// game waiting for the walk after it, a 37-47 ms game frame each time a
+/// texture came into view that no frame of the last [`KEEP_FRAMES`] had
+/// drawn (9 in 75 s of driving, 2026-12-15). The whole pool's copy takes
+/// 0.2-0.4 ms more than its ~40 listed palettes' did, and the blocks no
+/// longer read there (below) save the enqueue's check as much.
+///
+/// The game fills VRAM with textures from below and with palettes from the
+/// end down, and they meet at another place on every stretch of track: the
+/// pool starts where the highest texture requested ends (`start`).
+///
+/// As exact as single spans: the same copy at the same moments. The
+/// capture's block reads in it (a palette that changes every frame, read at
+/// the walk's start: `early_palettes`) are answered from it too
+/// ([`VramRequests::block_ready`]); as blocks they brought
+/// [`LOOKAHEAD_BLOCKS`] more. No texture may lie in it: a span's copy is not
+/// counted in `psp_link::VramRequestTable::changes`, the plugin's check of a
+/// texture in the same bytes would find them copied already, and the display
+/// would never hear that the texture changed. (What else goes by the
+/// plugin's change stamps is safe: while they are kept, a span's copy stamps
+/// what it changes.)
+#[derive(Clone, Copy)]
+struct PalettePool {
+    /// The most it may take (the game's; size 0: none).
+    range: VramRange,
+    /// Where it starts now: the end of the last texture in `range`.
+    start: u32,
+    /// `frame + 1` of the frame that last read a palette in it.
+    last_used: u32,
+    listed: bool,
+    /// The plugin's copy holds it from here to its end, and keeps it up to
+    /// date; `NOT_COPIED`: none of it.
+    ready_from: u32,
+    /// As `ready_from` once the published generation is copied.
+    pending_from: u32,
+}
+
+/// `PalettePool::ready_from`: nothing.
+const NOT_COPIED: u32 = u32::MAX;
+
+impl PalettePool {
+    const NONE: PalettePool = PalettePool::of(VramRange { offset: 0, size: 0 });
+
+    const fn of(range: VramRange) -> PalettePool {
+        PalettePool { range, start: range.offset, last_used: 0, listed: false, ready_from: NOT_COPIED, pending_from: NOT_COPIED }
+    }
+
+    fn end(&self) -> u32 {
+        self.range.offset + self.range.size
+    }
+
+    fn holds(&self, range: VramRange) -> bool {
+        range.offset >= self.start && range.offset + range.size <= self.end()
+    }
+
+    /// The textures requested end at `textures_end` (of those that reach
+    /// into `range`). True if the part to copy changed.
+    ///
+    /// What is above a later start was copied with the rest; below an
+    /// earlier one it has to be copied first (`ready_from`). However little
+    /// lower the textures end, it goes down there: the game puts palettes in
+    /// that room. (A new table for the plugin each time, but a texture that
+    /// comes and goes with the view counts for [`KEEP_FRAMES`] frames more.)
+    fn set_start(&mut self, textures_end: u32) -> bool {
+        let start = textures_end.next_multiple_of(4).clamp(self.range.offset, self.end());
+        if start == self.start {
+            return false;
+        }
+        self.start = start;
+        self.ready_from = self.ready_from.max(start);
+        self.pending_from = self.pending_from.max(start);
+        self.listed
+    }
+
+    /// The spans it takes in the plugin's list (one per `POOL_PIECE_BYTES`).
+    fn pieces(&self) -> impl Iterator<Item = VramRange> {
+        let end = self.end();
+        (self.start..end)
+            .step_by(POOL_PIECE_BYTES as usize)
+            .map(move |offset| VramRange { offset, size: (end - offset).min(POOL_PIECE_BYTES) })
+    }
+
+    /// The most `pieces` can be.
+    fn most_pieces(&self) -> usize {
+        self.range.size.div_ceil(POOL_PIECE_BYTES) as usize
+    }
+
+    fn unlist(&mut self) {
+        (self.listed, self.ready_from, self.pending_from) = (false, NOT_COPIED, NOT_COPIED);
+    }
 }
 
 #[derive(Clone, Copy)]
@@ -163,20 +275,47 @@ impl SpanRequests {
     const EMPTY: SpanEntry = SpanEntry { range: VramRange { offset: 0, size: 0 }, last_used: 0, ready: false, pending: false };
 
     pub const fn new() -> Self {
-        SpanRequests { entries: [Self::EMPTY; MAX_SPANS], count: 0, bytes: 0, changed: false }
+        SpanRequests { pool: PalettePool::NONE, entries: [Self::EMPTY; MAX_SPANS], count: 0, bytes: 0, changed: false }
     }
 
-    /// The spans to publish, sorted.
+    /// Nothing listed; the game's pool stays known.
+    fn emptied(&self) -> Self {
+        let mut empty = Self::new();
+        empty.pool = PalettePool::of(self.pool.range);
+        empty
+    }
+
+    /// The spans to publish ([`SpanRequests::len`] of them): the single ones
+    /// sorted, then the palette pool's.
     pub fn ranges(&self) -> impl Iterator<Item = VramRange> + '_ {
-        self.entries[..self.count].iter().map(|entry| entry.range)
+        let single = self.entries[..self.count].iter().map(|entry| entry.range);
+        single.chain(self.pool.pieces().filter(|_| self.pool.listed))
     }
 
     pub fn len(&self) -> usize {
-        self.count
+        self.count + if self.pool.listed { self.pool.pieces().count() } else { 0 }
     }
 
     pub fn is_empty(&self) -> bool {
-        self.count == 0
+        self.len() == 0
+    }
+
+    /// Takes the game's palette pool (size 0: none).
+    fn set_pool(&mut self, range: VramRange) {
+        if range != self.pool.range {
+            self.changed |= self.pool.listed;
+            self.pool = PalettePool::of(range);
+        }
+    }
+
+    /// `read` of `range` in the pool.
+    fn read_pool(&mut self, range: VramRange, mark: u32) -> bool {
+        self.pool.last_used = mark;
+        if !self.pool.listed {
+            self.pool.listed = true;
+            self.changed = true;
+        }
+        range.offset >= self.pool.ready_from
     }
 
     /// The list differs from the one last published.
@@ -188,6 +327,10 @@ impl SpanRequests {
     /// Some(true) if the plugin's copy holds it, Some(false) if it is
     /// requested now (or still on its way), None if it can't be a span.
     fn read(&mut self, range: VramRange, mark: u32) -> Option<bool> {
+        let in_pool = self.pool.holds(range);
+        if in_pool && self.read_pool(range, mark) {
+            return Some(true);
+        }
         let key = |entry: &SpanEntry| (entry.range.offset, entry.range.size);
         let found = self.entries[..self.count].binary_search_by_key(&(range.offset, range.size), key);
         match found {
@@ -196,8 +339,11 @@ impl SpanRequests {
                 entry.last_used = mark;
                 Some(entry.ready)
             }
+            // With the pool's copy; a span from before it was listed (above)
+            // serves until then.
+            Err(_) if in_pool => Some(false),
             Err(index) => {
-                if self.count == MAX_SPANS || self.bytes + range.size > SPAN_LIST_BYTES {
+                if self.count == MAX_SPANS - self.pool.most_pieces() || self.bytes + range.size > SPAN_LIST_BYTES {
                     return None;
                 }
                 self.entries.copy_within(index..self.count, index + 1);
@@ -224,13 +370,18 @@ impl SpanRequests {
             }
         }
         self.count = kept;
+        if self.pool.listed && frame.wrapping_sub(self.pool.last_used) >= KEEP_FRAMES {
+            self.pool.unlist();
+            self.changed = true;
+        }
     }
 
     /// The list was published: its unready spans get ready once that
     /// generation is copied. True if any is pending.
     fn published(&mut self) -> bool {
         self.changed = false;
-        let mut any = false;
+        self.pool.pending_from = if self.pool.listed { self.pool.start } else { NOT_COPIED };
+        let mut any = self.pool.pending_from < self.pool.ready_from;
         for entry in &mut self.entries[..self.count] {
             entry.pending = !entry.ready;
             any |= entry.pending;
@@ -240,6 +391,8 @@ impl SpanRequests {
 
     /// The published generation was copied.
     fn note_copied(&mut self) {
+        self.pool.ready_from = self.pool.ready_from.min(self.pool.pending_from);
+        self.pool.pending_from = NOT_COPIED;
         for entry in &mut self.entries[..self.count] {
             entry.ready |= entry.pending;
             entry.pending = false;
@@ -349,8 +502,9 @@ impl VramRequests {
 
     /// Forgets everything (not recording; the next plan is empty).
     pub fn reset(&mut self) {
-        let (frame, pre_refresh, spans_on) = (self.frame, self.pre_refresh, self.spans_on);
+        let (frame, pre_refresh, spans_on, spans) = (self.frame, self.pre_refresh, self.spans_on, self.spans.emptied());
         *self = Self::new();
+        self.spans = spans;
         self.frame = frame;
         self.pre_refresh = pre_refresh;
         self.spans_on = spans_on;
@@ -364,10 +518,25 @@ impl VramRequests {
     pub fn set_spans_on(&mut self, on: bool) {
         if on != self.spans_on {
             self.spans_on = on;
-            self.spans = SpanRequests::new();
+            self.spans = self.spans.emptied();
             // An empty list differs from the one the plugin may hold.
             self.spans.changed = true;
         }
+    }
+
+    /// The part of VRAM the game keeps its palettes in
+    /// (`game_quirks::palette_pool`), copied as a whole; `None`: every
+    /// palette a span of its own.
+    pub fn set_palette_pool(&mut self, pool: Option<VramRange>) {
+        self.spans.set_pool(pool.unwrap_or_default());
+    }
+
+    /// The palette pool starts behind the kept texture ranges' ends.
+    fn place_palette_pool(&mut self) {
+        let pool = &mut self.spans.pool;
+        let ends = self.texture_ranges[..self.texture_count].iter().map(|range| range.offset + range.size);
+        let last = ends.filter(|&end| end > pool.range.offset).max().unwrap_or(0);
+        self.spans.changed |= pool.set_start(last);
     }
 
     pub fn spans_on(&self) -> bool {
@@ -383,7 +552,8 @@ impl VramRequests {
     /// an exact span ([`SpanRequests`]): Some(true) if the plugin's copy
     /// holds it, Some(false) if not yet (requested now; counted as missing,
     /// as an unready block), None if it can't be a span (spans off, too big,
-    /// across a block, the list full): then ask for its blocks
+    /// across two blocks outside the palette pool, the list full): then ask
+    /// for its blocks
     /// ([`VramRequests::block_ready`]).
     pub fn span_ready(&mut self, address: u32, bytes: u32) -> Option<bool> {
         if !self.spans_on || bytes == 0 || bytes > MAX_SPAN_BYTES {
@@ -391,10 +561,12 @@ impl VramRequests {
         }
         let offset = address.checked_sub(VRAM_START)?;
         let last = offset.checked_add(bytes - 1)?;
-        if last >= VRAM_SIZE || offset / BLOCK_SIZE != last / BLOCK_SIZE {
+        let range = VramRange { offset, size: bytes };
+        let one_block = offset / BLOCK_SIZE == last / BLOCK_SIZE;
+        if last >= VRAM_SIZE || !(one_block || self.spans.pool.holds(range)) {
             return None;
         }
-        let ready = self.spans.read(VramRange { offset, size: bytes }, self.frame + 1)?;
+        let ready = self.spans.read(range, self.frame + 1)?;
         if !ready {
             if self.first_missing == 0 {
                 self.first_missing = address;
@@ -445,6 +617,17 @@ impl VramRequests {
         if block >= BLOCKS {
             return false;
         }
+        let range = VramRange { offset: block as u32 * BLOCK_SIZE, size: BLOCK_SIZE };
+        if self.spans_on && self.spans.pool.holds(range) {
+            let ready = self.spans.read_pool(range, self.frame + 1);
+            if !ready {
+                if self.first_missing == 0 {
+                    self.first_missing = address;
+                }
+                self.missing += 1;
+            }
+            return ready;
+        }
         if !self.ready[block] && self.span_wait_blocks[..self.span_wait_count].contains(&(block as u16)) {
             // The read of a span just requested (counted missing there).
             return false;
@@ -471,6 +654,9 @@ impl VramRequests {
                 // as missing, so the walk stops here and waits, and copied
                 // again in full.
                 self.refresh_wanted[block] = true;
+                if self.first_missing == 0 {
+                    self.first_missing = address;
+                }
                 self.missing += 1;
                 return false;
             }
@@ -497,6 +683,39 @@ impl VramRequests {
             && self.ready[block]
             && self.distrusted_until[block] != 0
             && (self.distrusted_until[block].wrapping_sub(self.frame) as i32) > 0
+    }
+
+    /// `block_ready` for a check that reads nothing itself (the walk's kept
+    /// blocks, `kept_unchanged`): a no requests the block but is not a
+    /// missing read, the read that follows counts its own. Counted twice,
+    /// a block that the read then waited for still left the frame incomplete
+    /// (Monster Hunter Freedom's quest, a list block back every 8-60 s:
+    /// its frame held back although the copy had come).
+    pub fn ready_now(&mut self, address: u32) -> bool {
+        let (missing, first_missing) = (self.missing, self.first_missing);
+        let ready = self.block_ready(address);
+        if !ready {
+            self.missing = missing;
+            self.first_missing = first_missing;
+        }
+        ready
+    }
+
+    /// After `block_ready` said no to a data read (vertices, indices,
+    /// palettes) at `address`: waiting for the plugin's copy right there can
+    /// make the block ready within the frame. Always so for a block only
+    /// distrusted; with `never_copied` also for a block that is not in the
+    /// copy yet (its run was requested by the failed read, so the mid-frame
+    /// plan carries it). Monster Hunter Freedom entering a quest
+    /// (2026-12-18): the new map's lists were waited for, its index and
+    /// vertex blocks were not, and the map's first two frames were held back.
+    pub fn wait_helps(&self, address: u32, never_copied: bool) -> bool {
+        self.distrusted(address) || (never_copied && (VRAM_START..VRAM_START + VRAM_SIZE).contains(&address))
+    }
+
+    /// A published plan's copy is still out (`note_copied`).
+    pub fn copy_pending(&self) -> bool {
+        self.any_pending
     }
 
     /// Neither read nor copied again in full for STALE_FRAMES frames or
@@ -643,6 +862,7 @@ impl VramRequests {
             }
         }
         self.forget_old_texture_ranges();
+        self.place_palette_pool();
         self.spans.forget_old(self.frame);
         self.span_wait_count = 0;
 
@@ -1043,6 +1263,202 @@ mod tests {
         assert_eq!(requests.span_ready(palette(1), 64), Some(true), "the other stays ready");
     }
 
+    const POOL: VramRange = VramRange { offset: 0x1F_4800, size: 0xB800 };
+
+    fn pooled() -> Box<VramRequests> {
+        let mut requests = Box::new(VramRequests::new());
+        requests.set_spans_on(true);
+        requests.set_palette_pool(Some(POOL));
+        requests
+    }
+
+    #[test]
+    fn a_palette_never_read_before_is_ready_with_its_pool() {
+        let mut requests = pooled();
+        assert!(requests.spans().is_empty(), "not asked for before a palette in it is read");
+        assert_eq!(requests.span_ready(VRAM_START + 0x1F_5300, 64), Some(false));
+        let plan = frame(&mut requests, 0, 1);
+        assert_eq!(plan.count, 0, "no block for it");
+        let ranges: Vec<_> = requests.spans().ranges().collect();
+        assert_eq!(ranges.len(), requests.spans().len());
+        assert_eq!((ranges[0].offset, ranges.iter().map(|range| range.size).sum::<u32>()), (POOL.offset, POOL.size));
+        assert!(ranges.windows(2).all(|pair| pair[0].offset + pair[0].size == pair[1].offset), "without gaps");
+        assert!(ranges.iter().all(|range| range.size <= crate::psp_copy::COPY_PIECE_BYTES));
+        assert_eq!(requests.span_ready(VRAM_START + 0x1F_5300, 64), Some(false), "generation 1 not copied yet");
+        frame(&mut requests, 1, 2);
+        requests.take_missing();
+        // NFS, 2026-12-15: each of these had the walk wait 12-21 ms.
+        for (offset, bytes) in [(0x1F_5280, 64), (0x1F_6000, 64), (0x1F_C800, 1024), (0x1F_FC00, 1024), (POOL.offset, 64)] {
+            assert_eq!(requests.span_ready(VRAM_START + offset, bytes), Some(true), "{offset:x}");
+        }
+        assert_eq!(requests.take_missing(), 0);
+        assert!(!requests.spans().changed(), "and the list stays as it is");
+        assert_eq!(requests.span_ready(VRAM_START + POOL.offset - 64, 64), Some(false), "one outside is a span of its own");
+        assert_eq!(requests.spans().ranges().next(), Some(VramRange { offset: POOL.offset - 64, size: 64 }));
+    }
+
+    #[test]
+    fn a_pool_nobody_reads_leaves_the_list() {
+        let mut requests = pooled();
+        requests.span_ready(VRAM_START + 0x1F_5300, 64);
+        for generation in 1..=KEEP_FRAMES - 1 {
+            frame(&mut requests, generation - 1, generation);
+            assert!(!requests.spans().is_empty(), "plan {generation}");
+        }
+        frame(&mut requests, KEEP_FRAMES - 1, KEEP_FRAMES);
+        frame(&mut requests, KEEP_FRAMES, KEEP_FRAMES + 1);
+        assert!(requests.spans().is_empty());
+        assert_eq!(requests.span_ready(VRAM_START + 0x1F_5300, 64), Some(false), "its copy is old: asked for again");
+    }
+
+    #[test]
+    fn a_pool_starts_where_the_textures_end() {
+        // A span's copy isn't reported as a change: the display would never
+        // hear that a texture in the pool changed.
+        let mut requests = pooled();
+        let high = VRAM_START + 0x1F_FC00;
+        let low = VRAM_START + 0x1F_4C80;
+        let starts = |requests: &VramRequests| requests.spans().ranges().next().map(|range| range.offset);
+        let with_texture = |requests: &mut VramRequests, end: u32, copied: u32, generation: u32| {
+            let texture = VramRange { offset: end - 0x200, size: 0x200 };
+            requests.plan(Some(&mut [texture].into_iter()), copied);
+            requests.published(generation);
+        };
+        requests.span_ready(high, 1024);
+        with_texture(&mut requests, 0x1F_0000, 0, 1);
+        assert_eq!(starts(&requests), Some(POOL.offset), "a texture below it");
+        with_texture(&mut requests, 0x1F_5180, 1, 2);
+        assert_eq!(starts(&requests), Some(0x1F_5180), "one that reaches into it");
+        assert_eq!(requests.span_ready(high, 1024), Some(true), "the rest stays as it was copied");
+        assert_eq!(requests.span_ready(low, 64), Some(false), "a palette below is a span of its own");
+        assert_eq!(starts(&requests), Some(0x1F_4C80));
+        with_texture(&mut requests, 0x1F_5180, 2, 3);
+        // That texture is no longer used; the palettes still are.
+        let mut generation = 4;
+        for _ in 0..=KEEP_FRAMES {
+            with_texture(&mut requests, 0x1F_4C00, generation - 1, generation);
+            assert_eq!(requests.span_ready(high, 1024), Some(true));
+            generation += 1;
+        }
+        assert_eq!(requests.spans().ranges().last().map(|range| range.offset + range.size), Some(VRAM_SIZE));
+        assert_eq!(starts(&requests), Some(0x1F_4C00), "back down to the textures that are left");
+    }
+
+    #[test]
+    fn the_pool_follows_the_textures_of_the_track() {
+        // NFS's Nexus East (2026-12-16): at the start textures end at
+        // 0x1F4380; later they end at 0x1F3D00 and the palettes begin at
+        // 0x1F3EA0. Each of these had the walk wait 14 to 25 ms.
+        let mut requests = Box::new(VramRequests::new());
+        requests.set_spans_on(true);
+        requests.set_palette_pool(crate::game_quirks::palette_pool(b"ULES00025"));
+        let high = VRAM_START + 0x1F_FC00;
+        let mut generation = 1;
+        let mut frames = |requests: &mut VramRequests, textures_end: u32, count: u32| {
+            for _ in 0..count {
+                requests.span_ready(high, 1024);
+                let texture = VramRange { offset: textures_end - 0x200, size: 0x200 };
+                requests.plan(Some(&mut [texture].into_iter()), generation - 1);
+                requests.published(generation);
+                generation += 1;
+            }
+        };
+        frames(&mut requests, 0x1F_4380, 3);
+        assert_eq!(requests.span_ready(high, 1024), Some(true));
+        frames(&mut requests, 0x1F_3D00, KEEP_FRAMES + 4);
+        for offset in [0x1F_3EA0, 0x1F_3F60, 0x1F_4060, 0x1F_40A0, 0x1F_4160, 0x1F_41E0] {
+            assert_eq!(requests.span_ready(VRAM_START + offset, 64), Some(true), "{offset:x}");
+        }
+    }
+
+    #[test]
+    fn a_palette_across_two_blocks_is_answered_from_the_pool() {
+        // NFS's Nexus East (2026-12-16): 64 bytes at 0x1F3FE0. Asked for as
+        // blocks they were distrusted after a pause: 16-24 ms waits.
+        let mut requests = pooled();
+        let palette = VRAM_START + 0x1F_7FE0;
+        assert_eq!(requests.span_ready(palette, 64), Some(false), "the pool is asked for");
+        requests.plan(Some(&mut no_textures()), 0);
+        requests.published(1);
+        requests.plan(Some(&mut no_textures()), 1);
+        assert_eq!(requests.span_ready(palette, 64), Some(true));
+        // Outside the pool a span lies in one block.
+        assert_eq!(requests.span_ready(VRAM_START + 0x10_03E0, 64), None);
+    }
+
+    #[test]
+    fn a_pool_grown_downwards_is_ready_there_once_copied() {
+        let mut requests = pooled();
+        let (high, low, lower) = (VRAM_START + 0x1F_FC00, VRAM_START + 0x1F_6000, VRAM_START + 0x1F_5000);
+        let start = |requests: &VramRequests| requests.spans().ranges().find(|range| range.size > 64).map(|range| range.offset);
+        requests.span_ready(high, 1024);
+        requests.plan(Some(&mut [VramRange { offset: 0x1F_9000, size: 0x200 }].into_iter()), 0);
+        requests.published(1);
+        // The texture is not drawn again: its range is kept a while.
+        let mut generation = 1;
+        while start(&requests) != Some(POOL.offset) {
+            assert_eq!(requests.span_ready(high, 1024), Some(generation > 1));
+            assert_eq!(requests.span_ready(lower, 64), Some(generation > 2));
+            requests.plan(Some(&mut no_textures()), generation);
+            requests.published(generation + 1);
+            generation += 1;
+        }
+        assert!(generation > KEEP_FRAMES);
+        assert_eq!(start(&requests), Some(POOL.offset));
+        assert_eq!(requests.span_ready(low, 64), Some(false), "not copied yet");
+        assert_eq!(requests.span_ready(lower, 64), Some(true), "its own span serves until then");
+        assert_eq!(requests.span_ready(high, 1024), Some(true), "still kept up to date");
+        frame(&mut requests, generation, generation + 1);
+        assert_eq!(requests.span_ready(low, 64), Some(true));
+    }
+
+    #[test]
+    fn block_reads_in_the_pool_are_answered_from_it() {
+        // NFS's four palettes that change every frame are read at the walk's
+        // start, as blocks (`early_palettes`).
+        let mut requests = pooled();
+        let block = VRAM_START + 0x1F_8000;
+        assert!(!requests.block_ready(block));
+        assert_eq!(requests.take_missing(), 1);
+        assert_eq!(frame(&mut requests, 0, 1).count, 0, "no blocks, none ahead");
+        assert!(!requests.block_ready(block), "generation 1 not copied yet");
+        frame(&mut requests, 1, 2);
+        for _ in 0..STALE_FRAMES + 2 {
+            frame(&mut requests, 2, 3);
+        }
+        assert!(requests.block_ready(block), "never distrusted: copied at every enqueue");
+        assert!(!requests.block_ready(VRAM_START + POOL.offset - BLOCK_SIZE), "a block outside is a block");
+        assert_eq!(requests.plan(Some(&mut no_textures()), 3).count, 1);
+        assert!(requests.block_ready(block));
+        assert!(!requests.spans().changed());
+    }
+
+    #[test]
+    fn single_spans_leave_room_for_the_pool() {
+        let mut requests = pooled();
+        let mut taken = 0;
+        while requests.span_ready(block_address(taken) + 0x100, 64).is_some() {
+            taken += 1;
+        }
+        requests.span_ready(VRAM_START + 0x1F_5300, 64);
+        assert_eq!(requests.spans().len(), MAX_SPANS);
+        requests.set_palette_pool(None);
+        assert_eq!(requests.spans().len(), taken as usize);
+        assert!(requests.spans().changed());
+    }
+
+    #[test]
+    fn a_pool_survives_a_reset_unlisted() {
+        let mut requests = pooled();
+        requests.span_ready(VRAM_START + 0x1F_5300, 64);
+        frame(&mut requests, 0, 1);
+        frame(&mut requests, 1, 2);
+        requests.reset();
+        assert!(requests.spans().is_empty() && requests.spans().changed());
+        assert_eq!(requests.span_ready(VRAM_START + 0x1F_5300, 64), Some(false));
+        assert!(requests.spans().len() > 1, "the game's pool is still known");
+    }
+
     #[test]
     fn spans_off_forgets_them() {
         let mut requests = Box::new(VramRequests::new());
@@ -1075,8 +1491,8 @@ mod tests {
         // The plugin copied generation 1: ready from the next plan on.
         frame(&mut requests, 1, 1);
         assert!(requests.block_ready(list));
-        assert!(requests.block_ready(list + 63 * BLOCK_SIZE), "the look-ahead blocks too");
-        assert!(!requests.block_ready(list + 64 * BLOCK_SIZE));
+        assert!(requests.block_ready(list + (LOOKAHEAD_BLOCKS as u32 - 1) * BLOCK_SIZE), "the look-ahead blocks too");
+        assert!(!requests.block_ready(list + LOOKAHEAD_BLOCKS as u32 * BLOCK_SIZE));
         assert_eq!(requests.take_missing(), 1);
     }
 
@@ -1092,11 +1508,12 @@ mod tests {
         assert!(requests.block_ready(known));
         let frame_number = requests.frame;
 
-        let sublist = block_address(0x153);
+        // (19 blocks past the known block's look-ahead, as in the field.)
+        let sublist = block_address(0x100 + LOOKAHEAD_BLOCKS as u32 + 0x13);
         assert!(!requests.block_ready(sublist));
         let plan = requests.plan_mid_frame(1);
         assert_eq!(requests.frame, frame_number, "the frame doesn't move on");
-        assert!(plan.ranges().iter().any(|range| range.offset == 0x153 * BLOCK_SIZE), "{:?}", plan.ranges());
+        assert!(plan.ranges().iter().any(|range| range.offset == sublist - VRAM_START), "{:?}", plan.ranges());
         assert!(plan.ranges().iter().any(|range| range.offset <= 0x100 * BLOCK_SIZE
             && range.offset + range.size > 0x100 * BLOCK_SIZE), "the frame's other blocks stay requested");
         requests.published(2);
@@ -1352,6 +1769,69 @@ mod tests {
         assert!(!requests.distrusted(sublist), "copied again in full: trusted");
     }
 
+    /// The walk's check of a kept block asks before the read does: the
+    /// block's miss is counted once, by the read, whose wait makes it good.
+    #[test]
+    fn a_check_of_an_unready_block_is_not_a_missing_read() {
+        let mut requests = Box::new(VramRequests::new());
+        let list = block_address(0x5fc);
+        assert!(!requests.ready_now(list));
+        assert_eq!(requests.missing(), 0);
+        assert_eq!(requests.first_missing(), 0);
+        assert!(!requests.block_ready(list));
+        assert_eq!(requests.missing(), 1);
+        assert_eq!(requests.first_missing(), list);
+        let plan = requests.plan_mid_frame(0);
+        assert!(plan.ranges().iter().any(|range| range.offset == list - VRAM_START), "the check requested it: {:?}", plan.ranges());
+        requests.published(1);
+        assert!(requests.note_copied(1));
+        assert!(requests.ready_now(list));
+        assert_eq!(requests.missing(), 1, "a yes changes nothing");
+    }
+
+    /// Monster Hunter Freedom entering a quest (2026-12-18): the new map's
+    /// index and vertex blocks were never copied; a data read that waits for
+    /// the mid-frame plan's copy has them within the frame.
+    #[test]
+    fn a_data_read_of_a_block_never_copied_can_wait_for_it() {
+        let mut requests = Box::new(VramRequests::new());
+        let vertices = block_address(0x6fc);
+        assert!(!requests.block_ready(vertices));
+        assert!(!requests.wait_helps(vertices, false), "distrusted blocks only");
+        assert!(requests.wait_helps(vertices, true));
+        assert!(!requests.wait_helps(0x0880_0000, true), "outside VRAM");
+        assert!(!requests.copy_pending());
+        let plan = requests.plan_mid_frame(0);
+        assert!(plan.ranges().iter().any(|range| range.offset == vertices - VRAM_START), "{:?}", plan.ranges());
+        requests.published(1);
+        assert!(requests.copy_pending());
+        assert!(!requests.block_ready(vertices), "generation 1 isn't copied yet");
+        assert!(requests.note_copied(1));
+        assert!(!requests.copy_pending());
+        assert!(requests.block_ready(vertices), "ready within the same frame");
+    }
+
+    /// Monster Hunter Freedom's dragon (2026-12-18): the walk stops at its
+    /// first list block (0x0414E000, never copied) and waits for the plan's
+    /// copy; the draws it then reads take vertices from 0x0415DC40 into
+    /// the block 64 on (0x0415E000, a list there too). With a look-ahead of
+    /// 64 blocks those reads missed before the second wait: four draws
+    /// without vertices, the frame held back (the arrival frame never shown,
+    /// three times a fight).
+    #[test]
+    fn one_wait_brings_the_dragons_lists_and_vertices() {
+        let mut requests = Box::new(VramRequests::new());
+        let first = 0x538;
+        assert!(!requests.block_ready(block_address(first)), "never copied");
+        requests.plan_mid_frame(0);
+        requests.published(1);
+        assert!(requests.note_copied(1));
+        for block in first..=first + 0x40 {
+            assert!(requests.block_ready(block_address(block)), "block {block:x} in the first copy");
+        }
+        assert_eq!(requests.take_missing(), 1, "only the first read missed");
+    }
+
     /// Run 2 in MHF's village (2026-11-20): the walk's waits went on, but
     /// draws then read vertices or indices in other blocks back after the
     /// pause, distrusted too (no wait for those): 1-2 frames still held. The
@@ -1464,17 +1944,17 @@ mod tests {
     #[test]
     fn nearby_runs_are_joined_and_distant_ones_kept_apart() {
         let mut requests = Box::new(VramRequests::new());
-        // Mark single blocks as used without the look-ahead: make them ready first.
-        for block in [0u32, 70, 200] {
+        // Each read misses and asks for the look-ahead too (128 blocks).
+        for block in [0u32, 134, 400] {
             requests.block_ready(block_address(block));
         }
         let plan = frame(&mut requests, 0, 1);
-        // 0..64 and 70..134 are 6 blocks apart: one run; 200.. separate.
+        // 0..128 and 134..262 are 6 blocks apart: one run; 400.. separate.
         assert_eq!(
             plan.ranges(),
             &[
-                VramRange { offset: 0, size: 134 * BLOCK_SIZE },
-                VramRange { offset: 200 * BLOCK_SIZE, size: 64 * BLOCK_SIZE },
+                VramRange { offset: 0, size: 262 * BLOCK_SIZE },
+                VramRange { offset: 400 * BLOCK_SIZE, size: 128 * BLOCK_SIZE },
             ]
         );
     }

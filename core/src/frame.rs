@@ -135,7 +135,7 @@ pub mod draw_flags {
     /// `Draw::vertex_format`, read by the GPU as they are
     /// (nativeres_raw_v.cg). `first_vertex` is the byte offset of the
     /// arena window the indices count vertices from (`vertex_count` 0, but
-    /// see `Draw::listed_span_end`).
+    /// see `Draw::listed_span`).
     /// The indices are index runs (`INDEX_RUNS`: PRIMs whose vertices follow
     /// each other), or, for indexed PRIMs, a plain triangle list
     /// (`recorder::record_raw_converted`: the PSP's indices converted, each
@@ -303,6 +303,12 @@ pub enum ReadWay {
     /// is min(c + d, 255). No alpha test: a tested draw takes the generic
     /// program (vita draw.rs).
     One,
+    /// The larger of colour and target per channel (the GE's MAX, which
+    /// ignores its factors: packed one, one), textured, without fog,
+    /// undithered, into 565. Need for Speed Underground Rivals' speed
+    /// effect smears a small copy of the screen with several layers of
+    /// it. No alpha test, as `One`.
+    Max,
     /// `Normal` for draws lit with a separate specular colour (LIGHTMODE 1),
     /// which the other fast programs leave out: added after texturing, as
     /// the generic program does. Textured, without fog, undithered, into 565
@@ -317,7 +323,8 @@ pub enum ReadWay {
     /// (nativeres_sprite_add565test_f.cg: 23 instructions a pixel instead of 34,
     /// 8 instead of 14 where the alpha test kills it). Textured, alpha-tested, without
     /// fog, undithered, into 565: the tyre smoke and sparks of Need for Speed
-    /// Underground Rivals, up to 4.5 million pixels a frame.
+    /// Underground Rivals, up to 4.5 million pixels a frame. Its texels' alpha
+    /// is `SPRITE_FILTER_LOSS` lower than the texture unit's.
     SpriteAdd,
     /// Normal alpha blending of an untextured white source whose vertex
     /// alphas are all at most `WHITE_SOURCE_MAX_ALPHA`, dithered, into
@@ -333,6 +340,14 @@ pub enum ReadWay {
     /// would still read the colour, but stays out until a lab says which
     /// shape hangs).
     NormalWhite,
+    /// `Add` of a textured draw without fog whose vertices are all white
+    /// with one alpha and whose texels are all opaque, dithered, into 5551,
+    /// untested (`ReadVariant::for_white_add`): the texel is the source
+    /// colour, so its term is a multiply-add of it (`add_white_uniform`), no
+    /// vertex colour, no perspective divide. Monster Hunter Freedom lays such
+    /// a light over the whole screen in its forest camp: 54 -> 17
+    /// instructions for every pixel.
+    AddWhite,
     /// 8-bit targets only (`wide_variant`): source factor one, destination
     /// FIX B (through the alpha, `BLEND_FIX_B_ALPHA`), add, the source
     /// premultiplied as its BLEND_FIX says; with the stencil test, no
@@ -340,6 +355,14 @@ pub enum ReadWay {
     /// full-screen stencil-tested pass (~27 ms of its gameplay frame with
     /// the generic program) and its bloom downsampling.
     FixB,
+}
+
+/// `ReadWay::AddWhite`'s uniform for source alpha `alpha`: the source's term
+/// ((2t + 1)(2a + 1)) / 1024 as texel share x [0] + [1]. Never whole (odd
+/// numerator), so adding it to the target needs no floor before the cut's.
+pub fn add_white_uniform(alpha: u32) -> [f32; 2] {
+    let factor = (2 * alpha + 1) as f32;
+    [factor * (255.0 / 512.0), factor / 1024.0]
 }
 
 /// One term of the GE's blend: colour `c` times factor `f` (both 0..255)
@@ -362,7 +385,9 @@ pub enum ReadVariant {
     /// the alpha written uncut as the generic program writes it (565 has no
     /// alpha; never `keep_alpha`); `fogless` = a textured 565 draw without
     /// fog: the program leaves the fog part out (exact: without fog the GE's
-    /// fog formula gives the colour back).
+    /// fog formula gives the colour back); 5551 draws too, the normal and off
+    /// ways undithered (`SHORT_5551`; with the alpha test they take the
+    /// program with fog).
     ///
     /// `wide`: an 8-bit target (`wide_variant`): no cut, the alpha kept,
     /// never dithered or `green6`; `fogless` as for 565. `wide` without
@@ -388,6 +413,19 @@ impl ReadVariant {
                 ReadVariant::Fast { way: ReadWay::NormalWhite, keep_alpha, dither: true, green6: false, fogless, wide: false, stencil_test: false }
             }
             other => other,
+        }
+    }
+
+    /// The variant for a textured draw without fog and alpha test whose
+    /// vertices are white with one alpha and whose texels are all opaque: a
+    /// dithered add into 5551 becomes `ReadWay::AddWhite` (the same picture);
+    /// None for any other.
+    pub fn for_white_add(self) -> Option<ReadVariant> {
+        match self {
+            ReadVariant::Fast { way: ReadWay::Add, keep_alpha: false, dither: true, green6: false, fogless: false, wide: false, stencil_test: false } => {
+                Some(ReadVariant::Fast { way: ReadWay::AddWhite, keep_alpha: false, dither: true, green6: false, fogless: true, wide: false, stencil_test: false })
+            }
+            _ => None,
         }
     }
 
@@ -465,6 +503,34 @@ pub fn white_source(vertices: &[FrameVertex]) -> bool {
         && vertices.iter().all(|vertex| vertex.color & 0x00FF_FFFF == 0x00FF_FFFF && vertex.color >> 24 <= WHITE_SOURCE_MAX_ALPHA)
 }
 
+/// 5551 draws without fog take their own shorter programs (`fogless` of the
+/// normal and off ways, `ReadWay::AddWhite`), the same picture. Debug
+/// `short5551`; off: the programs with fog, whose fog step changes nothing.
+pub static SHORT_5551: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(true);
+
+/// What `ReadWay::SpriteAdd` takes off a sprite's alpha, in levels. The GE's
+/// bilinear filter cuts twice, after the lerp along the row and after the one
+/// between the rows (ppsspp-ref GPU/Software/Sampler.cpp SampleLinearLevelT),
+/// so a texel between different ones comes out about a level below the exact
+/// mix; the Vita's texture unit rounds it once, about half a level above and
+/// below. One layer hardly shows it, but Need for Speed Underground Rivals
+/// adds a hundred smoke sprites over each other, all soft in their alpha: 3 to
+/// 14 levels too bright. A whole level off gives the GE's picture on the
+/// average, without the cost of its filter. Not off the colour as well: that
+/// came out 3 levels too dark against the PSP's picture.
+pub const SPRITE_FILTER_LOSS: u32 = 1;
+
+/// The sprite program (`ReadWay::SpriteAdd`) for an alpha-tested draw that
+/// would take `variant`, if it is one of raw 3D sprites without colour
+/// doubling, filtered (a nearest texel loses nothing).
+pub fn sprite_program(flags: u32, variant: ReadVariant) -> Option<ReadVariant> {
+    let raw = draw_flags::RAW_VERTICES | draw_flags::RAW_SPRITES | draw_flags::LINEAR_FILTER;
+    if flags & (raw | draw_flags::DOUBLE_COLOR) != raw {
+        return None;
+    }
+    variant.for_sprites()
+}
+
 /// The frame-read program for a draw into a 16-bit target with `flags`
 /// and packed `blend` (`Draw::blend`), `keep_target_alpha` while a game
 /// reads its targets' alpha (the PSP's stencil). As the Vita's 8-bit
@@ -509,14 +575,21 @@ pub fn read_variant(flags: u32, blend: u32, keep_target_alpha: bool, exact_norma
             // One, one, add (565, textured, undithered, no fog: the one
             // program made of it).
             (1, 1, 0) if green6 && !dither && flags & (draw_flags::TEXTURED | draw_flags::FOG) == draw_flags::TEXTURED => ReadWay::One,
+            // The larger of both, under the same conditions.
+            (1, 1, 4) if green6 && !dither && flags & (draw_flags::TEXTURED | draw_flags::FOG) == draw_flags::TEXTURED => ReadWay::Max,
             _ => return ReadVariant::Generic,
         }
     };
     if green6 && !writes_alpha {
         return ReadVariant::Generic; // no 565 programs keep the alpha
     }
-    // Textured 565 draws without fog: the fog-free programs.
-    let fogless = green6 && flags & draw_flags::TEXTURED != 0 && flags & draw_flags::FOG == 0;
+    // Textured draws without fog: the fog-free programs (565: every way;
+    // 5551: the normal and off ways undithered, writing the alpha).
+    let short_5551 = !dither
+        && writes_alpha
+        && matches!(way, ReadWay::Normal | ReadWay::Off)
+        && SHORT_5551.load(core::sync::atomic::Ordering::Relaxed);
+    let fogless = (green6 || short_5551) && flags & draw_flags::TEXTURED != 0 && flags & draw_flags::FOG == 0;
     ReadVariant::Fast { way, keep_alpha: !writes_alpha, dither, green6, fogless, wide: false, stencil_test: false }
 }
 
@@ -933,6 +1006,23 @@ pub struct RawTransform {
     pub lighting_key: u32,
 }
 
+impl RawTransform {
+    /// Whether a draw with `other` in this one's place is the same: the world
+    /// matrix (its bits), the camera and the lights. (The rest is bookkeeping.)
+    #[inline]
+    pub fn same_object(&self, other: &RawTransform) -> bool {
+        (self.camera, self.light_set) == (other.camera, other.light_set)
+            && self.world.iter().flatten().zip(other.world.iter().flatten()).all(|(a, b)| a.to_bits() == b.to_bits())
+    }
+
+    /// The same for two that are the `same_object`.
+    #[inline]
+    pub fn object_hash(&self) -> u32 {
+        let matrix = self.world.iter().flatten().map(|value| value.to_bits());
+        crate::kept::hash(matrix.chain([self.camera as u32 | (self.light_set as u32) << 16]))
+    }
+}
+
 /// How a raw draw's vertices get their colour (`raw_vertex`,
 /// nativeres_raw_v.cg): what the CPU path's `base_color` and `frame_color`
 /// do. Colours as whole numbers 0..255 per channel (RGBA), so the shader's
@@ -963,8 +1053,11 @@ pub struct RawColors {
     /// Texgen (`transform::Texgen::raw_form`): the texture coordinates'
     /// scale u, v and offset u, v (the program's uRawUv) in place of the
     /// camera's (`raw_blocks::raw_uv_of`), where `texgen_source[0]` is 1
-    /// (texgen from the raw texture coordinates); 0: no texgen.
+    /// (texgen from the raw texture coordinates); 0: no texgen. 2: texgen
+    /// from the normalized normal n (`Texgen::raw_rows`): u = `texgen` . (n, 1),
+    /// v = `texgen_v` . (n, 1) (nativeres_raw_normaltexgen_v.cg).
     pub texgen: [f32; 4],
+    pub texgen_v: [f32; 4],
     pub texgen_source: [f32; 4],
 }
 
@@ -1029,7 +1122,7 @@ const GPU_TRANSFORM_WORDS: usize = core::mem::size_of::<GpuTransform>() / 4;
 const GPU_LIGHTS_WORDS: usize = core::mem::size_of::<GpuLights>() / 4;
 const _: () = assert!(core::mem::size_of::<GpuTransform>() == 48 * 4);
 const RAW_COLORS_WORDS: usize = core::mem::size_of::<RawColors>() / 4;
-const _: () = assert!(core::mem::size_of::<RawColors>() == 28 * 4);
+const _: () = assert!(core::mem::size_of::<RawColors>() == 32 * 4);
 const _: () = assert!(core::mem::size_of::<GpuLights>() == 104 * 4);
 
 impl GpuTransform {
@@ -1134,6 +1227,24 @@ pub fn cpu_corner_depth_bias(draw: &Draw, vertices: &[FrameVertex], units: i32) 
     }
 }
 
+/// The whole GXM depth bias of a draw with CPU-made corners: [factor, units],
+/// the units from `cpu_corner_depth_bias` and, where there are any, `slope`
+/// times the triangle's depth slope per pixel the same way.
+///
+/// A corner that lies on a step of the GPU's sub-pixel grid can snap to the
+/// one step as the CPU made it and to the next as the vertex program did:
+/// the positions differ by ~0.0001 pixel. The triangle's depth plane then
+/// tilts by slope x one grid step, on steep triangles past any units, and
+/// the whole triangle fails its test for that frame (measured on the Vita,
+/// 2026-12-17: one paused frame redrawn at random shifts under 1/16 pixel,
+/// Kenka Bancho's bus 13 losses in 1,831 redraws, with slope 1 none). One
+/// whole pixel of slope is GXM's smallest step and more than needed; it
+/// moved 20 pixels of that frame, at the tyre's edge.
+pub fn cpu_corner_bias(draw: &Draw, vertices: &[FrameVertex], units: i32, slope: i32) -> [i32; 2] {
+    let units = cpu_corner_depth_bias(draw, vertices, units);
+    [units.signum() * slope, units]
+}
+
 /// Flat draws that write depth take no CPU-corner depth bias
 /// (`cpu_corner_depth_bias`; true, default since 2026-12-10), or take it as
 /// the others (false, before). Debug `flatwrites`.
@@ -1175,14 +1286,15 @@ impl Draw {
     /// when `Draw` gets a field (the size check below notices a new one).
     #[inline]
     /// A listed raw draw in PSP RAM (`draw_flags::RAW_PSP_RAM` without
-    /// `INDEX_RUNS`): one past the highest vertex number its indices can
-    /// hold, as the capture bounded them (`Geometry::finish_raw_listed_draw`),
-    /// if known. Every index lies below it (the lowest may be above 0), so
-    /// vertices `0..end` hold every vertex the draw uses.
-    pub fn listed_span_end(&self) -> Option<u32> {
+    /// `INDEX_RUNS`): the vertex numbers its indices can hold, `first..end`,
+    /// as the capture bounded them (`Geometry::finish_raw_listed_draw`,
+    /// `span_words`), if known. Every index lies in it, so those vertices
+    /// hold every vertex the draw uses (`first` may be lower than its lowest
+    /// index, down to 0).
+    pub fn listed_span(&self) -> Option<(u32, u32)> {
         let listed_in_psp_ram = self.flags & (draw_flags::RAW_VERTICES | draw_flags::RAW_PSP_RAM | draw_flags::INDEX_RUNS)
             == draw_flags::RAW_VERTICES | draw_flags::RAW_PSP_RAM;
-        (listed_in_psp_ram && self.vertex_count != 0).then_some(self.vertex_count)
+        (listed_in_psp_ram && self.vertex_count != 0).then_some((self.vertex_count >> 17, self.vertex_count & 0x1_FFFF))
     }
 
     pub fn same_state(&self, other: &Draw) -> bool {
@@ -1389,8 +1501,8 @@ pub struct Frame {
     /// of the catalog.
     pub stencil_state_count: u32,
     pub stencil_states: [crate::blend::StencilState; MAX_STENCIL_STATES],
-    /// 1 + the last draw index a draw that may paint over everything before
-    /// it can have (core `hidden_draws::maybe_occluder`, checked when each
+    /// 1 + the last draw index a draw that may paint over what is before it
+    /// can have (core `hidden_draws::maybe_cover`, checked when each
     /// draw is finished, while its state and vertices are at hand; 0: none):
     /// `hidden_draws::find` looks no further (MHF: only the clear at draw
     /// 0; looking through all draws cost its intro ~0.25 ms on the display
@@ -2152,10 +2264,15 @@ impl Frame {
         if draw.flags & draw_flags::RAW_VERTICES == 0 {
             return None;
         }
-        let index = (draw.transform as usize).checked_sub(1)?;
-        let transform = self.raw_transforms[..self.raw_transform_count as usize].get(index)?;
+        let transform = self.raw_transform(draw.transform)?;
         let camera = self.raw_cameras[..self.raw_camera_count as usize].get(transform.camera as usize)?;
         Some((transform, camera))
+    }
+
+    /// The raw transform with this `Draw::transform` number.
+    #[inline]
+    pub fn raw_transform(&self, number: u32) -> Option<&RawTransform> {
+        self.raw_transforms[..self.raw_transform_count as usize].get((number as usize).checked_sub(1)?)
     }
 
     /// A draw's triangle corners in screen space, as the GPU draws them
@@ -2662,6 +2779,27 @@ impl<'a> Geometry<'a> {
     }
 }
 
+/// A listed draw's span `first..end` as kept in `Draw::vertex_count`
+/// (`Draw::listed_span`): `end` (at most 65,536) in bits 0-16, `first` in
+/// bits 17-31; a `first` that doesn't fit is kept as 0 (the span then holds
+/// more vertices than the draw uses). 0: not known (`end` 0, or too large).
+pub fn span_words(first: u32, end: u32) -> u32 {
+    if end == 0 || end > 65_536 {
+        return 0;
+    }
+    let first = if first < end && first < 1 << 15 { first } else { 0 };
+    end | first << 17
+}
+
+/// Two joined draws' spans (`span_words`): the one holding both; one
+/// unknown leaves it unknown.
+fn joined_span(a: u32, b: u32) -> u32 {
+    if a == 0 || b == 0 {
+        return 0;
+    }
+    span_words((a >> 17).min(b >> 17), (a & 0x1_FFFF).max(b & 0x1_FFFF))
+}
+
 /// The newest of the first `count` draws, the one a new draw may be merged
 /// with, unless it lies below `floor` (`Geometry::seal`).
 fn mergeable(draws: &mut [Draw], floor: u32, count: u32) -> Option<&mut Draw> {
@@ -2775,6 +2913,11 @@ impl RawTables<'_> {
         count.checked_sub(1).map(|last| (count as u32, &self.raw_transforms[last]))
     }
 
+    /// The raw transform with this `Draw::transform` number.
+    pub fn raw_transform(&self, number: u32) -> Option<&RawTransform> {
+        self.raw_transforms[..*self.raw_transform_count as usize].get((number as usize).checked_sub(1)?)
+    }
+
     /// Replaces the newest raw transform's bookkeeping (`raw_blocks`: the
     /// same entry found again for other inputs).
     pub fn restamp_last_raw_transform(&mut self, inputs_change: u32, lighting_change: u32) {
@@ -2794,6 +2937,25 @@ impl RawTables<'_> {
         self.raw_transforms[count] = transform;
         *self.raw_transform_count += 1;
         Some(count as u32 + 1)
+    }
+
+    /// Whether `count` more raw transforms fit.
+    pub fn has_raw_transforms_for(&self, count: u32) -> bool {
+        *self.raw_transform_count as usize + count as usize <= MAX_RAW_TRANSFORMS
+    }
+
+    /// Raw transform `number` of an unlit draw with another world matrix:
+    /// the newest if it is that (so draws can be joined), else a new one.
+    /// `None` if the table is full.
+    pub fn moved_raw_transform(&mut self, number: u32, world: [[f32; 4]; 3]) -> Option<u32> {
+        let moved = RawTransform { world, inputs_change: 0, ..*self.raw_transform(number)? };
+        if let Some((newest, last)) = self.last_raw_transform() {
+            let same_world = (0..3).all(|r| (0..4).all(|c| last.world[r][c].to_bits() == world[r][c].to_bits()));
+            if same_world && (last.camera, last.light_set, last.lighting_key) == (moved.camera, moved.light_set, moved.lighting_key) {
+                return Some(newest);
+            }
+        }
+        self.push_raw_transform(moved)
     }
 
     /// The `RawTransform::camera` index for `camera`: one of the newest
@@ -2979,19 +3141,20 @@ impl Geometry<'_> {
     /// when that one is the same, listed too and counts from the same place
     /// (the indices then go on as they are).
     ///
-    /// `span_end` (with `in_psp_ram`): one past the highest vertex number
-    /// the indices can hold, the producer's bounds (`highest - lowest + 1`:
-    /// the indices count from the span's first vertex, at `place`), kept in
-    /// `vertex_count` for the display (`Draw::listed_span_end`); a join keeps
-    /// the larger. 0: not known (the display scans the indices).
-    pub fn finish_raw_listed_draw(&mut self, mut draw: Draw, place: u32, in_psp_ram: bool, span_end: u32) {
+    /// `span` (with `in_psp_ram`): the vertex numbers the indices can hold,
+    /// the producer's bounds (`span_words`: from the span's first vertex at
+    /// `place`, 0..`highest - lowest + 1`, or from the vertex address,
+    /// `lowest..highest + 1`), kept in `vertex_count` for the display
+    /// (`Draw::listed_span`); a join keeps the span holding both. 0: not
+    /// known (the display scans the indices).
+    pub fn finish_raw_listed_draw(&mut self, mut draw: Draw, place: u32, in_psp_ram: bool, span: u32) {
         draw.flags |= draw_flags::RAW_VERTICES;
         if in_psp_ram {
             draw.flags |= draw_flags::RAW_PSP_RAM;
         }
         draw.flags &= !(draw_flags::CACHED_VERTICES | draw_flags::INDEX_RUNS);
         draw.first_vertex = place;
-        draw.vertex_count = if in_psp_ram { span_end } else { 0 };
+        draw.vertex_count = if in_psp_ram { span } else { 0 };
         draw.index_count = *self.index_count - draw.first_index;
         if draw.index_count == 0 {
             return;
@@ -3002,13 +3165,8 @@ impl Geometry<'_> {
                 && previous.first_index + previous.index_count == draw.first_index
             {
                 previous.index_count += draw.index_count;
-                // Both parts' indices count from `place`: the larger end
-                // bounds them all; one unknown leaves it unknown.
-                previous.vertex_count = if previous.vertex_count == 0 || draw.vertex_count == 0 {
-                    0
-                } else {
-                    previous.vertex_count.max(draw.vertex_count)
-                };
+                // Both parts' indices count from `place`.
+                previous.vertex_count = joined_span(previous.vertex_count, draw.vertex_count);
                 return;
             }
         }
@@ -3019,31 +3177,42 @@ impl Geometry<'_> {
     /// whose triangle list is the index memo's (`Frame::memo_indices`, from
     /// `memo_at`, `corners` long; one triangle strip that long if `strip`,
     /// `MEMO_STRIP`): nothing added to the indices. Joined to the draw
-    /// before as listed draws are (only a memo list whose list ends where
-    /// this one's starts follows on; strips are never joined: two strips one
-    /// after the other are no strip).
-    pub fn finish_raw_memo_draw(&mut self, mut draw: Draw, place: u32, span_end: u32, memo_at: u32, corners: u32, strip: bool) {
+    /// before as listed draws are: a memo list follows on a memo list whose
+    /// list ends where this one's starts; a strip follows on a strip only
+    /// across a bridge (`bridge` words in front of `memo_at`, the memo's
+    /// `Found::bridge`; 0: never joined, two strips one after the other are
+    /// no strip), which continues the strip before into this one with
+    /// triangles of no area and this one's first triangle at an even place:
+    /// the same triangles, each with its winding, in the same order. The
+    /// joined draw counts from the same place, so every corner names the
+    /// same vertex as in its own draw.
+    #[allow(clippy::too_many_arguments)]
+    pub fn finish_raw_memo_draw(&mut self, mut draw: Draw, place: u32, span: u32, memo_at: u32, corners: u32, strip: bool, bridge: u32) {
         if corners == 0 || memo_at & (MEMO_INDICES | MEMO_STRIP) != 0 {
             return;
         }
         draw.flags |= draw_flags::RAW_VERTICES | draw_flags::RAW_PSP_RAM;
         draw.flags &= !(draw_flags::CACHED_VERTICES | draw_flags::INDEX_RUNS);
         draw.first_vertex = place;
-        draw.vertex_count = span_end;
+        draw.vertex_count = span;
         draw.first_index = memo_at | MEMO_INDICES | if strip { MEMO_STRIP } else { 0 };
         draw.index_count = corners;
         if let Some(previous) = mergeable(self.draws, *self.merge_floor, *self.draw_count) {
-            if previous.same_state(&draw)
-                && (previous.first_index | draw.first_index) & MEMO_STRIP == 0
-                && previous.first_vertex == draw.first_vertex
-                && previous.first_index.wrapping_add(previous.index_count) == draw.first_index
-            {
-                previous.index_count += draw.index_count;
-                previous.vertex_count = if previous.vertex_count == 0 || draw.vertex_count == 0 {
-                    0
-                } else {
-                    previous.vertex_count.max(draw.vertex_count)
-                };
+            // Between the two draws' corners: nothing (lists), the bridge
+            // (strips), else no join (a list and a strip, or no bridge).
+            let gap = match (previous.first_index & MEMO_STRIP != 0, strip) {
+                (false, false) => Some(0),
+                (true, true) if bridge != 0 => Some(bridge),
+                _ => None,
+            };
+            if let Some(gap) = gap.filter(|&gap| {
+                previous.same_state(&draw)
+                    && previous.first_vertex == draw.first_vertex
+                    && previous.first_index.wrapping_add(previous.index_count).wrapping_add(gap) == draw.first_index
+            }) {
+                previous.index_count += gap + draw.index_count;
+                previous.vertex_count = joined_span(previous.vertex_count, draw.vertex_count);
+                crate::debug_hooks::call(crate::debug_hooks::Point::DrawJoined, previous.first_index & !(MEMO_INDICES | MEMO_STRIP), memo_at | gap << 24);
                 return;
             }
         }
@@ -3177,7 +3346,7 @@ impl Geometry<'_> {
             return;
         }
         let vertices = &self.vertices[draw.first_vertex as usize..*self.vertex_count as usize];
-        if crate::hidden_draws::maybe_occluder(&draw, vertices) {
+        if crate::hidden_draws::maybe_cover(&draw, vertices) {
             // Its index if it stays a draw of its own (merged: one less).
             *self.occluders_end = *self.draw_count + 1;
         }
@@ -3705,6 +3874,48 @@ mod cpu_corner_depth_bias_tests {
         assert_eq!(cpu_corner_depth_bias(&Draw { tests: 7 << test_flags::DEPTH_FUNCTION_SHIFT, ..draw(7, 0x487, 0) }, &sloped(), 8), 0);
         assert_eq!(cpu_corner_depth_bias(&draw(7, 0x487, 0), &sloped(), 0), 0);
     }
+
+    /// The deepest a triangle's plane lies behind its twin's, at the twin's
+    /// corners, when one corner of it snapped `step` pixels away (depth in
+    /// GXM units, ">=": nearer is greater).
+    fn behind_by(corners: [[f32; 3]; 3], step: f32) -> (f32, f32) {
+        let plane = |c: [[f32; 3]; 3]| {
+            let (d1, d2) = ([0, 1, 2].map(|i| c[1][i] - c[0][i]), [0, 1, 2].map(|i| c[2][i] - c[0][i]));
+            let area = d1[0] * d2[1] - d2[0] * d1[1];
+            ((d1[2] * d2[1] - d2[2] * d1[1]) / area, (d2[2] * d1[0] - d1[2] * d2[0]) / area)
+        };
+        let (a, b) = plane(corners);
+        let worst = (0..6)
+            .map(|way| {
+                let mut snapped = corners;
+                snapped[way / 2][0] += if way % 2 == 0 { step } else { -step };
+                let (sa, sb) = plane(snapped);
+                let at = |c: [f32; 3]| snapped[0][2] + sa * (c[0] - snapped[0][0]) + sb * (c[1] - snapped[0][1]);
+                corners.iter().map(|&c| c[2] - at(c)).fold(0.0, f32::max)
+            })
+            .fold(0.0, f32::max);
+        (worst, a.abs().max(b.abs()))
+    }
+
+    /// A corner on a step of the GPU's sub-pixel grid can snap to the one
+    /// step from the CPU and to the next from the GPU. On a steep triangle
+    /// that tilts the depth by more than any units allow (the wheel arch of
+    /// Kenka Bancho's bus: black for a frame at 1 sub-pixel position in
+    /// 150), so the bias takes the triangle's slope along. The way the units
+    /// go: toward passing.
+    #[test]
+    fn a_corner_snapped_one_grid_step_off_still_passes() {
+        let steep = [[0.0, 0.0, 0.0], [6.0, 0.0, 38_000.0], [5.0, 44.0, 31_000.0]];
+        let (behind, slope) = behind_by(steep, 1.0 / 256.0);
+        assert!(behind > 15.0, "{behind}: more than the units field holds");
+        let [factor, units] = cpu_corner_bias(&draw(7, 0x487, 0), &sloped(), 8, 1);
+        assert!(units as f32 + factor as f32 * slope >= behind, "factor {factor}, units {units}, slope {slope}, behind by {behind}");
+        assert_eq!(cpu_corner_bias(&draw(5, 0x487, 0), &sloped(), 8, 1), [-1, -8]);
+        // Off, or no bias for the draw: none.
+        assert_eq!(cpu_corner_bias(&draw(7, 0x487, 0), &sloped(), 8, 0), [0, 8]);
+        assert_eq!(cpu_corner_bias(&draw(7, 0x487 | draw_flags::RAW_VERTICES, 0), &sloped(), 8, 1), [0, 0]);
+        assert_eq!(cpu_corner_bias(&draw(6, 0x487, 0), &sloped(), 8, 1), [0, 0]);
+    }
 }
 
 #[cfg(test)]
@@ -4108,6 +4319,13 @@ mod tests {
         assert_eq!(read_variant(sky | draw_flags::FOG, one, false, true), ReadVariant::Generic);
         assert_eq!(read_variant(sky | draw_flags::DITHER, one, false, true), ReadVariant::Generic);
         assert_eq!(read_variant(sky & !draw_flags::TEXTURED, one, false, true), ReadVariant::Generic);
+        // The larger of both (packed one, one), as one, one, add.
+        let larger = BLEND_ENABLED | 1 | 1 << 4 | 4 << 8;
+        assert_eq!(read_variant(sky, larger | crate::blend::BLEND_WRITES_ALPHA, false, true), fogless(ReadWay::Max, false));
+        assert_eq!(read_variant(sky | draw_flags::FOG, larger, false, true), ReadVariant::Generic);
+        assert_eq!(read_variant(sky | draw_flags::DITHER, larger, false, true), ReadVariant::Generic);
+        assert_eq!(read_variant(sky & !draw_flags::TEXTURED, larger, false, true), ReadVariant::Generic);
+        assert_eq!(read_variant(sky, BLEND_ENABLED | 1 | 1 << 4 | 3 << 8, false, true), ReadVariant::Generic, "the smaller has no program");
         for c in 0..256 {
             assert_eq!(ge_blend_term(c, 255), c);
         }
@@ -4170,6 +4388,68 @@ mod tests {
         }
     }
 
+    /// nativeres_sprite_add565test_f.cg's alpha, the filter's loss taken off in
+    /// the constant before its floor, for every vertex and texel alpha: one
+    /// level below the texture function's, 0 stays 0 (|x| there), and the test
+    /// before the floor keeps what the whole alpha would pass.
+    #[test]
+    fn a_sprites_alpha_is_the_texture_functions_less_the_filters_loss() {
+        for p in 0..256u32 {
+            let factor = p as f32 * (255.0 / 256.0) + 255.0 / 256.0;
+            for t in 0..256u32 {
+                for off in [0, 1, 2, u32::MAX, u32::MAX - 1] {
+                    let texel = f32::from_bits((t as f32 / 255.0).to_bits().wrapping_add(if t == 0 { 0 } else { off }));
+                    let x = factor * texel + (1.0 / 512.0 - SPRITE_FILTER_LOSS as f32);
+                    let wanted = (((p + 1) * t) >> 8).saturating_sub(SPRITE_FILTER_LOSS);
+                    assert_eq!(x.abs().floor() as u32, wanted, "{p} {t}");
+                    for lo in 1..=255u32 {
+                        assert_eq!(x < lo as f32, wanted < lo, "{p} {t} test {lo}");
+                    }
+                }
+            }
+        }
+    }
+
+    /// The loss against the GE's filter itself: over a set of soft edges (two
+    /// rows of two texels up to 64 levels apart, every 1/16 position between
+    /// them) the GE is on the average 0.6 to 1.1 levels below the texture
+    /// unit's rounded mix, a whole level when rounded.
+    #[test]
+    fn the_ges_filter_is_about_a_level_below_the_texture_units() {
+        let (mut sum, mut count) = (0.0f64, 0.0f64);
+        for base in [16u32, 90, 180] {
+            for (b, c, d) in [(7, 13, 29), (21, 3, 40), (1, 2, 3), (64, 33, 50), (11, 0, 11), (5, 60, 17)] {
+                let texels = [base, base + b, base + c, base + d];
+                for fx in 1..16u32 {
+                    for fy in 1..16u32 {
+                        let lerp = |a: u32, b: u32, f: u32| (a * (16 - f) + b * f) >> 4;
+                        let ge = lerp(lerp(texels[0], texels[1], fx), lerp(texels[2], texels[3], fx), fy);
+                        let [a, b, c, d] = texels.map(f64::from);
+                        let (x, y) = (fx as f64 / 16.0, fy as f64 / 16.0);
+                        let exact = (a * (1.0 - x) + b * x) * (1.0 - y) + (c * (1.0 - x) + d * x) * y;
+                        sum += (exact + 0.5).floor() - ge as f64;
+                        count += 1.0;
+                    }
+                }
+            }
+        }
+        let loss = sum / count;
+        assert!((0.6..1.1).contains(&loss), "{loss}");
+        assert_eq!(loss.round() as u32, SPRITE_FILTER_LOSS);
+    }
+
+    #[test]
+    fn the_sprite_program_is_for_raw_sprites_without_colour_doubling() {
+        let f565 = draw_flags::TEXTURED | draw_flags::BLEND | draw_flags::TARGET_565 << draw_flags::TARGET_FORMAT_SHIFT;
+        let add = crate::blend::BLEND_ENABLED | crate::blend::BLEND_WRITES_ALPHA | 0x14;
+        let variant = read_variant(f565, add, false, true);
+        let raw = f565 | draw_flags::RAW_VERTICES | draw_flags::RAW_SPRITES | draw_flags::LINEAR_FILTER;
+        assert_eq!(sprite_program(raw, variant), variant.for_sprites());
+        for flags in [f565, f565 | draw_flags::RAW_VERTICES, raw | draw_flags::DOUBLE_COLOR, raw & !draw_flags::LINEAR_FILTER] {
+            assert_eq!(sprite_program(flags, variant), None);
+        }
+    }
+
     #[test]
     fn only_the_fogless_undithered_565_add_has_a_sprite_program() {
         let f565 = draw_flags::TEXTURED | draw_flags::BLEND | draw_flags::TARGET_565 << draw_flags::TARGET_FORMAT_SHIFT;
@@ -4199,9 +4479,10 @@ mod tests {
 
     /// The 565 programs without fog (nativeres_textured_read_f.cg, ONE_CUT)
     /// in their own arithmetic, for every input: the relative bias in place
-    /// of an added one, the cut's floor joined with the one before it, one
-    /// offset for the widening of 5 and 6 bits, the target as a share of 1
-    /// (the add also in nativeres_sprite_add565test_f.cg).
+    /// of an added one, the cut's floor joined with the one before it, the
+    /// offsets of the widening and of the blend's 2c + 1 taken into the
+    /// floors before them, the target as a share of 1 (the add also in
+    /// nativeres_sprite_add565test_f.cg).
     /// `to_byte`: the conversion at the end (nearest, ties to even, saturating).
     mod one_cut {
         use super::*;
@@ -4209,21 +4490,30 @@ mod tests {
         const BIAS: f32 = 1.0 + 1.0 / 524288.0;
         /// (bits, the cut's step, the widening's factor).
         const CHANNELS: [(u32, f32, f32); 2] = [(5, 0.125, 8.25), (6, 0.25, 4.0625)];
+        /// What the target's share may be off.
+        const ULPS: [f32; 3] = [1.0 - 2.0e-7, 1.0, 1.0 + 2.0e-7];
 
         fn floor(value: f32) -> f32 {
             value.floor()
         }
 
+        /// The conversion to a byte, which takes a share of 1.
         fn to_byte(value: f32) -> u32 {
-            value.round_ties_even().clamp(0.0, 255.0) as u32
+            (value * 255.0).round_ties_even().clamp(0.0, 255.0) as u32
         }
 
-        fn widened(h: f32, widen: f32) -> u32 {
-            to_byte(h * widen - 0.46875)
+        /// The program's end: |offset - floor(|y|)| x factor.
+        fn widened(y: f32, widen: f32) -> u32 {
+            to_byte((0.46875 / widen - floor(y.abs())).abs() * (widen / 255.0))
         }
 
         fn cut(value: i32, bits: u32) -> u32 {
             quantize_like_the_ge(value, 0, bits)
+        }
+
+        /// -(c + 1/2) of a whole colour c, as the programs hold it.
+        fn half_below(x: f32) -> f32 {
+            -0.5 - floor(x.abs())
         }
 
         #[test]
@@ -4236,11 +4526,12 @@ mod tests {
                             // The texel and the per-draw factor a few ulp off either way.
                             for error in [1.0 - 3.0e-7f32, 1.0, 1.0 + 3.0e-7] {
                                 let share = texel as f32 / 255.0 * error;
-                                let x = (color + 1) as f32 * share * (scale as f32 * step * (255.0 / 256.0) * BIAS);
-                                assert_eq!(widened(floor(x), widen), cut(shaded as i32, bits), "{color} x {texel} x {scale}, {bits} bits");
+                                let q = -((color + 1) as f32);
+                                let x = q * share * (scale as f32 * step * (255.0 / 256.0) * BIAS);
+                                assert_eq!(widened(x, widen), cut(shaded as i32, bits), "{color} x {texel} x {scale}, {bits} bits");
                                 // Whole, for the blends.
-                                let x = (color + 1) as f32 * share * (scale as f32 * (255.0 / 256.0) * BIAS);
-                                assert_eq!((-floor(x)).max(-255.0), -(shaded as f32));
+                                let x = q * share * (scale as f32 * (255.0 / 256.0) * BIAS);
+                                assert_eq!((-half_below(x)).min(255.5), shaded as f32 + 0.5);
                             }
                         }
                     }
@@ -4253,11 +4544,13 @@ mod tests {
             for color in 0..=255u32 {
                 for texel in 0..=255u32 {
                     let alpha = ((color + 1) * texel) >> 8;
-                    let x = (color + 1) as f32 * (texel as f32 / 255.0) * (255.0 / 256.0 * BIAS);
-                    assert_eq!(to_byte(floor(x) - 0.46875), alpha);
-                    // "alpha < lo" before the floor; uAlphaTest.x = lo - 0.5.
+                    let x = -((color + 1) as f32) * (texel as f32 / 255.0) * (255.0 / 256.0 * BIAS);
+                    assert_eq!(widened(x, 1.0), alpha);
+                    // "alpha < lo" before the floor and after it; uAlphaTest.x = lo - 0.5.
                     for lo in [alpha, alpha + 1] {
-                        assert_eq!(x < (lo as f32 - 0.5) + 0.5, alpha < lo, "{color} x {texel}, {lo}");
+                        let limit = lo as f32 - 0.5;
+                        assert_eq!(x.abs() < limit + 0.5, alpha < lo, "{color} x {texel}, {lo}");
+                        assert_eq!(half_below(x) > -limit - 0.5, alpha < lo, "{color} x {texel}, {lo}");
                     }
                 }
             }
@@ -4267,25 +4560,156 @@ mod tests {
         fn blends_are_cut_as_the_ges() {
             for (bits, step, widen) in CHANNELS {
                 for target in 0..=255u32 {
-                    let d = target as f32 / 255.0;
-                    for color in 0..=255u32 {
-                        let n = -(color as f32);
-                        // One, one, add: the colour with its fraction (the last one is the hardest).
-                        for fraction in [0.0, 255.0 / 256.0] {
-                            let x = (color as f32 + fraction) * step * BIAS;
-                            assert_eq!(widened(floor(d * (255.0 * step * BIAS) + x), widen), cut((target + color).min(255) as i32, bits), "{target} + {color}");
-                        }
-                        for alpha in 0..=255u32 {
-                            let a = -(alpha as f32);
-                            let [x, y, z, w] = [a * (-1.0 / 256.0) + 1.0 / 512.0, a * (255.0 / 256.0) + 511.0 * 255.0 / 512.0, a / 512.0 - 1025.0 / 1024.0, a / 512.0 - 1.0 / 1024.0];
-                            let value = (d * y + z) - floor(n * x + w);
-                            let wanted = (ge_blend_term(color, alpha) + ge_blend_term(target, 255 - alpha)) as i32;
-                            assert_eq!(widened(floor(value * step + 0.5 * step), widen), cut(wanted, bits), "normal {color} {alpha} {target}");
+                    for error in ULPS {
+                        let d = target as f32 / 255.0 * error;
+                        for color in 0..=255u32 {
+                            // One, one, add: the colour with its fraction (the last one is the hardest).
+                            for fraction in [0.0, 255.0 / 256.0] {
+                                let x = (color as f32 + fraction) * step * BIAS;
+                                assert_eq!(widened(d * (255.0 * step * BIAS) + x, widen), cut((target + color).min(255) as i32, bits), "{target} + {color}");
+                                // The larger of both, and its alpha, which isn't cut.
+                                assert_eq!(widened((d * (255.0 * step * BIAS)).max(x), widen), cut(target.max(color) as i32, bits), "max {target} {color}");
+                                let whole = (color as f32 + fraction) * BIAS;
+                                assert_eq!(widened((d * (255.0 * BIAS)).max(whole), 1.0), target.max(color), "max alpha {target} {color}");
+                            }
+                            let c = color as f32 + 0.5;
+                            for alpha in 0..=255u32 {
+                                let a = -(alpha as f32) - 0.5;
+                                let [x, y, z, w] = [a * (1.0 / 256.0), a * (255.0 / 256.0) + 255.0, a * (1.0 / 512.0) - 0.5, a * (1.0 / 1048576.0)];
+                                let value = (d * y + z) - floor(c * x + w);
+                                let wanted = (ge_blend_term(color, alpha) + ge_blend_term(target, 255 - alpha)) as i32;
+                                assert_eq!(widened(value * step, widen), cut(wanted, bits), "normal {color} {alpha} {target}");
 
-                            let [x, y] = [a * (1.0 / 256.0) - 1.0 / 512.0, a * (-1.0 / 512.0) + 1.0 / 1024.0];
-                            let h = floor((n * x + y) * step + d * (255.0 * step * BIAS));
-                            let wanted = (ge_blend_term(color, alpha) + target).min(255) as i32;
-                            assert_eq!(widened(h, widen), cut(wanted, bits), "add {color} {alpha} {target}");
+                                let y = c * -a * (step * (1.0 / 256.0)) + d * (255.0 * step * BIAS);
+                                let wanted = (ge_blend_term(color, alpha) + target).min(255) as i32;
+                                assert_eq!(widened(y, widen), cut(wanted, bits), "add {color} {alpha} {target}");
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    /// The 5551 programs (nativeres_textured_read_f.cg, ONE_CUT without
+    /// READ_565) in their own arithmetic, for every input: as `one_cut`, with
+    /// the fog worked out from "fog colour - colour" (one floor gives it) and
+    /// the dither added before the cut's floor.
+    mod one_cut_5551 {
+        use super::*;
+
+        const BIAS: f32 = 1.0 + 1.0 / 524288.0;
+        /// What the target's and the texel's shares may be off.
+        const ULPS: [f32; 3] = [1.0 - 2.0e-7, 1.0, 1.0 + 2.0e-7];
+        /// How far from a whole number every blended value stays, at least.
+        const MARGIN: f32 = 1.0 / 4096.0;
+
+        /// The conversion to a byte, which takes a share of 1 (nearest, ties to even, saturating).
+        fn to_byte(value: f32) -> u32 {
+            (value * 255.0).round_ties_even().clamp(0.0, 255.0) as u32
+        }
+
+        /// The programs' end: y in steps of the cut.
+        fn widened(y: f32) -> u32 {
+            to_byte((0.46875 / 8.25 - y.abs().floor()).abs() * (8.25 / 255.0))
+        }
+
+        /// The same with the dither texture's value (its byte is the dither + 8).
+        fn dithered(y: f32, dither: i32, error: f32) -> u32 {
+            let sample = (dither + 8) as f32 / 255.0 * error;
+            widened((y + (sample * (255.0 / 8.0) - 1.0)).max(0.0))
+        }
+
+        /// `value` is the whole number `wanted` and a fraction well inside 0..1.
+        fn lies_in(value: f32, wanted: u32) -> bool {
+            value > wanted as f32 + MARGIN && value < wanted as f32 + 1.0 - MARGIN
+        }
+
+        /// The GE's fog on a colour 0..255.
+        fn fogged(color: u32, fog: u32, factor: u32) -> u32 {
+            (color * factor + fog * (255 - factor) + 255) >> 8
+        }
+
+        #[test]
+        fn the_fog_is_cut_once() {
+            for fog in 0..=255u32 {
+                for factor in 0..=255u32 {
+                    // Doubled colours reach 510 and are clamped first.
+                    for color in (0..=256u32).chain([510]) {
+                        let wanted = fogged(color.min(255), fog, factor);
+                        let below = (fog as f32 - color as f32).max(fog as f32 - 255.0);
+                        let y = below * (-(factor as f32) / 2048.0) + (fog as f32 * 255.0 + 255.0) / 2048.0;
+                        assert_eq!(widened(y), quantize_like_the_ge(wanted as i32, 0, 5), "{color} fog {fog} x {factor}");
+                        // Whole, for the blends: -(c + 1/2).
+                        let y = below * (-(factor as f32) / 256.0) + (fog as f32 * 255.0 + 255.0) / 256.0;
+                        assert_eq!((-0.5 - y.abs().floor()).abs(), wanted as f32 + 0.5);
+                        // Opaque and dithered: a multiple of 1/256 (+ 1/512), so each dither is checked by its own.
+                        if factor % 5 == 0 && fog % 3 == 0 {
+                            for dither in -8..=7 {
+                                let y = below * (-(factor as f32) / 2048.0) + (fog as f32 * 255.0 + 255.0) / 2048.0 + 1.0 / 4096.0;
+                                assert_eq!(dithered(y, dither, 1.0), quantize_like_the_ge(wanted as i32, dither, 5), "{color} fog {fog} x {factor}, dither {dither}");
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        #[test]
+        fn the_fog_factor_is_the_ges() {
+            for step in -2048..=20480i32 {
+                let fog = step as f32 / 8192.0;
+                let old = ((fog.clamp(0.0, 1.0) * 256.0 + 0.01).floor()).min(255.0);
+                assert_eq!((fog * 256.0 + 0.01).clamp(0.0, 255.5).floor(), old, "{fog}");
+            }
+        }
+
+        #[test]
+        fn the_alpha_test_is_the_whole_alphas() {
+            for alpha in 0..=255u32 {
+                for lo in 0..=256u32 {
+                    for offset in [0.46875f32, -0.5] {
+                        // uAlphaTest.x = lo - 0.5.
+                        let m = offset - alpha as f32;
+                        assert_eq!(m > offset - (lo as f32 - 0.5), alpha < lo, "{alpha} {lo}");
+                    }
+                }
+                assert_eq!(to_byte((0.46875 - alpha as f32).abs() / 255.0), alpha, "the alpha of an opaque draw");
+            }
+        }
+
+        #[test]
+        fn blends_stay_inside_their_whole_number() {
+            for target in 0..=255u32 {
+                for error in ULPS {
+                    let d = target as f32 / 255.0 * error;
+                    for alpha in 0..=255u32 {
+                        let a = -(alpha as f32) - 0.5;
+                        let [x, y, z, w] = [a * (1.0 / 256.0), a * (255.0 / 256.0) + 255.0, a * (1.0 / 512.0) - 0.5, a * (1.0 / 1048576.0)];
+                        for color in 0..=255u32 {
+                            let c = color as f32 + 0.5;
+                            let value = (d * y + z) - (c * x + w).floor();
+                            assert!(lies_in(value, ge_blend_term(color, alpha) + ge_blend_term(target, 255 - alpha)), "normal {color} {alpha} {target}: {value}");
+                            let value = (c * -a * (1.0 / 256.0) + d * (255.0 * BIAS)).min(255.5);
+                            assert!(lies_in(value, (ge_blend_term(color, alpha) + target).min(255)), "add {color} {alpha} {target}: {value}");
+                            // `ReadWay::AddWhite`: `color` is the texel.
+                            let value = (color as f32 / 255.0 * error * add_white_uniform(alpha)[0] + add_white_uniform(alpha)[1] + d * (255.0 * BIAS)).min(255.5);
+                            assert!(lies_in(value, (ge_blend_term(color, alpha) + target).min(255)), "white add {color} {alpha} {target}: {value}");
+                        }
+                    }
+                }
+            }
+        }
+
+        #[test]
+        fn blended_values_are_cut_as_the_ges() {
+            for value in 0..=255u32 {
+                for inside in [MARGIN, 0.5, 1.0 - MARGIN] {
+                    let y = (value as f32 + inside) * 0.125;
+                    assert_eq!(widened(y), quantize_like_the_ge(value as i32, 0, 5));
+                    for dither in -8..=7 {
+                        for error in ULPS {
+                            assert_eq!(dithered(y, dither, error), quantize_like_the_ge(value as i32, dither, 5), "{value} + {inside}, dither {dither}");
                         }
                     }
                 }
@@ -4304,6 +4728,30 @@ mod tests {
         }
         // Not so for alpha 1: a target of 255 comes back as 254.
         assert_eq!(ge_blend_term(0, 1) + ge_blend_term(255, 254), 254);
+    }
+
+    #[test]
+    fn textured_5551_draws_without_fog_take_the_short_programs() {
+        let fast = |way, dither, fogless| ReadVariant::Fast { way, keep_alpha: false, dither, green6: false, fogless, wide: false, stencil_test: false };
+        let textured = draw_flags::TARGET_5551 << draw_flags::TARGET_FORMAT_SHIFT | draw_flags::TEXTURED;
+        let (normal, add) = (crate::blend::BLEND_ENABLED | 4 | 5 << 4, crate::blend::BLEND_ENABLED | 4 | 1 << 4);
+        let variant = |flags, blend| read_variant(flags, blend, false, true);
+        // MHF's sky and HUD.
+        assert_eq!(variant(textured, 0), fast(ReadWay::Off, false, true));
+        assert_eq!(variant(textured, normal), fast(ReadWay::Normal, false, true));
+        assert_eq!(crate::opaque_source::for_opaque_source(variant(textured, normal)), fast(ReadWay::Off, false, true));
+        // With fog, dithered, untextured, or keeping the alpha: as before.
+        assert_eq!(variant(textured | draw_flags::FOG, normal), fast(ReadWay::Normal, false, false));
+        assert_eq!(variant(textured | draw_flags::DITHER, normal), fast(ReadWay::Normal, true, false));
+        assert_eq!(variant(textured & !draw_flags::TEXTURED, normal), fast(ReadWay::Normal, false, false));
+        assert!(matches!(read_variant(textured, normal, true, true), ReadVariant::Fast { keep_alpha: true, fogless: false, .. }));
+        // The camp's light: only the dithered add has a white program.
+        let light = variant(textured | draw_flags::DITHER, add);
+        assert_eq!(light, fast(ReadWay::Add, true, false));
+        assert_eq!(light.for_white_add(), Some(fast(ReadWay::AddWhite, true, true)));
+        for other in [variant(textured, add), variant(textured | draw_flags::DITHER, normal), ReadVariant::Generic] {
+            assert_eq!(other.for_white_add(), None);
+        }
     }
 
     #[test]
@@ -4502,36 +4950,45 @@ mod tests {
         assert_eq!(frame.screen_corners(&frame.draws()[0]).count(), 0, "the CPU never sees them");
     }
 
-    /// Listed draws in PSP RAM keep the capture's span end; a join keeps the
-    /// larger, an unknown one (0) leaves it unknown; the end bounds every
-    /// index, as `raw_vertex_span` finds them; arena windows and index runs
-    /// have none.
+    /// Listed draws in PSP RAM keep the capture's span (`span_words`); a
+    /// join keeps the span holding both, an unknown one (0) leaves it
+    /// unknown; the span bounds every index, as `raw_vertex_span` finds
+    /// them; arena windows and index runs have none.
     #[test]
-    fn listed_psp_ram_draws_keep_their_span_end() {
+    fn listed_psp_ram_draws_keep_their_span() {
         let mut frame = new_boxed_frame();
-        let add_list = |frame: &mut Frame, place: u32, indices: &[u16], in_psp_ram: bool, end: u32| {
+        let add_list = |frame: &mut Frame, place: u32, indices: &[u16], in_psp_ram: bool, span: u32| {
             let draw = Draw { first_index: frame.index_count, ..Draw::default() };
             let mut geometry = frame.split().0;
             geometry.reserve_indices(indices.len()).unwrap().copy_from_slice(indices);
-            geometry.finish_raw_listed_draw(draw, place, in_psp_ram, end);
+            geometry.finish_raw_listed_draw(draw, place, in_psp_ram, span);
         };
-        add_list(&mut frame, 0x0420_0000, &[0, 1, 2, 2, 1, 3], true, 4);
-        assert_eq!(frame.draws()[0].listed_span_end(), Some(4));
-        add_list(&mut frame, 0x0420_0000, &[5, 6, 7], true, 8);
+        add_list(&mut frame, 0x0420_0000, &[0, 1, 2, 2, 1, 3], true, span_words(0, 4));
+        assert_eq!(frame.draws()[0].listed_span(), Some((0, 4)));
+        add_list(&mut frame, 0x0420_0000, &[5, 6, 7], true, span_words(5, 8));
         assert_eq!(frame.draws().len(), 1, "same place: joined");
-        assert_eq!(frame.draws()[0].listed_span_end(), Some(8), "the larger end");
+        assert_eq!(frame.draws()[0].listed_span(), Some((0, 8)), "the span holding both");
         let (first, end) = raw_vertex_span_of(&frame, &frame.draws()[0]);
-        assert!(first == 0 && end <= 8, "every index below the end");
+        assert!(first == 0 && end <= 8, "every index in the span");
         add_list(&mut frame, 0x0420_0000, &[1, 2, 3], true, 0);
-        assert_eq!(frame.draws()[0].listed_span_end(), None, "one part unknown");
-        add_list(&mut frame, 0x0430_0000, &[0, 1, 2], false, 3);
-        assert_eq!(frame.draws()[1].listed_span_end(), None, "an arena window: none");
+        assert_eq!(frame.draws()[0].listed_span(), None, "one part unknown");
+        add_list(&mut frame, 0x0430_0000, &[0, 1, 2], false, span_words(0, 3));
+        assert_eq!(frame.draws()[1].listed_span(), None, "an arena window: none");
         assert_eq!(frame.draws()[1].vertex_count, 0);
         let run = Draw { first_index: frame.index_count, ..Draw::default() };
         let mut geometry = frame.split().0;
         geometry.reserve_indices(3).unwrap().copy_from_slice(&[4, 3, 0]);
         geometry.finish_raw_psp_draw(run, 0x0890_0000, 12);
-        assert_eq!(frame.draws()[2].listed_span_end(), None, "index runs: none");
+        assert_eq!(frame.draws()[2].listed_span(), None, "index runs: none");
+        // Counted from the vertex address: a span starting further in; one
+        // starting too far in for its bits starts at 0 (more vertices).
+        add_list(&mut frame, 0x0440_0000, &[40, 41, 42], true, span_words(40, 43));
+        assert_eq!(frame.draws()[3].listed_span(), Some((40, 43)));
+        add_list(&mut frame, 0x0440_0000, &[20, 21, 22], true, span_words(20, 23));
+        assert_eq!(frame.draws()[3].listed_span(), Some((20, 43)), "joined: from the lower first to the higher end");
+        assert_eq!(span_words(40_000, 40_003), span_words(0, 40_003));
+        assert_eq!(span_words(0, 65_536) & 0x1_FFFF, 65_536);
+        assert_eq!(span_words(0, 65_537), 0, "too large: not known");
     }
 
     fn raw_vertex_span_of(frame: &Frame, draw: &Draw) -> (u32, u32) {
@@ -4656,10 +5113,10 @@ mod tests {
         geometry.finish_raw_listed_draw(first, 0x0880_0000, true, 4);
         let before = geometry.index_count();
         // Not after the listed draw, though its indices end at index 3.
-        geometry.finish_raw_memo_draw(Draw { first_index: before, ..base }, 0x0880_0000, 5, before, 6, false);
-        geometry.finish_raw_memo_draw(Draw { first_index: before, ..base }, 0x0880_0000, 7, before + 6, 3, false); // follows on
-        geometry.finish_raw_memo_draw(Draw { first_index: before, ..base }, 0x0880_0000, 7, 100, 3, false); // elsewhere
-        geometry.finish_raw_memo_draw(Draw { first_index: before, ..base }, 0x0880_0400, 7, 103, 3, false); // another place
+        geometry.finish_raw_memo_draw(Draw { first_index: before, ..base }, 0x0880_0000, 5, before, 6, false, 0);
+        geometry.finish_raw_memo_draw(Draw { first_index: before, ..base }, 0x0880_0000, 7, before + 6, 3, false, 0); // follows on
+        geometry.finish_raw_memo_draw(Draw { first_index: before, ..base }, 0x0880_0000, 7, 100, 3, false, 0); // elsewhere
+        geometry.finish_raw_memo_draw(Draw { first_index: before, ..base }, 0x0880_0400, 7, 103, 3, false, 0); // another place
         assert_eq!(geometry.index_count(), before, "no indices added");
         drop(geometry);
         let draws = frame.draws();
@@ -4670,6 +5127,49 @@ mod tests {
         assert_eq!(draws[3].first_index, MEMO_INDICES | 103);
     }
 
+    /// Memo strips of one state and place join across the bridges the memo
+    /// put between them (`index_memo::bridge_words`): one draw whose strip
+    /// draws the parts' triangles, each with its winding, in their order;
+    /// not across a missing bridge, a gap or another place.
+    #[test]
+    fn memo_strips_join_across_their_bridges() {
+        // Strips [0 1 2 3], [4 5 6 7 8], [9 10 11 12], laid out as the memo
+        // stores them: bridge [3 4] after the even length, [8 9 9] after
+        // the odd one.
+        let memo: Vec<u16> = vec![0, 1, 2, 3, 3, 4, 4, 5, 6, 7, 8, 8, 9, 9, 9, 10, 11, 12];
+        let parts = [(0u32, 4u32, 0u32), (6, 5, 2), (14, 4, 3)];
+        let mut frame = new_boxed_frame();
+        let mut geometry = frame.split().0;
+        let base = Draw { flags: draw_flags::TEXTURED, ..Draw::default() };
+        for &(at, length, bridge) in &parts {
+            geometry.finish_raw_memo_draw(base, 0x0880_0000, 13, at, length, true, bridge);
+        }
+        drop(geometry);
+        let draws = frame.draws();
+        assert_eq!(draws.len(), 1, "joined");
+        assert_eq!((draws[0].first_index, draws[0].index_count), (MEMO_INDICES | MEMO_STRIP, 18));
+        let joined: Vec<u16> = strip_list(&memo[..18]).collect();
+        let own: Vec<u16> = parts.iter().flat_map(|&(at, length, _)| strip_list(&memo[at as usize..(at + length) as usize]).collect::<Vec<_>>()).collect();
+        assert_eq!(joined, own, "the same triangles, windings and order");
+        assert_eq!(joined.len(), 3 * 7);
+
+        // No bridge (0), a gap, another place: three draws each time.
+        let cases = [
+            [(0u32, 4u32, 0u32, 0x0880_0000u32), (6, 5, 0, 0x0880_0000), (14, 4, 0, 0x0880_0000)],
+            [(0, 4, 0, 0x0880_0000), (7, 4, 2, 0x0880_0000), (15, 3, 3, 0x0880_0000)],
+            [(0, 4, 0, 0x0880_0000), (6, 5, 2, 0x0880_0010), (14, 4, 3, 0x0880_0020)],
+        ];
+        for case in cases {
+            let mut frame = new_boxed_frame();
+            let mut geometry = frame.split().0;
+            for (at, length, bridge, place) in case {
+                geometry.finish_raw_memo_draw(base, place, 13, at, length, true, bridge);
+            }
+            drop(geometry);
+            assert_eq!(frame.draws().len(), 3, "{case:?}");
+        }
+    }
+
     /// Memo strips (`MEMO_STRIP`) are never joined, neither to each other
     /// nor to a memo list, though their words follow on.
     #[test]
@@ -4677,10 +5177,10 @@ mod tests {
         let mut frame = new_boxed_frame();
         let mut geometry = frame.split().0;
         let base = Draw { flags: draw_flags::TEXTURED, ..Draw::default() };
-        geometry.finish_raw_memo_draw(base, 0x0880_0000, 5, 0, 7, true);
-        geometry.finish_raw_memo_draw(base, 0x0880_0000, 5, 7, 5, true); // follows on
-        geometry.finish_raw_memo_draw(base, 0x0880_0000, 5, 12, 6, false); // a list after a strip
-        geometry.finish_raw_memo_draw(base, 0x0880_0000, 5, 18, 5, true); // a strip after a list
+        geometry.finish_raw_memo_draw(base, 0x0880_0000, 5, 0, 7, true, 0);
+        geometry.finish_raw_memo_draw(base, 0x0880_0000, 5, 7, 5, true, 0); // follows on
+        geometry.finish_raw_memo_draw(base, 0x0880_0000, 5, 12, 6, false, 0); // a list after a strip
+        geometry.finish_raw_memo_draw(base, 0x0880_0000, 5, 18, 5, true, 0); // a strip after a list
         drop(geometry);
         let draws = frame.draws();
         assert_eq!(draws.len(), 4);

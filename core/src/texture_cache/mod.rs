@@ -48,7 +48,7 @@ use core::sync::atomic::{AtomicBool, Ordering};
 
 use crate::frame::{Frame, TextureDescriptor, MAX_TEXTURES};
 use crate::opaque_source::{opaque_table_entries, palette_texture_opaque, texels_use_only_opaque_entries, USED_ENTRIES};
-use crate::texture::{self, format, DecodeError};
+use crate::texture::{self, format, DecodeError, OpaqueBox};
 use crate::vram_requests::{VRAM_SIZE, VRAM_START};
 
 use gpu::{can_unswizzle_on_gpu, GpuFormat, GpuTexture, TextureShape};
@@ -383,6 +383,8 @@ pub struct TextureStats {
     pub top_row_decodes: u32,
     /// Decodes staged straight into the texture (`STAGE_INTO_TEXTURES`).
     pub staged_into_textures: u32,
+    /// Re-checks done between frames (`TextureCache::check_ahead`).
+    pub checked_ahead: u32,
 }
 
 /// Where this frame's texture time went, for the slow-frame log line
@@ -432,6 +434,9 @@ struct Entry {
     /// (`texture::opaque_rows`; with mip levels `ALL_ROWS_OPAQUE` or 0):
     /// `TextureCache::opaque_rows`.
     opaque_rows: u16,
+    /// Where not all are: the box from its top left whose texels have
+    /// (`texture::opaque_box`; one level only).
+    opaque_box: OpaqueBox,
     /// A palette texture whose palette has transparent entries none of its
     /// texels use (core opaque_source `texels_use_only_opaque_entries`): the
     /// palette that was found with (`palette_mark`); 0: none.
@@ -516,6 +521,7 @@ const FREE_ENTRY: Entry = Entry {
     quick: 0,
     top_quick: 0,
     opaque_rows: 0,
+    opaque_box: OpaqueBox::NONE,
     opaque_with: 0,
     rows: 0,
     mask: NO_MASK,
@@ -565,6 +571,9 @@ pub struct TextureCache {
     verify_budget: u32,
     frame_hashes: [FrameHash; FRAME_HASHES],
     frame_hash_count: usize,
+    /// The entry `check_ahead` goes on at, and the frame it is checking after.
+    ahead_next: usize,
+    ahead_after: u32,
     times: FrameTimes,
     /// Frames in a row that waited for textures.
     deferred_frames: u32,
@@ -592,9 +601,13 @@ pub struct TextureCache {
     looked_up: [u32; MAX_TEXTURES / 32],
     /// Per texture of the last `textures_for_frame`: `opaque_rows`.
     frame_opaque_rows: [u16; MAX_TEXTURES],
+    /// The same: `opaque_box`.
+    frame_opaque_boxes: [OpaqueBox; MAX_TEXTURES],
     /// The `opaque_rows` of the entry the last `look_up` returned
     /// `Lookup::Ready` from (`ready`).
     last_opaque_rows: u16,
+    /// Its `opaque_box`.
+    last_opaque_box: OpaqueBox,
     /// Its `opaque_with`.
     last_opaque_with: u32,
     /// Texel masks of entries (`Entry::mask`).
@@ -635,6 +648,8 @@ impl TextureCache {
             verify_budget: VERIFY_BYTES_PER_FRAME,
             frame_hashes: [FrameHash { address: 0, size: 0, data_size: 0, hash: 0, quick: 0, top: 0 }; FRAME_HASHES],
             frame_hash_count: 0,
+            ahead_next: 0,
+            ahead_after: 0,
             times: FrameTimes { trim_us: 0, hash_us: 0, allocate_us: 0, decode_us: 0 },
             deferred_frames: 0,
             seen_vram_changes: 0,
@@ -646,7 +661,9 @@ impl TextureCache {
             top_rows_same: [0; MAX_TEXTURES / 32],
             looked_up: [0; MAX_TEXTURES / 32],
             frame_opaque_rows: [0; MAX_TEXTURES],
+            frame_opaque_boxes: [OpaqueBox::NONE; MAX_TEXTURES],
             last_opaque_rows: 0,
+            last_opaque_box: OpaqueBox::NONE,
             last_opaque_with: 0,
             masks: [MaskSlot { owner: 0, texture: None, mask: texture::TexelMask::EMPTY }; MASK_SLOTS],
             frame_masks: [NO_MASK; MAX_TEXTURES],
@@ -669,6 +686,7 @@ impl TextureCache {
                 top_rows_kept: 0,
                 top_row_decodes: 0,
                 staged_into_textures: 0,
+                checked_ahead: 0,
             },
         }
     }
@@ -698,6 +716,19 @@ impl TextureCache {
         self.moved_on = 0;
         self.top_rows_same = [0; MAX_TEXTURES / 32];
         self.looked_up = [0; MAX_TEXTURES / 32];
+    }
+
+    /// The frame begun with `begin_lookups` is complete (published): the
+    /// lookups still to come (`look_up_rest`) count the texture work deadline
+    /// (`TEXTURE_DEADLINE_US`) from `loop_start_us`, the publish's loop start,
+    /// as `begin_frame` counts a frame's from its loop's start. The lookups
+    /// before ran in the display's wait for the publish, which may last
+    /// longer than the deadline: counted from there, a new texture among
+    /// the frame's last draws waited for the next frame.
+    pub fn resume_lookups<H: Host>(&mut self, host: &H, loop_start_us: u32) {
+        let late = (host.now_us() as u32).wrapping_sub(loop_start_us) > TEXTURE_DEADLINE_US;
+        self.loop_start_us = loop_start_us;
+        self.work_start_us = if late && LATE_WORK.load(Ordering::Relaxed) { host.now_us() as u32 } else { loop_start_us };
     }
 
     /// Every texture of `frame` that `look_up_one` didn't look up since
@@ -746,6 +777,7 @@ impl TextureCache {
             return Lookup::Unavailable;
         }
         self.last_opaque_rows = 0;
+        self.last_opaque_box = OpaqueBox::NONE;
         self.last_opaque_with = 0;
         self.last_mask = NO_MASK;
         let lookup = if is_render_target(start, textures, texture) {
@@ -774,6 +806,7 @@ impl TextureCache {
             self.last_opaque_rows = texture::ALL_ROWS_OPAQUE;
         }
         self.frame_opaque_rows[index] = if ready { self.last_opaque_rows } else { 0 };
+        self.frame_opaque_boxes[index] = if ready { self.last_opaque_box } else { OpaqueBox::NONE };
         self.frame_masks[index] = if ready { self.last_mask } else { NO_MASK };
         // Done for the frame; one that isn't ready is asked again by
         // `look_up_rest` (a VRAM copy may have come meanwhile).
@@ -855,12 +888,64 @@ impl TextureCache {
         }
     }
 
+    /// Re-checks one of the textures the next frame's lookups would re-check
+    /// (used by the last frame, `VERIFY_INTERVAL` old by then), while the
+    /// display thread has nothing else to do. Unchanged: it counts as
+    /// re-checked by that frame. Changed: left as it is, so that frame's
+    /// lookup finds out again and decodes it. The data is read a little
+    /// earlier than there; what the game writes in between, that frame's
+    /// capture-time sample shows, as it does for the frames between two
+    /// re-checks. Not the textures the worker re-checks, nor any that may be
+    /// changing. `Some(bytes hashed)`, or None: none left for that frame.
+    pub fn check_ahead<H: Host>(&mut self, host: &mut H, staging: &mut [u8]) -> Option<u32> {
+        if self.ahead_after != self.render_count {
+            self.ahead_after = self.render_count;
+            self.ahead_next = 0;
+            // Nothing hashed for the frame before counts as this re-check.
+            self.frame_hash_count = 0;
+        }
+        let next_frame = self.render_count.wrapping_add(1);
+        let due = |entry: &Entry| {
+            entry.texture.is_some()
+                && entry.last_used == next_frame.wrapping_sub(1)
+                && next_frame.wrapping_sub(entry.verified_at) >= VERIFY_INTERVAL
+                && entry.changes == 0
+                && entry.unhashed == 0
+                && !entry.has_top_rows_only()
+        };
+        while let Some(slot) = (self.ahead_next..self.entries.len()).find(|&slot| due(&self.entries[slot])) {
+            self.ahead_next = slot + 1;
+            let key = self.entries[slot].key;
+            let vram_pending = is_in_vram(&key) && host.vram().copy_pending() && !(OWN_VRAM_COPY.load(Ordering::Relaxed) && host.vram_texture_copied(&key));
+            if vram_pending || self.can_refresh_in_background(host, &key) {
+                continue;
+            }
+            let (mut staged, mut quick, mut top) = (0, 0, 0);
+            let hash = self.data_hash(host, staging, &key, &StagedLayout::of(&key), &mut staged, &mut quick, &mut top);
+            let entry = &mut self.entries[slot];
+            if hash == entry.data_hash {
+                // As `look_up` leaves an unchanged one.
+                entry.verified_at = next_frame;
+                (entry.quick, entry.top_quick) = (quick, top);
+                self.stats.checked_ahead += 1;
+            }
+            return Some(staged);
+        }
+        None
+    }
+
     /// How many rows from the top of the last `textures_for_frame`'s
     /// texture `index` (ready) have only texels of alpha 255
     /// (`texture::opaque_rows`, `ALL_ROWS_OPAQUE`: all; 0 if not ready): a
     /// draw sampling only those rows sees an opaque texture.
     pub fn opaque_rows(&self, index: usize) -> u16 {
         self.frame_opaque_rows.get(index).copied().unwrap_or(0)
+    }
+
+    /// Where not all rows are opaque: the box from the texture's top left
+    /// that is (`texture::opaque_box`).
+    pub fn opaque_box(&self, index: usize) -> OpaqueBox {
+        self.frame_opaque_boxes.get(index).copied().unwrap_or_default()
     }
 
     /// The `texture::TexelMask` of the last `textures_for_frame`'s texture
@@ -899,6 +984,7 @@ impl TextureCache {
         self.last_mask = self.mask_of(slot);
         let entry = &self.entries[slot];
         self.last_opaque_rows = entry.opaque_rows;
+        self.last_opaque_box = entry.opaque_box;
         self.last_opaque_with = entry.opaque_with;
         Lookup::Ready(entry.texture.unwrap())
     }
@@ -1527,6 +1613,7 @@ impl TextureCache {
         let mut result = Ok(());
         // Unswizzled on the GPU: not looked at (16-bit with alpha: rarely opaque).
         let mut opaque_rows = 0;
+        let mut opaque_box = OpaqueBox::NONE;
         let mut opaque_with = 0;
         let mut texel_mask = None;
         // Rows decoded (`Entry::rows`).
@@ -1586,6 +1673,9 @@ impl TextureCache {
                 top_quick = hashed_top;
             }
             opaque_rows = texture::opaque_rows(data, &decoded.as_texture);
+            if opaque_rows != texture::ALL_ROWS_OPAQUE && crate::frame::texture_level_count(wanted) == 1 && !top_only {
+                opaque_box = texture::opaque_box(data, &decoded.as_texture);
+            }
             // Palette textures drawn with a palette table: opaque if no texel
             // uses a transparent entry of this palette.
             if format == GpuFormat::Palette8
@@ -1712,6 +1802,7 @@ impl TextureCache {
             quick,
             top_quick,
             opaque_rows,
+            opaque_box,
             opaque_with,
             rows,
             mask: NO_MASK,

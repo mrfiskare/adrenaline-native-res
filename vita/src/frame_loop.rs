@@ -22,8 +22,9 @@ use nativeres_core::blend::{self, BLEND_ENABLED};
 use nativeres_core::display_loop::AfterQuit;
 use nativeres_core::copy_back;
 use nativeres_core::feedback::Plan;
-use nativeres_core::lit_tiles::{Lit, LIT_TILES};
-use nativeres_core::frame::{draw_flags, texture_flags, Draw, Frame, TextureDescriptor, MAX_TEXTURES};
+use nativeres_core::lit_tiles::{Lit, Tiles, LIT_TILES};
+use nativeres_core::frame::{draw_flags, test_flags, texture_flags, Draw, Frame, TextureDescriptor, MAX_TEXTURES};
+use nativeres_core::covered_tiles::{self, Cover, COVERED_TILES};
 use nativeres_core::hidden_draws::{self, HiddenDraws};
 use nativeres_core::offscreen;
 use nativeres_core::opaque_source::{palette_texture_lowest_alpha, palette_texture_opaque};
@@ -36,7 +37,7 @@ use crate::draw::{self, REDRAW_SKIP};
 use crate::frames::{acquire_frame, wait_for_frame};
 
 mod early;
-pub use early::{wait_drawing_early, EARLY_DRAW, TEXTURE_PREFETCH};
+pub use early::{wait_drawing_early, CHECK_AHEAD, EARLY_DRAW, EARLY_RECHECK, TEXTURE_PREFETCH};
 use crate::gpu_textures::TextureObject;
 use crate::render_stats::stats;
 use crate::targets::{self, Targets, SONY_PICTURE, SONY_PICTURE_STRIDE, TARGET_COUNT, TARGET_HEIGHT, TARGET_WIDTH};
@@ -372,6 +373,9 @@ pub struct FrameLoop {
     hidden: HiddenDraws,
     hiding: bool,
     depth_only: bool,
+    /// The draw that covers part of the screen: those before it are kept out
+    /// (core `covered_tiles`; in any frame).
+    cover: Option<Cover>,
     /// The game was quit: its frames still in the handover are never shown.
     after_quit: AfterQuit,
     /// This frame reads the shown framebuffer only from runs into other
@@ -471,6 +475,7 @@ static FRAME_LOOP: SingleThreaded<FrameLoop> = SingleThreaded::new(FrameLoop {
     hidden: HiddenDraws::new(),
     hiding: false,
     depth_only: false,
+    cover: None,
     after_quit: AfterQuit::new(),
     screen_from_target: false,
     wide_frame: false,
@@ -738,6 +743,7 @@ impl FrameLoop {
         // (Stopped when this returns, before the frame is handed back.)
         let _ahead = crate::draw_ahead::start(frame);
         DRAWN_DRAW_COUNT.store(frame.draw_count, Ordering::Relaxed);
+        draw::begin_frame_ties();
 
         ext::frame_draw_started(frame);
         crate::capture::note_drawn_hash(frame);
@@ -1226,13 +1232,21 @@ impl FrameLoop {
         let hide = HIDE_DRAWS.load(Ordering::Relaxed);
         self.hiding = hide != 0 && DRAW_ONLY_COUNT.load(Ordering::Relaxed) == 0;
         self.depth_only = hide == 1;
+        self.cover = None;
         if !self.hiding {
             return;
         }
         // Timed only with per-draw timing on (two clock reads cost ~10 us).
         let start = draw::draw_clock();
         let rows = &self.opaque_rows;
-        hidden_draws::find(frame, &|texture| rows.get(texture).copied().unwrap_or(0), &mut self.hidden);
+        let texture_rows = |texture: usize| rows.get(texture).copied().unwrap_or(0);
+        hidden_draws::find(frame, &texture_rows, &mut self.hidden);
+        if COVERED_TILES.load(Ordering::Relaxed) {
+            self.cover = covered_tiles::find(frame, &texture_rows, &textures::opaque_box);
+            if let Some(cover) = &self.cover {
+                stats().covered_tiles += (cover.hole.width * cover.hole.height) as u32;
+            }
+        }
         stats().hidden_us += draw::draw_clock().wrapping_sub(start);
     }
 
@@ -1435,6 +1449,10 @@ impl FrameLoop {
         let mut part_left = part_draws;
         let mut split = split;
         let mut was_split = false;
+        // The draw that covers part of the screen, and whether its barrier
+        // stands in this scene's depth (core `covered_tiles`).
+        let cover = self.cover.filter(|_| framebuffer == frame.shown_framebuffer);
+        let mut barrier = false;
         for (i, draw) in frame.with_missed_draws().iter().enumerate().take(range.end).skip(range.start) {
             if draw.framebuffer == framebuffer {
                 if let Some(window) = split.filter(|window| i >= window.first) {
@@ -1454,6 +1472,7 @@ impl FrameLoop {
                                     render_log::line(format_args!("sceGxmEndScene (first of a split) failed: {:08x}\n", result));
                                 }
                                 targets.begin_split_scene(window.target, true, None);
+                                barrier = false;
                                 stats().split_scenes += 1;
                                 was_split = true;
                             }
@@ -1491,6 +1510,11 @@ impl FrameLoop {
             if draw.framebuffer != framebuffer || skip & 32 != 0 {
                 continue;
             }
+            // The cover is tested against the reset's depth, not the barrier.
+            // (Without room for it, against whichever is there.)
+            if let Some(cover) = cover.filter(|cover| cover.draw == i) {
+                draw::fill_depth(&cover.hole, cover.reset_depth);
+            }
             if self.hiding && self.hidden.is_hidden(i) {
                 stats().hidden_draws += 1;
                 continue;
@@ -1498,7 +1522,16 @@ impl FrameLoop {
             if only_count != 0 && (i < only_first as usize || i - only_first as usize >= only_count as usize) {
                 continue;
             }
-            draw::draw_state(frame.vertices(), draw); // scissor, depth, cull
+            if let Some(cover) = cover.filter(|cover| cover.covers(i)) {
+                barrier = barrier || draw::fill_depth(&cover.hole, cover.barrier);
+                stats().covered_draws += barrier as u32;
+            }
+            // An "always" depth write goes over the barrier: anew for the next.
+            let always = test_flags::DEPTH_TEST | 1 << test_flags::DEPTH_FUNCTION_SHIFT;
+            if draw.tests & (always | 7 << test_flags::DEPTH_FUNCTION_SHIFT | test_flags::DEPTH_WRITE_DISABLED) == always {
+                barrier = false;
+            }
+            draw::draw_state(frame.vertices(), draw, draw::DrawIndices::of_frame(frame, draw, i)); // scissor, depth, cull
             if skip & 16 != 0 {
                 continue;
             }
@@ -1613,9 +1646,9 @@ impl FrameLoop {
         {
             let offscreen_runs = || offscreen::runs(draws).filter(|(framebuffer, _)| has_target(*framebuffer));
             for (framebuffer, range) in offscreen_runs() {
-                end_result = self.draw_scene(targets, frame, target, framebuffer, range, false, (false, false)).min(end_result);
+                end_result = self.draw_scene(targets, frame, target, framebuffer, 0..0, range, false, (false, false)).min(end_result);
             }
-            end_result = self.draw_scene(targets, frame, target, shown, 0..draws.len(), true, (false, false)).min(end_result);
+            end_result = self.draw_scene(targets, frame, target, shown, 0..0, 0..draws.len(), true, (false, false)).min(end_result);
         } else {
             // The shown framebuffer in several scenes: hidden draws are not
             // worked out across them (its depth reaches a later scene only
@@ -1642,15 +1675,21 @@ impl FrameLoop {
             let copy = &frame.copy_back;
             // Without one: a run that needs nothing before it (core
             // `offscreen::run_ahead`), for the same reason.
-            let apart = if copy.address != 0 && has_target(copy.address) {
-                copy.run_start as usize..copy.run_end as usize
+            let (apart, joined) = if copy.address != 0 && has_target(copy.address) {
+                (copy.run_start as usize..copy.run_end as usize, None)
             } else {
                 let ahead = offscreen::run_ahead(draws, textures, shown, has_target);
                 stats().runs_ahead += !ahead.is_empty() as u32;
-                ahead
+                // Better still: at the start of its framebuffer's next
+                // scene (one scene fewer: NFS's glow fade).
+                // (Not a glow buffer run that holds its sprites' place: the
+                // passes of frames not drawn go there, core feedback.)
+                let joined = offscreen::join_later(draws, textures, ahead.clone()).filter(|_| frame.feedback.place_in(&ahead).is_none());
+                stats().runs_joined += joined.is_some() as u32;
+                (ahead, joined)
             };
-            if let Some(first) = draws.get(apart.start).filter(|_| !apart.is_empty()) {
-                end_result = self.draw_scene(targets, frame, target, first.framebuffer, apart.clone(), false, (false, false)).min(end_result);
+            if let Some(first) = draws.get(apart.start).filter(|_| !apart.is_empty() && joined.is_none()) {
+                end_result = self.draw_scene(targets, frame, target, first.framebuffer, 0..0, apart.clone(), false, (false, false)).min(end_result);
             }
             let drawn = |framebuffer: u32| framebuffer == shown || has_target(framebuffer);
             let last = offscreen::runs_without(draws, apart.clone()).filter(|(framebuffer, _)| drawn(*framebuffer)).count();
@@ -1686,14 +1725,15 @@ impl FrameLoop {
                 stats().depth_carry_cdram += Targets::split_depth_in_cdram() as u32;
             }
             let mut link_number = 0;
-            for (number, (framebuffer, range)) in offscreen::runs_without(draws, apart).filter(|(framebuffer, _)| drawn(*framebuffer)).enumerate() {
+            for (number, (framebuffer, range)) in offscreen::runs_without(draws, apart.clone()).filter(|(framebuffer, _)| drawn(*framebuffer)).enumerate() {
                 let carry = if in_chain(framebuffer, &range) {
                     link_number += 1;
                     carries[link_number - 1]
                 } else {
                     (false, false)
                 };
-                end_result = self.draw_scene(targets, frame, target, framebuffer, range, number + 1 == last, carry).min(end_result);
+                let prefix = if joined == Some(range.start) { apart.clone() } else { 0..0 };
+                end_result = self.draw_scene(targets, frame, target, framebuffer, prefix, range, number + 1 == last, carry).min(end_result);
             }
         }
         stats().offscreen_frames += 1;
@@ -1705,9 +1745,11 @@ impl FrameLoop {
     /// sceGxmEndScene's result. `carry`: the shown framebuffer's depth
     /// (load, store) from and for its other scenes (`SCENE_DEPTH`); for an
     /// off-screen run that shares it, load: the screen's depth filled in
-    /// (`Targets::fill_screen_depth`).
+    /// (`Targets::fill_screen_depth`). `prefix`: a run of the same
+    /// framebuffer from earlier in the frame drawn first (core
+    /// `offscreen::join_later`; else empty).
     #[allow(clippy::too_many_arguments)]
-    fn draw_scene(&mut self, targets: &mut Targets, frame: &Frame, target: usize, framebuffer: u32, range: Range<usize>, is_last: bool, carry: (bool, bool)) -> i32 {
+    fn draw_scene(&mut self, targets: &mut Targets, frame: &Frame, target: usize, framebuffer: u32, prefix: Range<usize>, range: Range<usize>, is_last: bool, carry: (bool, bool)) -> i32 {
         let begin_start = now();
         let (base, origin_x) = offscreen::placement(frame.textures(), framebuffer);
         let offscreen_target = targets.find_offscreen(base).filter(|_| framebuffer != frame.shown_framebuffer);
@@ -1737,7 +1779,14 @@ impl FrameLoop {
                     self.lit_generation = targets.offscreen[k].generation;
                 }
                 if carry.0 {
-                    targets.fill_screen_depth();
+                    // Where this scene's draws test it (the glow buffer's
+                    // sprites: their tiles).
+                    let tiles = if framebuffer == frame.feedback.framebuffer {
+                        frame.feedback.depth_tiles(frame.draws(), range.clone(), self.feedback_plan.missed())
+                    } else {
+                        Tiles::ALL
+                    };
+                    targets.fill_screen_depth(&tiles);
                 }
             }
             // The shown framebuffer's first scene starts with the depth
@@ -1757,6 +1806,15 @@ impl FrameLoop {
         stats().begin_us += loop_start - begin_start;
         let feedback = &frame.feedback;
         let is_feedback = framebuffer == feedback.framebuffer;
+        // The joined run, as its own scene drew it (`None` below): it reads
+        // and writes no depth, so the depth filled in above is no matter.
+        if !prefix.is_empty() && !(is_feedback && self.feedback_plan == Plan::Keep) {
+            let fades = is_feedback && prefix.contains(&(feedback.fade as usize));
+            self.draw_draws(frame, prefix, framebuffer, None, None);
+            if fades {
+                self.lit.fade(feedback.fade_color);
+            }
+        }
         match feedback.place_in(&range).filter(|_| is_feedback) {
             _ if is_feedback && self.feedback_plan == Plan::Keep => {}
             Some(at) => {

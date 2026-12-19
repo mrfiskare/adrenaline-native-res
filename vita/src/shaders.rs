@@ -393,6 +393,8 @@ embed_gxp!(nativeres_color_read_invisible565_f);
 embed_gxp!(nativeres_color_read_invisible565dither_f);
 // One, one, add, textured 565 undithered without fog (ReadWay::One).
 embed_gxp!(nativeres_textured_read_one565nofog_f);
+// The larger of colour and target, for the same draws (ReadWay::Max).
+embed_gxp!(nativeres_textured_read_max565nofog_f);
 // The normal and off ways with the separate specular colour
 // (ReadWay::NormalSpecular, OffSpecular).
 embed_gxp!(nativeres_textured_read_normalspec565nofog_f);
@@ -456,6 +458,10 @@ embed_gxp!(nativeres_color_read_invisiblekeepdither_f);
 // (core frame.rs `ReadWay::NormalWhite`).
 embed_gxp!(nativeres_color_read_normalwhitedither_f);
 embed_gxp!(nativeres_color_read_normalwhitekeepdither_f);
+// Textured 5551 draws without fog (core frame.rs `SHORT_5551`).
+embed_gxp!(nativeres_textured_read_normalnofog_f);
+embed_gxp!(nativeres_textured_read_offnofog_f);
+embed_gxp!(nativeres_textured_read_addwhitedither_f);
 // 8-bit targets (core frame.rs `wide_variant`): the GE's normal / additive
 // blend without a cut, the target's alpha kept.
 embed_twin!(nativeres_textured_read_normalwidekeep_f, nativeres_textured_read_normalwidekeep_pspdepth_f);
@@ -487,6 +493,8 @@ embed_twin!(nativeres_raw_lit4flat_v, nativeres_raw_lit4flat_pspdepth_v);
 // The lit ones for light sets with point lights (generic colour only).
 embed_twin!(nativeres_raw_lit1point_v, nativeres_raw_lit1point_pspdepth_v);
 embed_twin!(nativeres_raw_lit4point_v, nativeres_raw_lit4point_pspdepth_v);
+// Texture coordinates from the normal (programs.rs `RawVariant::NormalTexgen`); no PSP-depth twin.
+embed_gxp!(nativeres_raw_normaltexgen_v);
 // Each of those six with the vertex colour format fixed (programs.rs
 // `RawColor`): without colour (the material), 5650, 5551, 4444, 8888.
 embed_twin!(nativeres_raw_plain_none_v, nativeres_raw_plain_none_pspdepth_v);

@@ -13,7 +13,7 @@
 use core::ffi::c_void;
 use core::fmt::Write;
 use core::ptr::{addr_of, addr_of_mut, read_volatile, write_volatile};
-use core::sync::atomic::{AtomicBool, AtomicI32, AtomicPtr, AtomicU32, AtomicU64, Ordering};
+use core::sync::atomic::{AtomicBool, AtomicI32, AtomicPtr, AtomicU32, AtomicU64, AtomicU8, Ordering};
 
 use nativeres_core::block_cache::{BlockCache, BlockSource, BlockStore, KeepClocks, BLOCK_SIZE, BLOCK_WORDS, CAPTURE_BLOCKS};
 use nativeres_core::capture::{Capture, Event};
@@ -26,6 +26,7 @@ use nativeres_core::psp_link::{copy_method, SpanTable, VramRequestTable, VRAM_RE
 use nativeres_core::early_frame::EarlyBoard;
 use nativeres_core::frame_builder::DirectLists;
 use nativeres_core::index_memo::IndexMemo;
+use nativeres_core::list_memo::ListMemo;
 use nativeres_core::vertex_cache::VertexCache;
 use nativeres_core::report::{self, TextBuffer};
 use nativeres_core::stats::FrameStats;
@@ -85,7 +86,8 @@ pub fn vram_probe(out: *mut u32) {
 /// plugin's copy (`raw_arena::VRAM_DIRECT`) unless the game is excluded, raw
 /// draws looked through for triangles next to the camera
 /// (`near_cut::RAW_DRAWS`) in the games that need it, 565 screen targets
-/// (`targets::NARROW_TARGETS`). A debug `vramdirect`, `nearcut 2` or
+/// (`targets::NARROW_TARGETS`), lists called again taken from their first
+/// call (`list_memo::WANTED`), the game's palette pool (`GAME_POOL`). A debug `vramdirect`, `nearcut 2` or
 /// `target565` holds until the next game.
 fn apply_game_quirks(title_words: [u32; 2]) {
     let Some(title) = event_ring::unpack_title_id(title_words) else {
@@ -94,6 +96,37 @@ fn apply_game_quirks(title_words: [u32; 2]) {
     nativeres_core::raw_arena::VRAM_DIRECT.store(nativeres_core::game_quirks::vram_direct(&title), Ordering::Relaxed);
     nativeres_core::near_cut::RAW_DRAWS.store(nativeres_core::game_quirks::near_cut(&title), Ordering::Relaxed);
     crate::targets::NARROW_TARGETS.store(nativeres_core::game_quirks::narrow_targets(&title), Ordering::Relaxed);
+    nativeres_core::list_memo::WANTED.store(nativeres_core::game_quirks::repeated_lists(&title), Ordering::Relaxed);
+    let pool = nativeres_core::game_quirks::palette_pool(&title).unwrap_or_default();
+    GAME_POOL[0].store(pool.offset, Ordering::Relaxed);
+    GAME_POOL[1].store(pool.size, Ordering::Relaxed);
+}
+
+/// The capture's memo of lists called again in a frame (core `list_memo`,
+/// behind the vertex cache's tables: `LIST_MEMO_OFFSET`), used only in the
+/// games that want it. Without those tables there is none, and every list is
+/// walked: nothing is drawn raw then either.
+fn make_list_memo(capture: &mut Capture) {
+    let wanted = nativeres_core::list_memo::WANTED.load(Ordering::Relaxed);
+    if wanted == capture.has_list_memo() {
+        return;
+    }
+    if !wanted {
+        capture.set_list_memo(None);
+        return;
+    }
+    let place = LIST_MEMO_PLACE.load(Ordering::Relaxed);
+    if place.is_null() {
+        return;
+    }
+    // Safe: in a block that is never freed; the only reference to it was the
+    // capture's, given back above. `init_zeroed` writes all that is read
+    // before it is written.
+    capture.set_list_memo(Some(unsafe {
+        ListMemo::init_zeroed(place);
+        &mut *place
+    }));
+    log::append(b"list memo ready\n");
 }
 
 fn vram_table() -> *mut VramRequestTable {
@@ -577,6 +610,13 @@ pub static VERTEX_ARENA_VERTICES: AtomicU32 = AtomicU32::new(0);
 /// in phycont memory, whose blocks come in whole MiB, since the cache is on
 /// by default (2026-11-06) and main memory is short.
 const VERTEX_CACHE_TABLE_BYTES: usize = (core::mem::size_of::<VertexCache>() + 0xF_FFFF) & !0xF_FFFF;
+/// Where the list memo (`make_list_memo`, ~48 KiB) lies: behind the tables
+/// (~1.03 MiB), in the rest of the block's second MiB, which nothing else
+/// uses.
+const LIST_MEMO_OFFSET: usize = core::mem::size_of::<VertexCache>().next_multiple_of(64);
+const _: () = assert!(LIST_MEMO_OFFSET + core::mem::size_of::<ListMemo>() <= VERTEX_CACHE_TABLE_BYTES);
+/// The list memo's place, once the block is made.
+static LIST_MEMO_PLACE: AtomicPtr<ListMemo> = AtomicPtr::new(core::ptr::null_mut());
 #[no_mangle]
 #[used]
 #[allow(non_upper_case_globals)]
@@ -608,6 +648,7 @@ fn make_vertex_cache() -> Option<&'static mut VertexCache> {
         let mut base: *mut c_void = core::ptr::null_mut();
         sys::sceKernelGetMemBlockBase(block, &mut base);
         core::ptr::write_bytes(base as *mut u8, 0, size);
+        LIST_MEMO_PLACE.store((base as *mut u8).add(LIST_MEMO_OFFSET) as *mut ListMemo, Ordering::Relaxed);
         let place = base as *mut VertexCache;
         VertexCache::init_zeroed(place, core::slice::from_raw_parts_mut(arena, vertices));
         // The raw arena, if the display made one (before the vertex arena,
@@ -739,6 +780,18 @@ pub fn set_span_wait(on: u32) {
     SPAN_WAIT.store(on != 0, Ordering::Relaxed);
 }
 
+/// Debug `palettepool 0|1`: the part of VRAM a game keeps its palettes in
+/// (`game_quirks::palette_pool`) is copied as a whole (1, default), or each
+/// palette as a span of its own (0).
+static PALETTE_POOL: AtomicBool = AtomicBool::new(true);
+
+pub fn set_palette_pool(on: u32) {
+    PALETTE_POOL.store(on != 0, Ordering::Relaxed);
+}
+
+/// The running game's palette pool: offset in VRAM, size (0: none).
+static GAME_POOL: [AtomicU32; 2] = [const { AtomicU32::new(0) }; 2];
+
 /// The span address the requests were last set up for (0: none).
 static SPAN_ADDRESS_SEEN: AtomicU32 = AtomicU32::new(0);
 
@@ -766,6 +819,8 @@ fn update_spans(vram: &mut VramRequests) {
         vram.set_spans_on(false);
     }
     vram.set_spans_on(address != 0);
+    let [offset, size] = GAME_POOL.each_ref().map(|word| word.load(Ordering::Relaxed));
+    vram.set_palette_pool(PALETTE_POOL.load(Ordering::Relaxed).then_some(VramRange { offset, size }));
 }
 
 /// Writes `spans` into the plugin's list (`SpanTable`: the sequence odd
@@ -1282,6 +1337,9 @@ struct DataWait<'a> {
     /// When the event's first wait began (0: none yet): all its waits share
     /// `VRAM_WAIT_LIMIT_US`.
     first_stop: u64,
+    /// Blocks never copied are waited for too (`VRAM_DATA_WAIT` 2), not
+    /// only distrusted ones.
+    never_copied: bool,
 }
 
 impl VitaBlocks<'_> {
@@ -1292,24 +1350,26 @@ impl VitaBlocks<'_> {
     /// and waited, data reads didn't), and each of those frames was held
     /// back: Kenka Bancho's Menchi Beam start, 2 frames (100 ms) twice per
     /// beam; with the wait one ~8 ms wait each, every frame shown. Blocks
-    /// never copied are not waited for here: at a scene start (MHF's intro,
-    /// 80 blocks) their copy often missed the wait's limit, the frame was
-    /// held back anyway and the game held up to 18 ms longer.
+    /// never copied are waited for only with `VRAM_DATA_WAIT` 2: before the
+    /// plugin raised its copy thread at the flip (`FLIP_COPY`), at a scene
+    /// start (MHF's intro, 80 blocks) their copy often missed the wait's
+    /// limit, the frame was held back anyway and the game held up to 18 ms
+    /// longer.
     fn vram_ready(&mut self, block: u32) -> bool {
         if self.vram.block_ready(block) {
             return true;
         }
-        if !self.vram.distrusted(block) {
-            return false;
-        }
         let Some(wait) = self.wait.as_mut() else {
             return false;
         };
+        if !self.vram.wait_helps(block, wait.never_copied) {
+            return false;
+        }
         let started = sys::now_us();
         if wait.first_stop == 0 {
             wait.first_stop = started;
         }
-        let copied = wait_for_vram_copy(self.vram, wait.ring, wait.first_stop, wait.timeouts);
+        let copied = wait_for_vram_copy(self.vram, wait.ring, wait.first_stop, wait.timeouts, wait.never_copied);
         VRAM_DATA_WAITS.fetch_add(1, Ordering::Relaxed);
         VRAM_DATA_WAIT_US.fetch_add((sys::now_us() - started) as u32, Ordering::Relaxed);
         if copied && self.vram.block_ready(block) {
@@ -1341,7 +1401,7 @@ impl VitaBlocks<'_> {
         if wait.first_stop == 0 {
             wait.first_stop = started;
         }
-        let copied = wait_for_vram_copy(self.vram, wait.ring, wait.first_stop, wait.timeouts);
+        let copied = wait_for_vram_copy(self.vram, wait.ring, wait.first_stop, wait.timeouts, false);
         VRAM_DATA_WAITS.fetch_add(1, Ordering::Relaxed);
         VRAM_DATA_WAIT_US.fetch_add((sys::now_us() - started) as u32, Ordering::Relaxed);
         if copied && self.vram.span_ready(address, bytes) == Some(true) {
@@ -1351,10 +1411,17 @@ impl VitaBlocks<'_> {
         }
         false
     }
-    /// Records the block holding the span at `address` (one block:
-    /// `VramRequests::span_ready`) in the active dump.
-    fn record_span_block(&mut self, address: u32) {
-        let block = address & !(BLOCK_SIZE - 1);
+    /// Records the blocks holding the `bytes` at `address`, a span (one
+    /// block, or two in the palette pool: `VramRequests::span_ready`), in the
+    /// active dump.
+    fn record_span_blocks(&mut self, address: u32, bytes: u32) {
+        let first = address & !(BLOCK_SIZE - 1);
+        for block in (first..address + bytes).step_by(BLOCK_SIZE as usize) {
+            self.record_span_block(block);
+        }
+    }
+
+    fn record_span_block(&mut self, block: u32) {
         let source = platform::psp_memory(block, BLOCK_SIZE);
         if source.is_null() {
             return;
@@ -1441,11 +1508,11 @@ impl BlockSource for VitaBlocks<'_> {
                 Some(false) => self.wait_for_span(address, bytes),
                 None => return self.defer(address, bytes),
             };
-            // A dump records the span's block as the copy holds it: the
-            // block itself is not asked of the plugin, so a read through it
+            // A dump records the span's blocks as the copy holds them: the
+            // blocks themselves are not asked of the plugin, so a read through it
             // would find it missing and the dump would lack the palette.
             if ready && self.dump.is_active() {
-                self.record_span_block(address);
+                self.record_span_blocks(address, bytes);
             }
             return ready;
         }
@@ -1564,7 +1631,7 @@ impl BlockSource for VitaBlocks<'_> {
         use nativeres_core::raw_arena::ADDED_BLOCKS;
         let record = nativeres_core::raw_arena::STABILITY_RECORD.load(Ordering::Relaxed);
         let stamps = match walk_stamps() {
-            Some(stamps) if record != 0 && self.vram.block_ready(address) => stamps,
+            Some(stamps) if record != 0 && self.vram.ready_now(address) => stamps,
             Some(stamps) => {
                 stamps.kept_stale += 1;
                 return false;
@@ -1657,9 +1724,13 @@ impl CaptureState {
             self.dump.record_event(event.event_type, &event.args);
         }
         let CaptureState { capture, last_frame, dump, vram, copies, frame_walk, .. } = self;
-        let wait = ring
-            .filter(|_| capture.vram_waits && VRAM_DATA_WAIT.load(Ordering::Relaxed))
-            .map(|ring| DataWait { ring, timeouts: ring.header().sync_timeouts, first_stop: 0 });
+        let data_wait = VRAM_DATA_WAIT.load(Ordering::Relaxed);
+        let wait = ring.filter(|_| capture.vram_waits && data_wait != 0).map(|ring| DataWait {
+            ring,
+            timeouts: ring.header().sync_timeouts,
+            first_stop: 0,
+            never_copied: data_wait >= 2,
+        });
         let moved_on = walk_stop(ring, frame_walk);
         let (capture, store) = capture.with_store();
         let mut memory = BlockCache::new(store, VitaBlocks { dump, vram, copies, check_vram: true, wait, moved_on });
@@ -1784,7 +1855,7 @@ impl CaptureState {
     /// gets a range of its own, which the plugin copies in full
     /// (`VramRequests::block_ready`, `DISTRUST_FRAMES`).
     fn wait_for_new_vram(&mut self, ring: &SharedRing, first_stop: u64, timeouts: u32) -> bool {
-        wait_for_vram_copy(&mut self.vram, ring, first_stop, timeouts)
+        wait_for_vram_copy(&mut self.vram, ring, first_stop, timeouts, false)
     }
 
     fn send_vram_plan(&mut self, plan: &Plan) {
@@ -1815,16 +1886,20 @@ fn walk_stop<'a>(ring: Option<&'a SharedRing>, frame: &FrameWalk) -> Option<Move
 
 /// Publishes the table with the blocks the walk just missed and waits until
 /// the plugin has copied it (`CaptureState::wait_for_new_vram`, `DataWait`).
-fn wait_for_vram_copy(vram: &mut VramRequests, ring: &SharedRing, first_stop: u64, timeouts: u32) -> bool {
+/// `pending_too`: an unchanged table is waited for as well while a copy
+/// asked for earlier is still out (a data read of a block the frame's last
+/// plan requested).
+fn wait_for_vram_copy(vram: &mut VramRequests, ring: &SharedRing, first_stop: u64, timeouts: u32, pending_too: bool) -> bool {
     let table = vram_table();
     // Safe: as in request_vram.
     let copied = unsafe { read_volatile(addr_of!((*table).copied_generation)) };
     let plan = vram.plan_mid_frame(copied);
     // Safe: the table is mapped PSP memory the plugin also uses.
-    let Some(generation) = (unsafe { publish_vram_plan(table, &plan, vram.spans()) }) else {
-        return false;
-    };
-    vram.published(generation);
+    match unsafe { publish_vram_plan(table, &plan, vram.spans()) } {
+        Some(generation) => vram.published(generation),
+        None if pending_too && vram.copy_pending() => {}
+        None => return false,
+    }
     // The plugin raises its copy thread after the game's next flip while
     // this is set (`VramRequestTable::walk_waits`, debug `flipcopy`).
     let mode = FLIP_COPY.load(Ordering::Relaxed);
@@ -2097,12 +2172,13 @@ const VRAM_WAIT_LIMIT_US: u64 = 30_000;
 /// default) or stop there as before (0).
 pub static VRAM_WAIT_WANTED: AtomicBool = AtomicBool::new(true);
 
-/// Debug `vramdatawait 0|1`: every capture read that finds its VRAM block
-/// distrusted after a pause (vertices, indices, palettes too, not only
-/// lists) waits for its copy in full where it reads (1, default), or fails
-/// as before (0: the frame counts as missing VRAM and is held back).
-/// Capture log `vdata=<waits>/<us>`.
-pub static VRAM_DATA_WAIT: AtomicBool = AtomicBool::new(true);
+/// Debug `vramdatawait 0|1|2`: every capture read that finds its VRAM block
+/// not ready (vertices, indices, palettes too, not only lists) waits for its
+/// copy where it reads: 2, default = a block never copied (a new scene's
+/// first frames) and one distrusted after a pause; 1 = distrusted blocks
+/// only; 0 = the read fails (the frame counts as missing VRAM and is held
+/// back). Capture log `vdata=<waits>/<us>`.
+pub static VRAM_DATA_WAIT: AtomicU8 = AtomicU8::new(2);
 /// Reads that waited (`VRAM_DATA_WAIT`) and their time since the last log line.
 static VRAM_DATA_WAITS: AtomicU32 = AtomicU32::new(0);
 static VRAM_DATA_WAIT_US: AtomicU32 = AtomicU32::new(0);
@@ -2503,6 +2579,7 @@ unsafe extern "C" fn capture_thread(_args: u32, _argp: *mut c_void) -> i32 {
             if header.title_id != quirks_title {
                 quirks_title = header.title_id;
                 apply_game_quirks(header.title_id);
+                make_list_memo(&mut state.capture);
             }
         }
         if header.magic != event_ring::MAGIC || header.version != event_ring::VERSION {
