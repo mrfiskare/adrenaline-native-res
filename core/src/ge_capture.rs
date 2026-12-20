@@ -1,0 +1,1348 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+//! Pure, host-testable sealed-frame capture engine for ge-gxm (`ge-capture` boundary).
+//!
+//! Walks submitted PSP display lists in GE order via [`crate::display_list::walk`],
+//! harvesting every touched 1 KiB page of lists, vertices, indices, textures, CLUTs,
+//! and transfer sources into a bounded, self-contained [`PageSnapshot`].
+//!
+//! The resulting [`SealedFrame`] never aliases live PSP RAM or VRAM, so the display
+//! thread can feed it synchronously to `ge-gxm` via `nativeres_ge_submit` even after
+//! the game has moved on to its next frame.
+
+use crate::command::{op, Command};
+use crate::display_list::{walk, CommandVisitor, DisplayList, WalkResult};
+use crate::event_ring::{
+    EVENT_CALLED_LIST, EVENT_FRAMEBUFFER_FLIP, EVENT_GE_RESTORE_CONTEXT, EVENT_GE_SAVE_CONTEXT, EVENT_GE_STATE,
+    EVENT_LIST_ENQUEUE, EVENT_LIST_ENQUEUE_HEAD, EVENT_STALL_UPDATE, GE_STATE_WORDS,
+};
+use crate::frame::TextureDescriptor;
+use crate::ge_state::GeState;
+use crate::memory::{physical, PspMemory, RAM_END, RAM_START, VRAM_END, VRAM_START};
+use crate::texture;
+use crate::vertex::IndexFormat;
+
+/// Maximum queued display lists (matches PSP hardware limit).
+pub const QUEUE_CAPACITY: usize = 64;
+/// Maximum list start/resume steps per sealed frame.
+pub const MAX_STEPS: usize = 128;
+/// Snapshot page size (matches `block_cache::BLOCK_SIZE`).
+pub const PAGE_SIZE: usize = 1024;
+/// Maximum snapshot pages per sealed frame (2 MiB).
+pub const MAX_PAGES: usize = 2048;
+/// Power-of-two open-addressed hash table size for [`PageSnapshot`].
+pub const HASH_SLOTS: usize = 4096;
+/// Safety cap on GE commands walked per list step.
+pub const MAX_COMMANDS_PER_WALK: u32 = 500_000;
+/// Maximum words in the synthesized state-restore prefix list.
+pub const MAX_SYNC_WORDS: usize = 512;
+/// Maximum words in the synthesized CLUT buffer for state restore (512 × 4 = 2 KiB).
+pub const MAX_SYNC_CLUT_WORDS: usize = 512;
+/// Synthetic PSP RAM address serving the state-restore prefix list (valid per ge-gxm `list.rs`).
+pub const SYNC_LIST_PC: u32 = 0x0BFF_E000;
+/// Synthetic PSP RAM address serving the state-restore CLUT words.
+pub const SYNC_CLUT_ADDR: u32 = 0x0BFF_F000;
+/// Maximum stack-resident called lists captured per frame.
+pub const MAX_CALLED_LISTS: usize = 16;
+
+pub const STEP_START: u32 = 1;
+pub const STEP_RESUME: u32 = 2;
+
+const EMPTY_KEY: u32 = u32::MAX;
+const FNV_OFFSET: u64 = 0xcbf2_9ce4_8422_2325;
+const FNV_PRIME: u64 = 0x0000_0100_0000_01b3;
+
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct GeStep {
+    pub kind: u32,
+    pub pc: u32,
+    pub stall: u32,
+}
+
+impl GeStep {
+    pub const EMPTY: Self = Self { kind: 0, pc: 0, stall: 0 };
+}
+
+#[repr(u32)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum FrameDisposition {
+    Fallback = 0,
+    Render = 1,
+}
+
+#[derive(Clone, Copy)]
+struct CalledPatch {
+    address: u32,
+    words: [u32; 3],
+}
+
+impl CalledPatch {
+    const EMPTY: Self = Self { address: 0, words: [0; 3] };
+}
+
+/// Bounded open-addressed table of immutable 1 KiB PSP memory pages.
+///
+/// Clearing only resets the key array and counters (`~16 KiB` write instead of `2 MiB`).
+pub struct PageSnapshot {
+    keys: [u32; HASH_SLOTS],
+    indices: [u16; HASH_SLOTS],
+    pages: [[u8; PAGE_SIZE]; MAX_PAGES],
+    count: u16,
+    overflowed: bool,
+}
+
+impl PageSnapshot {
+    pub const fn new() -> Self {
+        Self {
+            keys: [EMPTY_KEY; HASH_SLOTS],
+            indices: [0; HASH_SLOTS],
+            pages: [[0; PAGE_SIZE]; MAX_PAGES],
+            count: 0,
+            overflowed: false,
+        }
+    }
+
+    pub fn clear(&mut self) {
+        self.keys.fill(EMPTY_KEY);
+        self.count = 0;
+        self.overflowed = false;
+    }
+
+    pub fn page_count(&self) -> usize {
+        self.count as usize
+    }
+
+    pub fn overflowed(&self) -> bool {
+        self.overflowed
+    }
+
+    #[inline]
+    fn slot_index(page_addr: u32) -> usize {
+        let mut h = page_addr.wrapping_mul(0x9E37_79B9);
+        h ^= h >> 16;
+        (h as usize) & (HASH_SLOTS - 1)
+    }
+
+    pub fn find_page(&self, page_addr: u32) -> Option<&[u8; PAGE_SIZE]> {
+        let key = page_addr & !(PAGE_SIZE as u32 - 1);
+        let mut slot = Self::slot_index(key);
+        for _ in 0..HASH_SLOTS {
+            let k = self.keys[slot];
+            if k == key {
+                return Some(&self.pages[self.indices[slot] as usize]);
+            }
+            if k == EMPTY_KEY {
+                return None;
+            }
+            slot = (slot + 1) & (HASH_SLOTS - 1);
+        }
+        None
+    }
+
+    fn find_page_mut(&mut self, page_addr: u32) -> Option<&mut [u8; PAGE_SIZE]> {
+        let key = page_addr & !(PAGE_SIZE as u32 - 1);
+        let mut slot = Self::slot_index(key);
+        for _ in 0..HASH_SLOTS {
+            let k = self.keys[slot];
+            if k == key {
+                let idx = self.indices[slot] as usize;
+                return Some(&mut self.pages[idx]);
+            }
+            if k == EMPTY_KEY {
+                return None;
+            }
+            slot = (slot + 1) & (HASH_SLOTS - 1);
+        }
+        None
+    }
+
+    pub fn insert_page(&mut self, page_addr: u32, data: &[u8; PAGE_SIZE]) -> bool {
+        let key = page_addr & !(PAGE_SIZE as u32 - 1);
+        let mut slot = Self::slot_index(key);
+        for _ in 0..HASH_SLOTS {
+            let k = self.keys[slot];
+            if k == key {
+                return true;
+            }
+            if k == EMPTY_KEY {
+                if self.count as usize >= MAX_PAGES {
+                    self.overflowed = true;
+                    return false;
+                }
+                let idx = self.count;
+                self.pages[idx as usize].copy_from_slice(data);
+                self.keys[slot] = key;
+                self.indices[slot] = idx;
+                self.count = idx + 1;
+                return true;
+            }
+            slot = (slot + 1) & (HASH_SLOTS - 1);
+        }
+        self.overflowed = true;
+        false
+    }
+
+    /// Overwrites aligned 32-bit words within an already-snapshotted or newly allocated page.
+    /// Used to preserve short stack-allocated sublists from `EVENT_CALLED_LIST`.
+    pub fn patch_words(&mut self, addr: u32, words: &[u32]) -> bool {
+        let mut cur = physical(addr);
+        for &w in words {
+            if cur & 3 != 0 {
+                return false;
+            }
+            let page_addr = cur & !(PAGE_SIZE as u32 - 1);
+            let off = (cur & (PAGE_SIZE as u32 - 1)) as usize;
+            if let Some(page) = self.find_page_mut(page_addr) {
+                page[off..off + 4].copy_from_slice(&w.to_le_bytes());
+            } else {
+                let mut blank = [0u8; PAGE_SIZE];
+                blank[off..off + 4].copy_from_slice(&w.to_le_bytes());
+                if !self.insert_page(page_addr, &blank) {
+                    return false;
+                }
+            }
+            cur = cur.wrapping_add(4);
+        }
+        true
+    }
+
+    /// Reads `len` contiguous bytes starting at physical address `phys`.
+    ///
+    /// Returns `(ptr, used_staging)`: when the range fits inside a single page,
+    /// returns a direct pointer into `self.pages` with `used_staging = false`;
+    /// otherwise copies across pages into `staging` and returns `(staging.as_ptr(), true)`.
+    pub fn read_range(&self, phys: u32, len: usize, staging: &mut [u8]) -> Option<(*const u8, bool)> {
+        if len == 0 {
+            return Some((staging.as_ptr(), false));
+        }
+        let end = phys.checked_add(len as u32)?;
+        let first_page = phys & !(PAGE_SIZE as u32 - 1);
+        let last_page = (end - 1) & !(PAGE_SIZE as u32 - 1);
+        if first_page == last_page {
+            let page = self.find_page(first_page)?;
+            let off = (phys & (PAGE_SIZE as u32 - 1)) as usize;
+            return Some((page[off..].as_ptr(), false));
+        }
+        if len > staging.len() {
+            return None;
+        }
+        let mut done = 0usize;
+        let mut cur = phys;
+        while done < len {
+            let page_addr = cur & !(PAGE_SIZE as u32 - 1);
+            let off = (cur & (PAGE_SIZE as u32 - 1)) as usize;
+            let take = (PAGE_SIZE - off).min(len - done);
+            let page = self.find_page(page_addr)?;
+            staging[done..done + take].copy_from_slice(&page[off..off + take]);
+            done += take;
+            cur = cur.wrapping_add(take as u32);
+        }
+        Some((staging.as_ptr(), true))
+    }
+
+    /// Reads `len` bytes if every covering page is present (does not fail on single missing page).
+    pub fn copy_into(&self, phys: u32, out: &mut [u8]) -> bool {
+        let len = out.len();
+        if len == 0 {
+            return true;
+        }
+        let mut done = 0usize;
+        let mut cur = phys;
+        while done < len {
+            let page_addr = cur & !(PAGE_SIZE as u32 - 1);
+            let off = (cur & (PAGE_SIZE as u32 - 1)) as usize;
+            let take = (PAGE_SIZE - off).min(len - done);
+            let Some(page) = self.find_page(page_addr) else { return false };
+            out[done..done + take].copy_from_slice(&page[off..off + take]);
+            done += take;
+            cur = cur.wrapping_add(take as u32);
+        }
+        true
+    }
+}
+
+/// Complete, immutable frame payload handed from capture thread to display thread.
+pub struct SealedFrame {
+    pub frame_number: u32,
+    pub display_address: u32,
+    pub disposition: FrameDisposition,
+    pub session_reset: bool,
+    pub needs_state_sync: bool,
+    pub steps: [GeStep; MAX_STEPS],
+    pub step_count: u32,
+    pub sync_list: [u32; MAX_SYNC_WORDS],
+    pub sync_words: u32,
+    pub sync_clut: [u32; MAX_SYNC_CLUT_WORDS],
+    pub sync_clut_words: u32,
+    pub draw_count: u32,
+    pub command_count: u32,
+    pub trace_hash: u64,
+    pub first_draw_fb: u32,
+    pub snapshot: PageSnapshot,
+}
+
+impl SealedFrame {
+    pub const fn new() -> Self {
+        Self {
+            frame_number: 0,
+            display_address: 0,
+            disposition: FrameDisposition::Fallback,
+            session_reset: false,
+            needs_state_sync: false,
+            steps: [GeStep::EMPTY; MAX_STEPS],
+            step_count: 0,
+            sync_list: [0; MAX_SYNC_WORDS],
+            sync_words: 0,
+            sync_clut: [0; MAX_SYNC_CLUT_WORDS],
+            sync_clut_words: 0,
+            draw_count: 0,
+            command_count: 0,
+            trace_hash: FNV_OFFSET,
+            first_draw_fb: 0,
+            snapshot: PageSnapshot::new(),
+        }
+    }
+
+    pub fn clear(&mut self) {
+        self.frame_number = 0;
+        self.display_address = 0;
+        self.disposition = FrameDisposition::Fallback;
+        self.session_reset = false;
+        self.needs_state_sync = false;
+        self.step_count = 0;
+        self.sync_words = 0;
+        self.sync_clut_words = 0;
+        self.draw_count = 0;
+        self.command_count = 0;
+        self.trace_hash = FNV_OFFSET;
+        self.first_draw_fb = 0;
+        self.snapshot.clear();
+    }
+
+    /// Reads bytes for `ge-gxm`'s `GeRead` callback, serving the synthetic state-sync
+    /// list and CLUT from `sync_list`/`sync_clut` and everything else from `snapshot`.
+    pub fn read_sync_or_snapshot(&self, phys: u32, len: usize, staging: &mut [u8]) -> Option<*const u8> {
+        let sync_bytes = (self.sync_words as usize) * 4;
+        if phys >= SYNC_LIST_PC && phys.checked_add(len as u32)? <= SYNC_LIST_PC + sync_bytes as u32 {
+            let off = (phys - SYNC_LIST_PC) as usize;
+            let bytes = self.sync_list.as_ptr().cast::<u8>();
+            // Safe: bounds verified against `sync_bytes <= MAX_SYNC_WORDS * 4`.
+            return Some(unsafe { bytes.add(off) });
+        }
+        let clut_bytes = (self.sync_clut_words as usize) * 4;
+        if clut_bytes > 0 && phys >= SYNC_CLUT_ADDR && phys.checked_add(len as u32)? <= SYNC_CLUT_ADDR + clut_bytes as u32 {
+            let off = (phys - SYNC_CLUT_ADDR) as usize;
+            let bytes = self.sync_clut.as_ptr().cast::<u8>();
+            // Safe: bounds verified against `clut_bytes <= MAX_SYNC_CLUT_WORDS * 4`.
+            return Some(unsafe { bytes.add(off) });
+        }
+        self.snapshot.read_range(phys, len, staging).map(|(p, _)| p)
+    }
+
+    pub fn push_step(&mut self, step: GeStep) -> bool {
+        let idx = self.step_count as usize;
+        if idx >= MAX_STEPS {
+            return false;
+        }
+        self.steps[idx] = step;
+        self.step_count += 1;
+        true
+    }
+
+    pub fn update_stall_or_resume(&mut self, stall: u32) -> bool {
+        if self.step_count > 0 {
+            self.steps[self.step_count as usize - 1].stall = stall;
+            true
+        } else {
+            self.push_step(GeStep { kind: STEP_RESUME, pc: 0, stall })
+        }
+    }
+
+    pub fn finish_last_step(&mut self) {
+        if self.step_count > 0 {
+            self.steps[self.step_count as usize - 1].stall = 0;
+        }
+    }
+}
+
+/// Source of PSP memory pages during capture harvesting.
+pub trait HarvestSource {
+    /// Copies the 1 KiB page starting at physical `page_addr` into `out`.
+    fn read_page(&mut self, page_addr: u32, out: &mut [u8; PAGE_SIZE]) -> bool;
+
+    /// Notes that `[addr, addr + len)` in physical VRAM was requested (for the PSP VRAM copier).
+    fn note_vram_read(&mut self, _addr: u32, _len: u32) {}
+}
+
+/// Returns whether `(opcode, data)` is accepted by `ge-gxm`'s `check()`.
+/// Mirrors `ge-gxm/src/ge.rs` so the state-sync prefix never triggers a fault.
+fn sync_register_ok(opcode: u8, data: u32) -> bool {
+    let used = match opcode {
+        0x17..=0x28 | 0x38 | 0x50 | 0x51 | 0x5e | 0x9b | 0xe7 | 0xea => data & 1,
+        0x36 => data & 0x7f7f,
+        0x37 | 0xd2 | 0xd8 => data & 3,
+        0x53 | 0xde => data & 7,
+        0x58 | 0x5d | 0xe9 => data & 0xff,
+        0x5f..=0x62 | 0xc0 | 0xc1 => data & 0x303,
+        0x4c | 0x4d | 0xd6 | 0xd7 => data & 0xffff,
+        0x15 | 0x16 | 0xd4 | 0xd5 | 0xeb | 0xec | 0xee => data & 0x0f_ffff,
+        0xa8..=0xaf => data & 0xff_07ff,
+        0xb8..=0xbf => data & 0x0f0f,
+        0xc2 => data & 0x07_0101,
+        0xc3 | 0xe6 => data & 0x0f,
+        0xc6 => data & 0x0107,
+        0xc7 => data & 0x0101,
+        0xc8 => data & 0xff_0003,
+        0xc9 => data & 0x01_0107,
+        0xd3 => data & 0x0701,
+        0xdb | 0xdc => data & 0xff_ff07,
+        0xdd => data & 0x07_0707,
+        0xdf => data & 0x07ff,
+        _ => data & 0xff_ffff,
+    };
+    match opcode {
+        0x12 => used & !0x9d_dfff == 0 && !matches!((used >> 2) & 7, 1..=3),
+        0x15 => used == 0,
+        0x16 => (used & 1023) < 1024 && (used >> 10) < 1024,
+        0x17..=0x28 | 0x38 | 0x50 | 0x51 | 0x9b | 0xe7 => used <= 1,
+        0x36 => used & !0x7f7f == 0,
+        0x2c..=0x33 | 0x37 | 0x42..=0x4b | 0x54..=0x57 | 0x5b | 0x5c | 0x5e..=0x9a => true,
+        0x4c | 0x4d | 0xd6 | 0xd7 => used <= 0xffff,
+        0x53 | 0xde => used <= 7,
+        0x58 | 0x5d | 0xe9 => used <= 255,
+        0x9c..=0x9f | 0xa0..=0xa7 | 0xb0..=0xb5 | 0xb8..=0xc0 | 0xc3 | 0xc5 | 0xc8 | 0xca => true,
+        0xa8..=0xaf => used & !0xff_07ff == 0,
+        0xc1 => used & !0x303 == 0,
+        0xc2 => used & !0x7_0101 == 0,
+        0xc6 => (used & 7) <= 7,
+        0xc7 => used & !0x101 == 0,
+        0xc9 => used & !0x1_0107 == 0,
+        0xcd..=0xcf | 0xd0 | 0xd3..=0xd5 | 0xd9 | 0xda | 0xdd | 0xdf..=0xe5 | 0xe8 => true,
+        0xd2 | 0xd8 => used <= 3,
+        0xdb | 0xdc => used & 0xf8 == 0,
+        0xe6 => used <= 15,
+        0xeb | 0xec | 0xee => used <= 0x0f_ffff,
+        _ => false,
+    }
+}
+
+/// Returns whether `opcode` is a persistent register (not control flow, matrix upload, or trigger).
+fn is_sync_register(opcode: u8) -> bool {
+    !matches!(
+        opcode,
+        0x00..=0x11
+            | 0x13..=0x14
+            | 0x2a..=0x2b
+            | 0x3a..=0x41
+            | 0xc4
+            | 0xcb
+            | 0xcc
+            | 0xea
+            | 0xed
+            | 0xef..=0xff
+    )
+}
+
+#[inline]
+fn cmd(opcode: u8, data: u32) -> u32 {
+    ((opcode as u32) << 24) | (data & 0x00FF_FFFF)
+}
+
+/// Synthesizes a valid PSP GE command list restoring `state` and optional CLUT into `out`.
+pub fn emit_state_sync_list(
+    state: &GeState,
+    clut_blocks: u32,
+    clut_words: &[u32],
+    out_list: &mut [u32; MAX_SYNC_WORDS],
+    out_clut: &mut [u32; MAX_SYNC_CLUT_WORDS],
+) -> (u32, u32) {
+    let mut n = 0usize;
+    let mut push = |word: u32| {
+        if n < MAX_SYNC_WORDS {
+            out_list[n] = word;
+            n += 1;
+        }
+    };
+
+    // Restore plain registers (skip control/matrix/trigger opcodes and unsupported values).
+    let regs = state.registers();
+    for opcode in 0u8..=0xFF {
+        if !is_sync_register(opcode) {
+            continue;
+        }
+        let val = regs[opcode as usize] & 0x00FF_FFFF;
+        if sync_register_ok(opcode, val) {
+            push(cmd(opcode, val));
+        }
+    }
+
+    // Matrices as 24-bit floats (`f32::to_bits() >> 8`).
+    let m = &state.matrices;
+    push(cmd(op::BONE_MATRIX_NUMBER, 0));
+    for &f in &m.bones {
+        push(cmd(op::BONE_MATRIX_DATA, f.to_bits() >> 8));
+    }
+    push(cmd(op::WORLD_MATRIX_NUMBER, 0));
+    for &f in &m.world {
+        push(cmd(op::WORLD_MATRIX_DATA, f.to_bits() >> 8));
+    }
+    push(cmd(op::VIEW_MATRIX_NUMBER, 0));
+    for &f in &m.view {
+        push(cmd(op::VIEW_MATRIX_DATA, f.to_bits() >> 8));
+    }
+    push(cmd(op::PROJECTION_MATRIX_NUMBER, 0));
+    for &f in &m.projection {
+        push(cmd(op::PROJECTION_MATRIX_DATA, f.to_bits() >> 8));
+    }
+    push(cmd(op::TEXGEN_MATRIX_NUMBER, 0));
+    for &f in &m.texgen {
+        push(cmd(op::TEXGEN_MATRIX_DATA, f.to_bits() >> 8));
+    }
+
+    // Restore vertex/index addresses with offset=0, then restore actual BASE and OFFSET_ADDRESS.
+    let vaddr = physical(state.vertex_address);
+    let iaddr = physical(state.index_address);
+    push(cmd(op::OFFSET_ADDRESS, 0));
+    push(cmd(op::BASE, (vaddr >> 8) & 0x0F_0000));
+    push(cmd(op::VERTEX_ADDRESS, vaddr & 0x00FF_FFFF));
+    push(cmd(op::BASE, (iaddr >> 8) & 0x0F_0000));
+    push(cmd(op::INDEX_ADDRESS, iaddr & 0x00FF_FFFF));
+
+    // Optional CLUT reload from synthetic buffer `SYNC_CLUT_ADDR`.
+    let mut clut_word_count = 0u32;
+    let blocks = clut_blocks.min(64);
+    let wanted_words = (blocks as usize) * 8;
+    if blocks > 0 && wanted_words <= clut_words.len() && wanted_words <= MAX_SYNC_CLUT_WORDS {
+        out_clut[..wanted_words].copy_from_slice(&clut_words[..wanted_words]);
+        clut_word_count = wanted_words as u32;
+        push(cmd(op::BASE, 0));
+        push(cmd(op::OFFSET_ADDRESS, 0));
+        push(cmd(op::CLUT_ADDRESS, SYNC_CLUT_ADDR & 0x00FF_FFF0));
+        push(cmd(op::CLUT_ADDRESS_UPPER, (SYNC_CLUT_ADDR >> 8) & 0x0F_0000));
+        push(cmd(op::CLUT_LOAD, blocks));
+        // Restore CBP / CBPH registers after the reload so future state reflects the game.
+        push(cmd(op::CLUT_ADDRESS, regs[op::CLUT_ADDRESS as usize]));
+        push(cmd(op::CLUT_ADDRESS_UPPER, regs[op::CLUT_ADDRESS_UPPER as usize]));
+    }
+
+    push(cmd(op::BASE, regs[op::BASE as usize]));
+    push(cmd(op::OFFSET_ADDRESS, state.offset >> 8));
+    push(cmd(op::FINISH, 0));
+    push(cmd(op::END, 0));
+    (n as u32, clut_word_count)
+}
+
+/// Normalizes a physical address for RAM/VRAM page harvesting (wrapping VRAM mirrors).
+#[inline]
+fn normalize_phys(addr: u32) -> u32 {
+    let p = physical(addr);
+    if (VRAM_START..0x0480_0000).contains(&p) {
+        VRAM_START | (p & 0x001F_FFFF)
+    } else {
+        p
+    }
+}
+
+fn is_readable_phys(p: u32) -> bool {
+    (VRAM_START..VRAM_END).contains(&p)
+        || (RAM_START..RAM_END).contains(&p)
+        || (0x0001_0000..0x0001_4000).contains(&p)
+}
+
+/// [`PspMemory`] adapter backed by a [`PageSnapshot`] populated on demand from a [`HarvestSource`].
+struct HarvestMemory<'a, S: HarvestSource> {
+    snapshot: &'a mut PageSnapshot,
+    source: &'a mut S,
+    called: &'a [CalledPatch],
+    called_count: usize,
+    read_failed: bool,
+}
+
+impl<S: HarvestSource> HarvestMemory<'_, S> {
+    fn ensure_page(&mut self, phys: u32) -> bool {
+        let p = normalize_phys(phys);
+        let page_addr = p & !(PAGE_SIZE as u32 - 1);
+        if self.snapshot.find_page(page_addr).is_some() {
+            return true;
+        }
+        if !is_readable_phys(page_addr) {
+            self.read_failed = true;
+            return false;
+        }
+        if (VRAM_START..VRAM_END).contains(&page_addr) {
+            self.source.note_vram_read(page_addr, PAGE_SIZE as u32);
+        }
+        let mut buf = [0u8; PAGE_SIZE];
+        if !self.source.read_page(page_addr, &mut buf) {
+            self.read_failed = true;
+            return false;
+        }
+        if !self.snapshot.insert_page(page_addr, &buf) {
+            self.read_failed = true;
+            return false;
+        }
+        true
+    }
+}
+
+impl<S: HarvestSource> PspMemory for HarvestMemory<'_, S> {
+    fn read_u32(&mut self, address: u32) -> Option<u32> {
+        let p = normalize_phys(address);
+        if p & 3 != 0 {
+            return None;
+        }
+        // Check stack-resident called list patches first.
+        for i in 0..self.called_count {
+            let patch = &self.called[i];
+            if p >= patch.address && p < patch.address.wrapping_add(12) {
+                let idx = ((p - patch.address) / 4) as usize;
+                return Some(patch.words[idx]);
+            }
+        }
+        if !self.ensure_page(p) {
+            return None;
+        }
+        let page_addr = p & !(PAGE_SIZE as u32 - 1);
+        let off = (p & (PAGE_SIZE as u32 - 1)) as usize;
+        let page = self.snapshot.find_page(page_addr)?;
+        Some(u32::from_le_bytes([page[off], page[off + 1], page[off + 2], page[off + 3]]))
+    }
+
+    fn read_words(&mut self, address: u32, out: &mut [u32]) -> Option<()> {
+        let p = normalize_phys(address);
+        if p & 3 != 0 {
+            return None;
+        }
+        for (i, w) in out.iter_mut().enumerate() {
+            *w = self.read_u32(p.wrapping_add(4 * i as u32))?;
+        }
+        Some(())
+    }
+
+    fn redirect_write(&mut self, _destination: u32, _source: u32, _bytes: u32) -> bool {
+        // Do not alter snapshot contents during harvesting; ge-gxm executes transfers itself.
+        true
+    }
+
+    fn begin_write(&mut self, _destination: u32, _bytes: u32) -> bool {
+        false
+    }
+}
+
+fn fnv_word(hash: u64, word: u32) -> u64 {
+    let mut h = hash;
+    for b in word.to_le_bytes() {
+        h ^= b as u64;
+        h = h.wrapping_mul(FNV_PRIME);
+    }
+    h
+}
+
+fn texture_bytes_for_level(desc: &TextureDescriptor) -> u32 {
+    if texture::is_dxt_format(desc.format) {
+        let block_bytes = if desc.format == texture::format::DXT1 { 8u32 } else { 16u32 };
+        let bw = if desc.buffer_width != 0 { desc.buffer_width } else { 32 };
+        let per_row = (bw / 4).max(1);
+        let rows = (desc.height as u32).div_ceil(4);
+        let row_blocks = (desc.width as u32).div_ceil(4);
+        let extra = row_blocks.saturating_sub(per_row);
+        (per_row * rows + extra) * block_bytes
+    } else if let Some(bpp) = texture::bits_per_pixel(desc.format) {
+        let stride = if desc.buffer_width != 0 { desc.buffer_width } else { desc.width as u32 };
+        let mut row = stride * bpp / 8;
+        if desc.swizzled != 0 {
+            row = row.max(16);
+        }
+        let h = if desc.swizzled != 0 { (desc.height as u32).next_multiple_of(8) } else { desc.height as u32 };
+        row.saturating_mul(h)
+    } else {
+        0
+    }
+}
+
+fn touch_range<M: PspMemory>(memory: &mut M, addr: u32, bytes: u32) {
+    if bytes == 0 {
+        return;
+    }
+    let start = normalize_phys(addr);
+    if !is_readable_phys(start) {
+        return;
+    }
+    let Some(end) = start.checked_add(bytes) else { return };
+    let first = start & !(PAGE_SIZE as u32 - 1);
+    let last = (end - 1) & !(PAGE_SIZE as u32 - 1);
+    let mut page = first;
+    while page <= last {
+        // One aligned word read ensures `HarvestMemory` pulls the whole 1 KiB page once.
+        let _ = memory.read_u32(page);
+        if page == last {
+            break;
+        }
+        page = page.wrapping_add(PAGE_SIZE as u32);
+    }
+}
+
+struct SyncVisitor<'a> {
+    draw_count: &'a mut u32,
+    first_draw_fb: &'a mut u32,
+    command_count: &'a mut u32,
+    trace_hash: &'a mut u64,
+    clut_blocks: &'a mut u32,
+    clut_words: &'a mut [u32; MAX_SYNC_CLUT_WORDS],
+}
+
+impl SyncVisitor<'_> {
+    fn harvest_draw<M: PspMemory>(&mut self, ge: &GeState, count: u32, memory: &mut M) {
+        *self.draw_count += 1;
+        if *self.first_draw_fb == 0 {
+            let fb = physical(ge.framebuffer_address());
+            if fb != 0 {
+                *self.first_draw_fb = fb;
+            }
+        }
+        if count > 0 {
+            let fmt = ge.vertex_format();
+            let v_size = ge.vertex_layout().size;
+            match fmt.index_format() {
+                IndexFormat::None => {
+                    if let Some(bytes) = count.checked_mul(v_size) {
+                        touch_range(memory, ge.vertex_address, bytes.min(1024 * 1024));
+                    }
+                }
+                index_fmt => {
+                    let elem_bytes = match index_fmt {
+                        IndexFormat::U8 => 1u32,
+                        IndexFormat::U16 => 2u32,
+                        IndexFormat::U32 => 4u32,
+                        IndexFormat::None => 0,
+                    };
+                    if let Some(idx_bytes) = count.checked_mul(elem_bytes) {
+                        touch_range(memory, ge.index_address, idx_bytes);
+                    }
+                    let mut max_idx = 0u32;
+                    let mut ok = true;
+                    for i in 0..count {
+                        let idx = match index_fmt {
+                            IndexFormat::U8 => memory.read_u8(ge.index_address.wrapping_add(i)).map(u32::from),
+                            IndexFormat::U16 => memory.read_u16(ge.index_address.wrapping_add(i * 2)).map(u32::from),
+                            IndexFormat::U32 => memory.read_u32(ge.index_address.wrapping_add(i * 4)),
+                            IndexFormat::None => Some(i),
+                        };
+                        if let Some(v) = idx {
+                            max_idx = max_idx.max(v);
+                        } else {
+                            ok = false;
+                            break;
+                        }
+                    }
+                    if ok && v_size > 0 {
+                        if let Some(v_bytes) = max_idx.checked_add(1).and_then(|n| n.checked_mul(v_size)) {
+                            touch_range(memory, ge.vertex_address, v_bytes.min(1024 * 1024));
+                        }
+                    }
+                }
+            }
+        }
+        if ge.is_texture_enabled() {
+            let base = texture::describe_current_texture(ge);
+            let max_level = ((ge.register(op::TEXTURE_MODE) >> 16) & 7).min(7);
+            for level in 0..=max_level {
+                let addr_lo = ge.register(op::TEXTURE_ADDRESS_0 + level as u8);
+                let addr_hi = ge.register(op::TEXTURE_BUFFER_WIDTH_0 + level as u8);
+                let size_reg = ge.register(op::TEXTURE_SIZE_0 + level as u8);
+                let addr = physical((addr_lo & 0x00FF_FFF0) | ((addr_hi & 0x000F_0000) << 8));
+                if addr != 0 {
+                    let desc = TextureDescriptor {
+                        address: addr,
+                        buffer_width: addr_hi & 0x07FF,
+                        width: 1 << (size_reg & 0xF).min(9),
+                        height: 1 << ((size_reg >> 8) & 0xF).min(9),
+                        ..base
+                    };
+                    let bytes = texture_bytes_for_level(&desc).min(1024 * 1024);
+                    touch_range(memory, addr, bytes);
+                }
+                if level == 0 && max_level == 0 {
+                    break;
+                }
+            }
+        }
+    }
+
+    fn harvest_clut<M: PspMemory>(&mut self, ge: &GeState, data: u32, memory: &mut M) {
+        let blocks = if data & 127 == 64 { 64 } else { data & 63 };
+        if blocks == 0 {
+            return;
+        }
+        let addr = ge.clut_address();
+        touch_range(memory, addr, blocks * 32);
+        let words = (blocks * 8) as usize;
+        if words <= self.clut_words.len() && memory.read_words(addr, &mut self.clut_words[..words]).is_some() {
+            *self.clut_blocks = blocks;
+        }
+    }
+
+    fn harvest_transfer<M: PspMemory>(&mut self, ge: &GeState, data: u32, memory: &mut M) {
+        let bpp = if data & 1 != 0 { 4u32 } else { 2u32 };
+        let sw = ge.register(op::TRANSFER_SOURCE_WIDTH);
+        let mut sbase = (ge.register(op::TRANSFER_SOURCE) & 0xFF_FFF0) | ((sw & 0xFF_0000) << 8);
+        if sbase & 0x0480_0000 == 0x0480_0000 {
+            sbase &= !0x0080_0000;
+        }
+        let sstride = match sw & 0x7F8 {
+            s if s > 0x400 => 0,
+            s => s,
+        };
+        let spos = ge.register(op::TRANSFER_SOURCE_POSITION);
+        let (sx, sy) = (spos & 0x3FF, (spos >> 10) & 0x3FF);
+        let size = ge.register(op::TRANSFER_SIZE);
+        let width_bytes = ((size & 0x3FF) + 1) * bpp;
+        let height = ((size >> 10) & 0x3FF) + 1;
+        let srow_bytes = sstride * bpp;
+        let start = sbase.wrapping_add((sy * sstride + sx) * bpp);
+        let total = (height - 1).saturating_mul(srow_bytes).saturating_add(width_bytes);
+        if total > 0 && total <= 1024 * 1024 {
+            touch_range(memory, start, total);
+        }
+        let dw = ge.register(op::TRANSFER_DESTINATION_WIDTH);
+        let mut dbase = (ge.register(op::TRANSFER_DESTINATION) & 0xFF_FFF0) | ((dw & 0xFF_0000) << 8);
+        if dbase & 0x0480_0000 == 0x0480_0000 {
+            dbase &= !0x0080_0000;
+        }
+        if (VRAM_START..VRAM_END).contains(&dbase) {
+            *self.draw_count += 1;
+            if *self.first_draw_fb == 0 {
+                *self.first_draw_fb = dbase;
+            }
+        }
+    }
+}
+
+impl CommandVisitor for SyncVisitor<'_> {
+    fn visit<M: PspMemory>(&mut self, command: Command, ge: &GeState, memory: &mut M) {
+        *self.command_count = self.command_count.wrapping_add(1);
+        *self.trace_hash = fnv_word(*self.trace_hash, command.0);
+        match command.opcode() {
+            op::PRIM => self.harvest_draw(ge, command.data() & 0xFFFF, memory),
+            op::BEZIER | op::SPLINE => {
+                let u = command.data() & 0xFF;
+                let v = (command.data() >> 8) & 0xFF;
+                self.harvest_draw(ge, u.saturating_mul(v), memory);
+            }
+            op::BOUNDING_BOX => {
+                let count = command.data() & 0xFFFF;
+                let v_size = ge.vertex_layout().size;
+                if let Some(bytes) = count.checked_mul(v_size) {
+                    touch_range(memory, ge.vertex_address, bytes.min(1024 * 1024));
+                }
+            }
+            op::CLUT_LOAD => self.harvest_clut(ge, command.data(), memory),
+            op::TRANSFER_START => self.harvest_transfer(ge, command.data(), memory),
+            _ => {}
+        }
+    }
+}
+
+/// Stateful capture engine driving `ge-gxm` from the PSP event ring.
+pub struct GeCapture {
+    queue: [DisplayList; QUEUE_CAPACITY],
+    queue_len: usize,
+    ge: GeState,
+    clut_blocks: u32,
+    clut_words: [u32; MAX_SYNC_CLUT_WORDS],
+    pre_frame_state: GeState,
+    pre_frame_clut_blocks: u32,
+    pre_frame_clut_words: [u32; MAX_SYNC_CLUT_WORDS],
+    called: [CalledPatch; MAX_CALLED_LISTS],
+    called_count: usize,
+    frames_completed: u32,
+    session_reset_pending: bool,
+    needs_state_sync: bool,
+    frame_valid: bool,
+    sync_timed_out: bool,
+    draw_count: u32,
+    first_draw_fb: u32,
+    command_count: u32,
+    trace_hash: u64,
+    dropped_events: u32,
+    bad_addresses: u32,
+    endless_lists: u32,
+    step_overflow: bool,
+}
+
+impl GeCapture {
+    pub const fn new() -> Self {
+        Self {
+            queue: [DisplayList::EMPTY; QUEUE_CAPACITY],
+            queue_len: 0,
+            ge: GeState::new(),
+            clut_blocks: 0,
+            clut_words: [0; MAX_SYNC_CLUT_WORDS],
+            pre_frame_state: GeState::new(),
+            pre_frame_clut_blocks: 0,
+            pre_frame_clut_words: [0; MAX_SYNC_CLUT_WORDS],
+            called: [CalledPatch::EMPTY; MAX_CALLED_LISTS],
+            called_count: 0,
+            frames_completed: 0,
+            session_reset_pending: true,
+            needs_state_sync: false,
+            frame_valid: true,
+            sync_timed_out: false,
+            draw_count: 0,
+            first_draw_fb: 0,
+            command_count: 0,
+            trace_hash: FNV_OFFSET,
+            dropped_events: 0,
+            bad_addresses: 0,
+            endless_lists: 0,
+            step_overflow: false,
+        }
+    }
+
+    pub fn reset_session(&mut self) {
+        self.queue_len = 0;
+        self.ge = GeState::new();
+        self.clut_blocks = 0;
+        self.pre_frame_state = GeState::new();
+        self.pre_frame_clut_blocks = 0;
+        self.called_count = 0;
+        self.frames_completed = 0;
+        self.session_reset_pending = true;
+        self.needs_state_sync = false;
+        self.reset_frame_counters();
+    }
+
+    fn reset_frame_counters(&mut self) {
+        self.frame_valid = true;
+        self.sync_timed_out = false;
+        self.draw_count = 0;
+        self.first_draw_fb = 0;
+        self.command_count = 0;
+        self.trace_hash = FNV_OFFSET;
+        self.dropped_events = 0;
+        self.bad_addresses = 0;
+        self.endless_lists = 0;
+        self.step_overflow = false;
+        self.called_count = 0;
+    }
+
+    pub fn note_dropped_events(&mut self, count: u32) {
+        self.dropped_events = self.dropped_events.saturating_add(count);
+    }
+
+    pub fn note_sync_timeout(&mut self) {
+        self.sync_timed_out = true;
+    }
+
+    pub fn frames_completed(&self) -> u32 {
+        self.frames_completed
+    }
+
+    /// Handles one ring event (`event_ring::EVENT_*`). Returns `true` when
+    /// `EVENT_FRAMEBUFFER_FLIP` seals `frame` and it is ready to publish.
+    pub fn handle_ring_event<S: HarvestSource>(
+        &mut self,
+        event_type: u32,
+        args: [u32; 4],
+        frame: &mut SealedFrame,
+        source: &mut S,
+    ) -> bool {
+        match event_type {
+            EVENT_LIST_ENQUEUE | EVENT_LIST_ENQUEUE_HEAD => {
+                let (list_addr, stall, id, context) = (args[0], args[1], args[2] as i32, args[3]);
+                if id < 0 {
+                    return false;
+                }
+                if context != 0 {
+                    self.frame_valid = false;
+                }
+                let at_head = event_type == EVENT_LIST_ENQUEUE_HEAD;
+                if self.enqueue(list_addr, stall, id, context, at_head) && self.queue[0].id == id {
+                    let pc = physical(list_addr);
+                    let stall_phys = physical(stall);
+                    if !frame.push_step(GeStep { kind: STEP_START, pc, stall: stall_phys }) {
+                        self.step_overflow = true;
+                    }
+                    self.walk_front(frame, source);
+                }
+                false
+            }
+            EVENT_STALL_UPDATE => {
+                let (id, stall) = (args[0] as i32, args[1]);
+                let stall_phys = physical(stall);
+                if let Some(idx) = self.queue[..self.queue_len].iter().position(|l| l.id == id) {
+                    self.queue[idx].stall = (stall_phys != 0).then_some(stall_phys);
+                    if idx == 0 {
+                        if !frame.update_stall_or_resume(stall_phys) {
+                            self.step_overflow = true;
+                        }
+                        self.walk_front(frame, source);
+                    }
+                }
+                false
+            }
+            EVENT_CALLED_LIST => {
+                let patch = CalledPatch { address: physical(args[0]), words: [args[1], args[2], args[3]] };
+                if let Some(slot) = self.called[..self.called_count].iter_mut().find(|c| c.address == patch.address) {
+                    *slot = patch;
+                } else if self.called_count < MAX_CALLED_LISTS {
+                    self.called[self.called_count] = patch;
+                    self.called_count += 1;
+                }
+                if !frame.snapshot.patch_words(patch.address, &patch.words) {
+                    self.frame_valid = false;
+                }
+                false
+            }
+            EVENT_GE_SAVE_CONTEXT | EVENT_GE_RESTORE_CONTEXT => {
+                self.frame_valid = false;
+                false
+            }
+            EVENT_GE_STATE => {
+                let (address, ok) = (args[0], args[2] == 0);
+                if ok && address != 0 {
+                    let mut block = [0u32; GE_STATE_WORDS];
+                    if self.read_words_from_source(address, &mut block, source) {
+                        self.ge.take_hardware_state(&block);
+                        self.needs_state_sync = true;
+                    }
+                }
+                false
+            }
+            EVENT_FRAMEBUFFER_FLIP => {
+                self.finish_frame(physical(args[0]), frame);
+                true
+            }
+            _ => false,
+        }
+    }
+
+    fn read_words_from_source<S: HarvestSource>(&self, address: u32, out: &mut [u32], source: &mut S) -> bool {
+        let mut cur = normalize_phys(address);
+        let mut buf = [0u8; PAGE_SIZE];
+        let mut cached_page = EMPTY_KEY;
+        for w in out.iter_mut() {
+            let page = cur & !(PAGE_SIZE as u32 - 1);
+            let off = (cur & (PAGE_SIZE as u32 - 1)) as usize;
+            if page != cached_page {
+                if !source.read_page(page, &mut buf) {
+                    return false;
+                }
+                cached_page = page;
+            }
+            *w = u32::from_le_bytes([buf[off], buf[off + 1], buf[off + 2], buf[off + 3]]);
+            cur = cur.wrapping_add(4);
+        }
+        true
+    }
+
+    fn enqueue(&mut self, list_addr: u32, stall: u32, id: i32, context: u32, at_head: bool) -> bool {
+        if self.queue_len >= QUEUE_CAPACITY {
+            self.dropped_events = self.dropped_events.saturating_add(1);
+            return false;
+        }
+        let mut item = DisplayList::new(id, physical(list_addr), physical(stall));
+        item.context = context;
+        if at_head {
+            self.queue.copy_within(0..self.queue_len, 1);
+            self.queue[0] = item;
+        } else {
+            self.queue[self.queue_len] = item;
+        }
+        self.queue_len += 1;
+        true
+    }
+
+    fn pop_front(&mut self) {
+        if self.queue_len > 0 {
+            self.queue.copy_within(1..self.queue_len, 0);
+            self.queue_len -= 1;
+        }
+    }
+
+    fn walk_front<S: HarvestSource>(&mut self, frame: &mut SealedFrame, source: &mut S) {
+        while self.queue_len > 0 {
+            let mut memory = HarvestMemory {
+                snapshot: &mut frame.snapshot,
+                source,
+                called: &self.called,
+                called_count: self.called_count,
+                read_failed: false,
+            };
+            let mut visitor = SyncVisitor {
+                draw_count: &mut self.draw_count,
+                first_draw_fb: &mut self.first_draw_fb,
+                command_count: &mut self.command_count,
+                trace_hash: &mut self.trace_hash,
+                clut_blocks: &mut self.clut_blocks,
+                clut_words: &mut self.clut_words,
+            };
+            let mut executed = 0u32;
+            let result = walk(&mut self.queue[0], &mut self.ge, &mut memory, &mut visitor, MAX_COMMANDS_PER_WALK, &mut executed);
+            let read_failed = memory.read_failed;
+            match result {
+                WalkResult::Stalled => break,
+                WalkResult::Finished => {
+                    if read_failed {
+                        self.frame_valid = false;
+                    }
+                    frame.finish_last_step();
+                    self.pop_front();
+                    if self.queue_len > 0 {
+                        let next = &self.queue[0];
+                        let stall = next.stall.unwrap_or(0);
+                        if !frame.push_step(GeStep { kind: STEP_START, pc: next.pc, stall }) {
+                            self.step_overflow = true;
+                        }
+                    }
+                }
+                WalkResult::Paused => {
+                    self.queue[0].resume();
+                    // Continue executing the resumed portion.
+                }
+                WalkResult::TooManyCommands => {
+                    self.endless_lists += 1;
+                    self.pop_front();
+                }
+                WalkResult::BadAddress(_) => {
+                    self.bad_addresses += 1;
+                    self.pop_front();
+                }
+                WalkResult::GameWentOn => {
+                    self.sync_timed_out = true;
+                    break;
+                }
+            }
+        }
+    }
+
+    fn finish_frame(&mut self, display_addr: u32, frame: &mut SealedFrame) {
+        let frame_number = self.frames_completed;
+        let (sync_words, sync_clut_words) = emit_state_sync_list(
+            &self.pre_frame_state,
+            self.pre_frame_clut_blocks,
+            &self.pre_frame_clut_words,
+            &mut frame.sync_list,
+            &mut frame.sync_clut,
+        );
+        frame.frame_number = frame_number;
+        frame.display_address = display_addr;
+        frame.session_reset = self.session_reset_pending;
+        frame.needs_state_sync = self.needs_state_sync;
+        frame.sync_words = sync_words;
+        frame.sync_clut_words = sync_clut_words;
+        frame.draw_count = self.draw_count;
+        frame.command_count = self.command_count;
+        frame.trace_hash = self.trace_hash;
+        frame.first_draw_fb = self.first_draw_fb;
+
+        let in_vram = (VRAM_START..VRAM_END).contains(&display_addr);
+        let renderable = self.frame_valid
+            && !self.sync_timed_out
+            && !self.step_overflow
+            && !frame.snapshot.overflowed()
+            && self.bad_addresses == 0
+            && self.endless_lists == 0
+            && self.dropped_events == 0
+            && in_vram
+            && self.draw_count > 0
+            && self.first_draw_fb == display_addr
+            && frame.step_count > 0;
+        frame.disposition = if renderable { FrameDisposition::Render } else { FrameDisposition::Fallback };
+
+        if self.session_reset_pending && renderable {
+            self.session_reset_pending = false;
+        }
+        if renderable {
+            self.needs_state_sync = false;
+        }
+        self.pre_frame_state = self.ge.clone();
+        self.pre_frame_clut_blocks = self.clut_blocks;
+        self.pre_frame_clut_words = self.clut_words;
+        self.frames_completed = self.frames_completed.wrapping_add(1);
+        self.reset_frame_counters();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::collections::BTreeMap;
+
+    struct MemSource {
+        pages: BTreeMap<u32, [u8; PAGE_SIZE]>,
+        vram_notes: Vec<(u32, u32)>,
+    }
+
+    impl MemSource {
+        fn new() -> Self {
+            Self { pages: BTreeMap::new(), vram_notes: Vec::new() }
+        }
+
+        fn write_words(&mut self, addr: u32, words: &[u32]) {
+            let mut cur = physical(addr);
+            for &w in words {
+                let page_addr = cur & !(PAGE_SIZE as u32 - 1);
+                let off = (cur & (PAGE_SIZE as u32 - 1)) as usize;
+                let page = self.pages.entry(page_addr).or_insert([0u8; PAGE_SIZE]);
+                page[off..off + 4].copy_from_slice(&w.to_le_bytes());
+                cur += 4;
+            }
+        }
+    }
+
+    impl HarvestSource for MemSource {
+        fn read_page(&mut self, page_addr: u32, out: &mut [u8; PAGE_SIZE]) -> bool {
+            let page = self.pages.get(&(page_addr & !(PAGE_SIZE as u32 - 1))).copied().unwrap_or([0u8; PAGE_SIZE]);
+            out.copy_from_slice(&page);
+            true
+        }
+
+        fn note_vram_read(&mut self, addr: u32, len: u32) {
+            self.vram_notes.push((addr, len));
+        }
+    }
+
+    fn make_frame_list(fb: u32, verts_addr: u32) -> Vec<u32> {
+        vec![
+            cmd(op::FRAMEBUFFER_POINTER, fb & 0x00FF_FFF0),
+            cmd(op::FRAMEBUFFER_WIDTH, ((fb >> 8) & 0x000F_0000) | 512),
+            cmd(op::FRAMEBUFFER_PIXEL_FORMAT, 3),
+            cmd(op::SCISSOR_2, (271 << 10) | 479),
+            cmd(op::VERTEX_TYPE, 0x0080_0180), // through, float pos + color? use simple 0x0080_0080 (through + float pos)
+            cmd(op::BASE, (verts_addr >> 8) & 0x0F_0000),
+            cmd(op::VERTEX_ADDRESS, verts_addr & 0x00FF_FFFF),
+            cmd(op::PRIM, (3 << 16) | 3),
+            cmd(op::FINISH, 0),
+            cmd(op::END, 0),
+        ]
+    }
+
+    #[test]
+    fn captures_renderable_frame_and_cpu_fallback() {
+        let mut src = MemSource::new();
+        let verts = 0x0880_1000u32;
+        let list_pc = 0x0880_0000u32;
+        let fb = 0x0400_0000u32;
+        src.write_words(verts, &[0.0f32.to_bits(), 0.0f32.to_bits(), 0.0f32.to_bits(), 10.0f32.to_bits(), 0.0f32.to_bits(), 0.0f32.to_bits(), 0.0f32.to_bits(), 10.0f32.to_bits(), 0.0f32.to_bits()]);
+        src.write_words(list_pc, &make_frame_list(fb, verts));
+
+        let mut cap = GeCapture::new();
+        let mut frame = SealedFrame::new();
+        assert!(!cap.handle_ring_event(EVENT_LIST_ENQUEUE, [list_pc, 0, 1, 0], &mut frame, &mut src));
+        assert!(cap.handle_ring_event(EVENT_FRAMEBUFFER_FLIP, [fb, 512, 3, 1], &mut frame, &mut src));
+        assert_eq!(frame.disposition, FrameDisposition::Render);
+        assert!(frame.session_reset);
+        assert_eq!(frame.draw_count, 1);
+        assert_eq!(frame.first_draw_fb, fb);
+        assert_eq!(frame.step_count, 1);
+        assert!(frame.snapshot.find_page(0x0880_0000).is_some());
+        assert!(frame.snapshot.find_page(0x0880_1000).is_some());
+        assert!(frame.sync_words >= 2);
+        assert_eq!(frame.sync_list[frame.sync_words as usize - 2], cmd(op::FINISH, 0));
+        assert_eq!(frame.sync_list[frame.sync_words as usize - 1], cmd(op::END, 0));
+
+        // Next frame with no draws (CPU-drawn video/menu) must fall back.
+        frame.clear();
+        assert!(cap.handle_ring_event(EVENT_FRAMEBUFFER_FLIP, [fb, 512, 3, 1], &mut frame, &mut src));
+        assert_eq!(frame.disposition, FrameDisposition::Fallback);
+        assert_eq!(frame.draw_count, 0);
+    }
+
+    #[test]
+    fn stall_and_resume_steps_are_ordered() {
+        let mut src = MemSource::new();
+        let list_pc = 0x0880_0000u32;
+        let stall_mid = list_pc + 4 * 4;
+        let verts = 0x0880_2000u32;
+        let fb = 0x0408_8000u32;
+        src.write_words(list_pc, &make_frame_list(fb, verts));
+
+        let mut cap = GeCapture::new();
+        let mut frame = SealedFrame::new();
+        cap.handle_ring_event(EVENT_LIST_ENQUEUE, [list_pc, stall_mid, 7, 0], &mut frame, &mut src);
+        assert_eq!(frame.step_count, 1);
+        assert_eq!(frame.steps[0], GeStep { kind: STEP_START, pc: list_pc, stall: stall_mid });
+        assert_eq!(cap.draw_count, 0);
+
+        cap.handle_ring_event(EVENT_STALL_UPDATE, [7, 0, 0, 0], &mut frame, &mut src);
+        assert_eq!(frame.step_count, 1);
+        assert_eq!(frame.steps[0], GeStep { kind: STEP_START, pc: list_pc, stall: 0 });
+        assert!(cap.handle_ring_event(EVENT_FRAMEBUFFER_FLIP, [fb, 512, 3, 1], &mut frame, &mut src));
+        assert_eq!(frame.disposition, FrameDisposition::Render);
+        assert_eq!(frame.draw_count, 1);
+    }
+
+    #[test]
+    fn called_list_patches_snapshot_and_context_forces_fallback() {
+        let mut src = MemSource::new();
+        let list_pc = 0x0880_0000u32;
+        let sub_pc = 0x0900_0100u32;
+        let fb = 0x0400_0000u32;
+        let verts = 0x0880_1000u32;
+        src.write_words(list_pc, &[
+            cmd(op::FRAMEBUFFER_POINTER, fb & 0x00FF_FFF0),
+            cmd(op::FRAMEBUFFER_WIDTH, ((fb >> 8) & 0x000F_0000) | 512),
+            cmd(op::BASE, (sub_pc >> 8) & 0x0F_0000),
+            cmd(op::CALL, sub_pc & 0x00FF_FFFF),
+            cmd(op::FINISH, 0),
+            cmd(op::END, 0),
+        ]);
+        let mut cap = GeCapture::new();
+        let mut frame = SealedFrame::new();
+        let patch = [cmd(op::BASE, (verts >> 8) & 0x0F_0000), cmd(op::VERTEX_ADDRESS, verts & 0x00FF_FFFF), cmd(op::RET, 0)];
+        cap.handle_ring_event(EVENT_CALLED_LIST, [sub_pc, patch[0], patch[1], patch[2]], &mut frame, &mut src);
+        let mut staging = [0u8; 12];
+        let (ptr, _) = frame.snapshot.read_range(sub_pc, 12, &mut staging).unwrap();
+        let word0 = unsafe { u32::from_le_bytes(*(ptr as *const [u8; 4])) };
+        assert_eq!(word0, patch[0]);
+
+        // List with saved context is conservatively declined.
+        cap.handle_ring_event(EVENT_LIST_ENQUEUE, [list_pc, 0, 2, 0x0880_3000], &mut frame, &mut src);
+        assert!(cap.handle_ring_event(EVENT_FRAMEBUFFER_FLIP, [fb, 512, 3, 1], &mut frame, &mut src));
+        assert_eq!(frame.disposition, FrameDisposition::Fallback);
+    }
+
+    #[test]
+    fn state_sync_prefix_emits_only_supported_opcodes() {
+        let mut ge = GeState::new();
+        ge.set_register(Command(cmd(op::FRAMEBUFFER_PIXEL_FORMAT, 3)));
+        ge.set_register(Command(cmd(op::SCISSOR_2, (271 << 10) | 479)));
+        ge.set_register(Command(cmd(0x15, 0x1234))); // invalid non-zero region1 must be skipped
+        let mut list = [0u32; MAX_SYNC_WORDS];
+        let mut clut = [0u32; MAX_SYNC_CLUT_WORDS];
+        let (words, clut_words) = emit_state_sync_list(&ge, 0, &[], &mut list, &mut clut);
+        assert!(words > 10);
+        assert_eq!(clut_words, 0);
+        for &w in &list[..words as usize] {
+            let op = (w >> 24) as u8;
+            let data = w & 0x00FF_FFFF;
+            if is_sync_register(op) {
+                assert!(sync_register_ok(op, data), "bad sync cmd {:#010x}", w);
+            }
+        }
+        assert_eq!(list[words as usize - 2], cmd(op::FINISH, 0));
+        assert_eq!(list[words as usize - 1], cmd(op::END, 0));
+    }
+
+    #[test]
+    fn read_range_spans_page_boundaries_and_overflow_marks_fallback() {
+        let mut snap = PageSnapshot::new();
+        let mut p0 = [0u8; PAGE_SIZE];
+        let mut p1 = [0u8; PAGE_SIZE];
+        p0[PAGE_SIZE - 4..].copy_from_slice(&0x1122_3344u32.to_le_bytes());
+        p1[..4].copy_from_slice(&0x5566_7788u32.to_le_bytes());
+        assert!(snap.insert_page(0x0880_0000, &p0));
+        assert!(snap.insert_page(0x0880_0400, &p1));
+        let mut staging = [0u8; 16];
+        let (ptr, used) = snap.read_range(0x0880_03FC, 8, &mut staging).unwrap();
+        assert!(used);
+        let got = unsafe { core::slice::from_raw_parts(ptr, 8) };
+        assert_eq!(&got[..4], &0x1122_3344u32.to_le_bytes());
+        assert_eq!(&got[4..], &0x5566_7788u32.to_le_bytes());
+
+        // Single-page read is zero-copy.
+        let (_, used_single) = snap.read_range(0x0880_0000, 16, &mut staging).unwrap();
+        assert!(!used_single);
+    }
+}

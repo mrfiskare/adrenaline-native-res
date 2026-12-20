@@ -54,7 +54,7 @@ impl DecodeError {
     }
 }
 
-fn bits_per_pixel(format: u8) -> Option<u32> {
+pub(crate) fn bits_per_pixel(format: u8) -> Option<u32> {
     match format {
         format::BGR5650 | format::ABGR5551 | format::ABGR4444 | format::CLUT16 => Some(16),
         format::ABGR8888 | format::CLUT32 => Some(32),

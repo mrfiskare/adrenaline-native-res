@@ -842,7 +842,127 @@ pub unsafe fn draw_quad(texture: &gxm::Texture, quad: *const TextureVertex) {
     gxm::sceGxmDraw(context, gxm::PRIMITIVE_TRIANGLE_STRIP, gxm::INDEX_FORMAT_U16, indices as *const _, 4);
 }
 
+#[cfg(feature = "ge-gxm")]
+pub(crate) struct GePresentSlot {
+    base: *mut u8,
+    texture: gxm::Texture,
+    frame_number: u32,
+    psp_address: u32,
+}
+
+#[cfg(feature = "ge-gxm")]
+const GE_PRESENT_STRIDE: u32 = 1024;
+#[cfg(feature = "ge-gxm")]
+const GE_PRESENT_BYTES: u32 = GE_PRESENT_STRIDE * TARGET_HEIGHT * 4;
+
+#[cfg(feature = "ge-gxm")]
+const EMPTY_GE_SLOT: GePresentSlot = GePresentSlot { base: null_mut(), texture: NO_TEXTURE, frame_number: 0, psp_address: 0 };
+
+#[cfg(feature = "ge-gxm")]
+static GE_PRESENT: SingleThreaded<[GePresentSlot; 2]> = SingleThreaded::new([EMPTY_GE_SLOT; 2]);
+#[cfg(feature = "ge-gxm")]
+static GE_PRESENT_NEXT: AtomicU32 = AtomicU32::new(0);
+#[cfg(feature = "ge-gxm")]
+static GE_PRESENT_SHOWN: AtomicI32 = AtomicI32::new(-1);
+
+#[cfg(feature = "ge-gxm")]
+#[no_mangle]
+#[used]
+#[allow(non_upper_case_globals)]
+pub static nativeres_plan_fixed_ge_present: u32 = 2 * sys::pages(GE_PRESENT_BYTES as usize);
+
+#[cfg(feature = "ge-gxm")]
+pub(crate) fn clear_ge_shown() {
+    GE_PRESENT_SHOWN.store(-1, Ordering::Relaxed);
+}
+
+#[cfg(feature = "ge-gxm")]
+pub(crate) fn hold_ge_shown() -> bool {
+    GE_PRESENT_SHOWN.load(Ordering::Relaxed) >= 0
+}
+
 impl Targets {
+    /// Stage a completed ge-gxm readback into a dedicated double-buffered
+    /// linear-strided 1024-pitch texture for the existing presentation path.
+    /// Display thread only, outside a scene; `pixels` must remain readable
+    /// for `TARGET_HEIGHT * pitch` u32 words.
+    #[cfg(feature = "ge-gxm")]
+    pub(crate) unsafe fn stage_ge_readback(&mut self, address: u32, frame: u32, pixels: *const u32, pitch: usize) -> bool {
+        if pixels.is_null() || pitch < TARGET_WIDTH as usize {
+            clear_ge_shown();
+            return false;
+        }
+        // Verify that the presenter has resources before suppressing Sony's copy.
+        if full_quad().is_null() || linear_indices().is_null() || basic_programs::get().is_none() {
+            clear_ge_shown();
+            return false;
+        }
+        let slot_idx = (GE_PRESENT_NEXT.load(Ordering::Relaxed) & 1) as usize;
+        let slots = GE_PRESENT.get();
+        let slot = &mut slots[slot_idx];
+        if slot.base.is_null() {
+            let id = sys::alloc_block(
+                b"NativeResGePresent\0".as_ptr(),
+                sys::SCE_KERNEL_MEMBLOCK_TYPE_USER_RW_UNCACHE,
+                GE_PRESENT_BYTES,
+                null_mut(),
+            );
+            if id < 0 {
+                clear_ge_shown();
+                return false;
+            }
+            let mut base: *mut core::ffi::c_void = null_mut();
+            if sys::sceKernelGetMemBlockBase(id, &mut base) < 0 || base.is_null() {
+                sys::free_block(id);
+                clear_ge_shown();
+                return false;
+            }
+            if gxm::sceGxmMapMemory(base, GE_PRESENT_BYTES, gxm::MEMORY_ATTRIB_READ) < 0 {
+                sys::free_block(id);
+                clear_ge_shown();
+                return false;
+            }
+            let mut tex = NO_TEXTURE;
+            // The GE's framebuffer alpha can hold stencil values. Sony's
+            // display ignores it, and the fallback presenter blends its input.
+            if gxm::sceGxmTextureInitLinearStrided(
+                &mut tex,
+                base,
+                gxm::TEXTURE_FORMAT_X8U8U8U8_1BGR,
+                TARGET_WIDTH,
+                TARGET_HEIGHT,
+                GE_PRESENT_STRIDE * 4,
+            ) < 0
+            {
+                clear_ge_shown();
+                return false;
+            }
+            gxm::sceGxmTextureSetMinFilter(&mut tex, gxm::TEXTURE_FILTER_POINT);
+            gxm::sceGxmTextureSetMagFilter(&mut tex, gxm::TEXTURE_FILTER_POINT);
+            gxm::sceGxmTextureSetUAddrMode(&mut tex, gxm::TEXTURE_ADDR_CLAMP);
+            gxm::sceGxmTextureSetVAddrMode(&mut tex, gxm::TEXTURE_ADDR_CLAMP);
+            slot.base = base.cast::<u8>();
+            slot.texture = tex;
+        }
+        if pitch == GE_PRESENT_STRIDE as usize {
+            sys::sceDmacMemcpy(slot.base.cast(), pixels.cast(), GE_PRESENT_BYTES);
+        } else {
+            let dst = slot.base.cast::<u32>();
+            for y in 0..TARGET_HEIGHT as usize {
+                core::ptr::copy_nonoverlapping(
+                    pixels.add(y * pitch),
+                    dst.add(y * GE_PRESENT_STRIDE as usize),
+                    TARGET_WIDTH as usize,
+                );
+            }
+        }
+        slot.frame_number = frame;
+        slot.psp_address = address;
+        GE_PRESENT_NEXT.store((slot_idx ^ 1) as u32, Ordering::Relaxed);
+        GE_PRESENT_SHOWN.store(slot_idx as i32, Ordering::Relaxed);
+        true
+    }
+
     /// The target that holds PSP framebuffer `psp_address`, if any.
     pub fn find(&self, psp_address: u32) -> Option<usize> {
         self.targets.iter().position(|target| target.exists() && target.psp_address == psp_address)
@@ -1257,20 +1377,44 @@ static SEED_ROW: SingleThreaded<[u32; TARGET_WIDTH as usize]> = SingleThreaded::
 /// frame drawn full-screen. Opaque: the target's alpha is the game's, not
 /// meant for the screen.
 pub fn present_frame() {
-    // Safe: the display thread's entry point.
-    let targets = unsafe { targets() };
-    let Some(shown) = targets.shown else {
-        return;
-    };
-    let target = &targets.targets[shown];
-    let copy_program = draw::copy_program();
-    let fragment = if copy_program.is_null() { basic_programs::get().map_or(null_mut(), |basic| basic.texture_tint_fragment) } else { copy_program };
-    let mut view = target.texture.gxm;
-    crate::ext::present_view(targets, &mut view);
-    // Safe: inside the display's scene.
-    if !unsafe { draw_full_quad(&view, fragment) } {
+    #[cfg(feature = "ge-gxm")]
+    {
+        let idx = GE_PRESENT_SHOWN.load(Ordering::Relaxed);
+        if idx < 0 {
+            return;
+        }
+        // Safe: display thread only.
+        let slot = unsafe { &GE_PRESENT.get()[idx as usize] };
+        if slot.base.is_null() {
+            return;
+        }
+        let copy_program = draw::copy_program();
+        let fragment = if copy_program.is_null() { basic_programs::get().map_or(null_mut(), |basic| basic.texture_tint_fragment) } else { copy_program };
+        // Safe: inside the display's scene.
+        if !unsafe { draw_full_quad(&slot.texture, fragment) } {
+            return;
+        }
+        FRAME_DRAWN.store(1, Ordering::Relaxed);
+        SHOWN_FRAME_NUMBER.store(slot.frame_number, Ordering::Relaxed);
         return;
     }
-    FRAME_DRAWN.store(1, Ordering::Relaxed);
-    SHOWN_FRAME_NUMBER.store(target.frame_number, Ordering::Relaxed);
+    #[cfg(not(feature = "ge-gxm"))]
+    {
+        // Safe: the display thread's entry point.
+        let targets = unsafe { targets() };
+        let Some(shown) = targets.shown else {
+            return;
+        };
+        let target = &targets.targets[shown];
+        let copy_program = draw::copy_program();
+        let fragment = if copy_program.is_null() { basic_programs::get().map_or(null_mut(), |basic| basic.texture_tint_fragment) } else { copy_program };
+        let mut view = target.texture.gxm;
+        crate::ext::present_view(targets, &mut view);
+        // Safe: inside the display's scene.
+        if !unsafe { draw_full_quad(&view, fragment) } {
+            return;
+        }
+        FRAME_DRAWN.store(1, Ordering::Relaxed);
+        SHOWN_FRAME_NUMBER.store(target.frame_number, Ordering::Relaxed);
+    }
 }

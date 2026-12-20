@@ -1,7 +1,7 @@
 #!/bin/sh
 # Builds the plugin (plugin/ = the renderer vita/, carrying psp/) into
-# target/adrenaline-native-res.suprx with cargo and the SDK's linker and
-# tools only (no CMake, no C).
+# target/adrenaline-native-res.suprx. The experimental GE_GXM build also
+# links the pinned ge-gxm native libraries.
 . "$(dirname "$0")/env.sh"
 OUT=target/plugin
 mkdir -p "$OUT"
@@ -18,9 +18,17 @@ python3 scripts/pack-depth-twins.py
 NATIVERES_VERSION=$(git -c safe.directory='*' describe --tags --always --dirty 2>/dev/null || echo unknown)
 export NATIVERES_VERSION
 
+GE_OBJECT=
+if [ "${GE_GXM:-0}" = 1 ]; then
+  python3 scripts/ge-gxm-dependency.py build
+  GE_OBJECT=target/ge-gxm/source/build/vita/nativeres-ge-frame.plugin.o
+fi
+
 # core from source (the Vita is a tier-3 target); compiler_builtins brings
 # memcpy/memset/memcmp/strlen, since no C library is linked.
 cargo $NIGHTLY build --release -p nativeres-plugin --target $VITA_TARGET \
+  ${GE_OBJECT:+--features ge-gxm} \
+  ${BENCH_MEASURE:+--features bench-measure} \
   -Z build-std=core,compiler_builtins -Z build-std-features=compiler-builtins-mem
 
 # -q keeps the relocations vita-elf-create needs; module_start/module_stop
@@ -40,13 +48,21 @@ cargo $NIGHTLY build --release -p nativeres-plugin --target $VITA_TARGET \
 # ending within that of the next 64 KiB boundary fails ("segment 1
 # overlaps"). __sce_headroom (vitasdk's linker script) moves the data
 # segment on to the next boundary then.
-python3 scripts/hot-order.py target/$VITA_TARGET/release/libnativeres_plugin.a "$OUT/hot-order.ld"
+if arm-vita-eabi-ld --help | grep -q -- --section-ordering-file; then
+  ORDER="-Wl,--section-ordering-file=$OUT/hot-order.ld"
+  LEGACY=
+else
+  ORDER="-Wl,-T,$OUT/hot-order.ld"
+  LEGACY=--legacy
+fi
+python3 scripts/hot-order.py target/$VITA_TARGET/release/libnativeres_plugin.a "$OUT/hot-order.ld" $LEGACY
 arm-vita-eabi-gcc -Wl,-q -nostartfiles -nostdlib \
   -Wl,-u,module_start -Wl,-u,module_stop -Wl,-e,module_start -Wl,-z,noexecstack \
-  -Wl,--section-ordering-file="$OUT/hot-order.ld" \
+  "$ORDER" \
   -Wl,--defsym,__sce_headroom=0x2000 \
   -o "$OUT/nativeres.elf" \
   target/$VITA_TARGET/release/libnativeres_plugin.a \
+  $GE_OBJECT \
   -Wl,--start-group \
   -ltaihen_stub -lSceLibKernel_stub -lSceKernelThreadMgr_stub -lSceSysmem_stub \
   -lSceKernelModulemgr_stub -lSceProcessmgr_stub \
@@ -54,6 +70,7 @@ arm-vita-eabi-gcc -Wl,-q -nostartfiles -nostdlib \
   -lSceIofilemgr_stub_weak -lSceSysmodule_stub_weak -lScePower_stub_weak -lSceNet_stub_weak -lSceRtc_stub_weak \
   -lSceCtrl_stub_weak -lSceAppUtil_stub_weak -lScePgf_stub_weak \
   -Wl,--end-group
+test -z "$(arm-vita-eabi-nm -u "$OUT/nativeres.elf")"
 vita-elf-create -e vita/exports.yml "$OUT/nativeres.elf" "$OUT/nativeres.velf"
 vita-make-fself -c "$OUT/nativeres.velf" target/adrenaline-native-res.suprx
 ls -l target/adrenaline-native-res.suprx

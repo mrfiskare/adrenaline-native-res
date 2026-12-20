@@ -11,3 +11,7 @@ crate-type = ["staticlib"]
 
 [dependencies]
 nativeres-vita = { path = "../vita" }
+
+[features]
+ge-gxm = ["nativeres-vita/ge-gxm"]
+bench-measure = ["nativeres-vita/bench-measure"]

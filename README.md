@@ -7,7 +7,7 @@
 > [ge-gxm](https://github.com/mrfiskare/ge-gxm) translation core the active secondary renderer, so PSP games are drawn at
 > 960×544 with GXM while Sony's GE, display lists and game-visible behaviour stay untouched.
 >
-> **Fork status: integration planned. Nothing is implemented beyond upstream yet.** This fork has no
+> **Fork status: experimental ge-gxm backend; live capture is pending.** This fork has no
 > releases of its own. The installation steps, `releases` link and supported-games page below are
 > upstream's, so use [upstream's releases](https://github.com/Divi-0/adrenaline-native-res/releases). The fork was set up from upstream `main` at
 > `8140645`.
@@ -15,8 +15,8 @@
 > | Ecosystem repository | Role | Status |
 > |---|---|---|
 > | [ge-gxm](https://github.com/mrfiskare/ge-gxm) | PSP GE → Vita GXM translation core | In development |
-> | [ge-bench](https://github.com/mrfiskare/ge-bench) | Baselines, profiling and regression measurements | Software verified; hardware deferred |
-> | **adrenaline-native-res** (this fork) | Integration fork; the final product | Fork · integration planned |
+> | [ge-bench](https://github.com/mrfiskare/ge-bench) | Baselines, profiling and regression measurements | Generated workloads run on Vita |
+> | **adrenaline-native-res** (this fork) | Integration fork; the final product | Pinned dependency and experimental backend |
 > | [ge-capture](https://github.com/mrfiskare/ge-capture) | Low-overhead, faithful live GE capture and transport | Planned · scaffold only |
 > | [ge-cache](https://github.com/mrfiskare/ge-cache) | Graphics resource reuse and invalidation | Planned · scaffold only |
 > | [ge-fast](https://github.com/mrfiskare/ge-fast) | Measured performance patches for ge-gxm | Planned · scaffold only |
@@ -25,8 +25,8 @@
 >
 > - **Planned work:** [initial-one-shot.md](initial-one-shot.md) (integration prompt) ·
 >   [docs/references.md](docs/references.md) (verified sources)
-> - **Building and testing:** upstream's instructions below apply unchanged. No fork-specific commands
->   exist yet.
+> - **Building and testing:** [dependency updates, integration and milestone protocol](docs/ge-integration.md) ·
+>   [measured milestone results](docs/ge-milestones.md).
 > - **License:** GPL-3.0-or-later, as upstream. All upstream credits below remain in force.
 > - **AI disclosure:** AI assistance is used for project planning, documentation and development.
 >   AI-generated changes are subject to testing and review; no claim of hardware validation is made

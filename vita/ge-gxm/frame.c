@@ -1,0 +1,94 @@
+/* SPDX-License-Identifier: GPL-3.0-or-later */
+#include "frame.h"
+#include <stddef.h>
+
+enum { MAX_SUBMIT_STEPS = 128, MAX_RUN_ITERATIONS = 64 };
+
+static int run_to_target(GeGxm *backend, Ge *ge, uint32_t stall,
+    GeRead read, GeWrite write, void *memory, int *still_active) {
+    int rc = 0;
+    for (unsigned i = 0; i < MAX_RUN_ITERATIONS; ++i) {
+        rc = ge_gxm_run_memory(backend, ge, stall, 1u << 16, read, write, memory);
+        if (rc != 2 && rc != 3) {
+            break;
+        }
+    }
+    if (rc == 0) {
+        *still_active = 0;
+        return 0;
+    }
+    if (stall != 0 && rc == 1) {
+        *still_active = 1;
+        return 0;
+    }
+    *still_active = 0;
+    return rc ? rc : -1;
+}
+
+int nativeres_ge_submit(GeGxm *backend, Ge *ge, const NativeresGeStep *steps, uint32_t count,
+    int reset_first, uint32_t sync_pc, GeRead read, GeWrite write, void *memory,
+    const uint32_t **pixels, uint32_t *pitch) {
+    if (!pixels || !pitch) return -1;
+    *pixels = NULL;
+    *pitch = 0;
+    if (!backend || !ge || !steps || !count || count > MAX_SUBMIT_STEPS || !read || !write) return -1;
+    if (reset_first) {
+        ge_gxm_forget(backend);
+        ge_reset(ge);
+    }
+    int list_active = 0;
+    int rc = ge_gxm_begin(backend, 2);
+    if (!rc && sync_pc != 0) {
+        rc = ge_start(ge, sync_pc);
+        if (!rc) rc = run_to_target(backend, ge, 0, read, write, memory, &list_active);
+    }
+    for (uint32_t i = 0; !rc && i < count; ++i) {
+        if (steps[i].kind == NATIVERES_GE_STEP_START) {
+            if (!steps[i].pc) {
+                rc = -1;
+                break;
+            }
+            rc = ge_start(ge, steps[i].pc);
+            if (!rc) rc = run_to_target(backend, ge, steps[i].stall, read, write, memory, &list_active);
+        } else if (steps[i].kind == NATIVERES_GE_STEP_RESUME) {
+            if (!list_active) {
+                continue;
+            }
+            rc = run_to_target(backend, ge, steps[i].stall, read, write, memory, &list_active);
+        } else {
+            rc = -1;
+        }
+    }
+    int end = ge_gxm_end(backend);
+    if (!rc) rc = end;
+    if (!rc) {
+        const uint32_t *result = NULL;
+        uint32_t stride = 0;
+        rc = ge_gxm_pixels(backend, 960, 544, &result, &stride);
+        if (!rc && (!result || stride < 960)) rc = -1;
+        if (!rc) {
+            *pixels = result;
+            *pitch = stride;
+        }
+    }
+    if (rc) {
+        ge_gxm_forget(backend);
+        ge_reset(ge);
+    }
+    return rc;
+}
+
+int nativeres_ge_frame(GeGxm *backend, Ge *ge, const uint32_t *pcs, uint32_t count,
+    GeRead read, GeWrite write, void *memory, const uint32_t **pixels, uint32_t *pitch) {
+    if (!pixels || !pitch) return -1;
+    *pixels = NULL;
+    *pitch = 0;
+    if (!pcs || !count || count > 64) return -1;
+    NativeresGeStep steps[64];
+    for (uint32_t i = 0; i < count; ++i) {
+        steps[i].kind = NATIVERES_GE_STEP_START;
+        steps[i].pc = pcs[i];
+        steps[i].stall = 0;
+    }
+    return nativeres_ge_submit(backend, ge, steps, count, 1, 0, read, write, memory, pixels, pitch);
+}

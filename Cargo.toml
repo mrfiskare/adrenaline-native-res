@@ -5,6 +5,7 @@ resolver = "2"
 # psp: the PSP side the plugin carries; replay: renders frame dumps on the PC
 # (regression test); shadercompiler: the Vita app compiling our shaders.
 members = ["core", "vita", "plugin", "psp", "replay", "shadercompiler"]
+exclude = ["target/ge-gxm/source"]
 
 # Abort on panic everywhere: there is no unwinder on the Vita, and a panic in
 # the renderer should stop it, not try to recover. Tests still unwind.

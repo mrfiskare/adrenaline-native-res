@@ -1,0 +1,19 @@
+name: GE integration
+
+on:
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  dependency-and-bridge:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+      - run: python3 scripts/test-ge-milestone.py
+      - run: docker build -t nativeres-sdk docker
+      - run: >-
+          docker run --rm -v "$PWD:/src" -w /src nativeres-sdk bash -lc
+          'python3 scripts/ge-gxm-dependency.py host && GE_GXM=1 sh scripts/build-plugin.sh'

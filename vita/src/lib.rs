@@ -71,6 +71,8 @@ pub mod frame_loop;
 pub mod frame_pool;
 pub mod frames;
 pub mod gpu_memory;
+#[cfg(feature = "ge-gxm")]
+pub mod ge_gxm;
 pub mod gpu_textures;
 pub mod gxm;
 pub mod heap;

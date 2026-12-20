@@ -58,7 +58,10 @@ pub const ORTHO: [f32; 16] = [
 /// The shader patcher's memory, as vita2d gave its own: a buffer for the
 /// programs' data and the GPU code (USSE) of vertex and fragment programs,
 /// each in uncached main memory mapped for the GPU.
+#[cfg(not(feature = "ge-gxm"))]
 const PATCHER_BUFFER_BYTES: usize = 64 * 1024;
+#[cfg(feature = "ge-gxm")]
+const PATCHER_BUFFER_BYTES: usize = 128 * 1024;
 const VERTEX_USSE_BYTES: usize = 64 * 1024;
 const FRAGMENT_USSE_BYTES: usize = 64 * 1024;
 #[no_mangle]

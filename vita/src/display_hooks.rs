@@ -308,6 +308,8 @@ unsafe extern "C" fn begin_scene_hooked(
     if screen.xmb {
         // The game was quit: its last frame is never shown again.
         frame_loop::leave_game();
+        #[cfg(feature = "ge-gxm")]
+        crate::ge_gxm::leave_game();
         crate::options_screen::left_game();
     }
     let drawn_early = DRAWN_EARLY.swap(false, Relaxed);
@@ -319,7 +321,10 @@ unsafe extern "C" fn begin_scene_hooked(
         // Drawn during the LCD-sync wait: shown now as it is.
         true
     } else {
+        #[cfg(not(feature = "ge-gxm"))]
         let ours = frame_loop::render_frame();
+        #[cfg(feature = "ge-gxm")]
+        let ours = crate::ge_gxm::render();
         if !ours {
             note_after_sync(&RENDER_END_AFTER_SYNC);
         }
@@ -567,7 +572,7 @@ unsafe extern "C" fn lcdc_sync_hooked() -> i32 {
     let fit = FIT_REFRESH.load(Relaxed);
     let refresh = REFRESH_THIRDS.load(Relaxed);
     let mut due = if fit && refresh != 0 { (refresh + PSP_LCD_PERIOD_THIRDS) / 3 } else { last + PSP_LCD_PERIOD_US };
-    let at_publish = RENDER_AT_PUBLISH.load(Relaxed);
+    let at_publish = !cfg!(feature = "ge-gxm") && RENDER_AT_PUBLISH.load(Relaxed);
     let margin = LCD_SYNC_MARGIN_US.load(Relaxed) as u64;
     let late_pass = at_publish && last != 0 && due <= before && before - last < LATE_PASS_STEPS * PSP_LCD_PERIOD_US;
     let long_pass = !late_pass

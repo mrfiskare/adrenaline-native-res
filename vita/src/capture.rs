@@ -2880,6 +2880,12 @@ unsafe extern "C" fn capture_thread(_args: u32, _argp: *mut c_void) -> i32 {
 pub fn start() {
     log::start_writer();
     crate::options::start();
+    #[cfg(feature = "ge-gxm")]
+    {
+        crate::ge_gxm::start_capture();
+        return;
+    }
+    #[cfg(not(feature = "ge-gxm"))]
     // Safe: plain system calls with valid arguments.
     unsafe {
         let thread = sys::sceKernelCreateThread(

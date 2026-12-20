@@ -70,7 +70,8 @@ HOT = [
 
 
 def main():
-    library, out = sys.argv[1], sys.argv[2]
+    library, out = sys.argv[1:3]
+    legacy = '--legacy' in sys.argv[3:]
     headers = subprocess.run(["arm-vita-eabi-objdump", "-h", library], capture_output=True, text=True, check=True).stdout
     sections = sorted(set(re.findall(r" (\.text\.[^ \n]+)", headers)))
     names = subprocess.run(["arm-vita-eabi-c++filt"], input="\n".join(s[len(".text."):] for s in sections),
@@ -86,10 +87,10 @@ def main():
         placed.extend(found)
     with open(out, "w") as file:
         file.write("/* Written by scripts/hot-order.py: the capture thread's per-batch code first. */\n")
-        file.write(".text : {\n")
+        file.write("SECTIONS { .text.hot : {\n" if legacy else ".text : {\n")
         for section in placed:
             file.write(f"  *({section})\n")
-        file.write("}\n")
+        file.write("} } INSERT BEFORE .text;\n" if legacy else "}\n")
     print(f"hot-order: {len(placed)} sections first in .text", file=sys.stderr)
 
 

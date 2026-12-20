@@ -16,6 +16,7 @@ target/
 /results/
 /captures/
 *.log
+__pycache__/
 
 # Secrets and local configuration
 .env

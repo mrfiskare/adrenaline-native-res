@@ -1,5 +1,9 @@
 # Agent guide
 
+Read [the integration and benchmark protocol](docs/ge-integration.md) and
+[the milestone record](docs/ge-milestones.md) before changing GE capture, rendering, or presentation.
+Do not promote a candidate with missing command or pixel evidence, more fallbacks, or fewer distinct native frames.
+
 ## Vita3K
 
 - Use only the official Vita3K build pinned in [ge-gxm's `tools/vita3k.py`](https://github.com/mrfiskare/ge-gxm/blob/master/tools/vita3k.py) (build 4691,

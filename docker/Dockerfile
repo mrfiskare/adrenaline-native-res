@@ -19,7 +19,7 @@ ENV PATH=/usr/local/cargo/bin:${PSPDEV}/bin:$PATH
 
 RUN set -e; \
     apt-get update; \
-    apt-get install -y --no-install-recommends curl ca-certificates gcc libc6-dev; \
+    apt-get install -y --no-install-recommends curl ca-certificates gcc git libc6-dev python3; \
     rm -rf /var/lib/apt/lists/*; \
     yes | vdpm install taihen > /dev/null; \
     rm -rf ${VITASDK}/var/cache/pacman/pkg/*; \

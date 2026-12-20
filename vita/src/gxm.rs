@@ -107,7 +107,30 @@ const _: () = assert!(core::mem::size_of::<ColorSurface>() == 0x30);
 const _: () = assert!(core::mem::size_of::<DepthStencilSurface>() == 0x14);
 const _: () = assert!(core::mem::size_of::<RenderTargetParams>() == 0x14);
 
+/// Minimum host memory size for `sceGxmCreateContext`.
+pub const MINIMUM_CONTEXT_HOST_MEM_SIZE: u32 = 2 * 1024;
+
+/// SceGxmContextParams (0x2C bytes).
+#[repr(C)]
+pub struct ContextParams {
+    pub host_mem: *mut c_void,
+    pub host_mem_size: u32,
+    pub vdm_ring_buffer_mem: *mut c_void,
+    pub vdm_ring_buffer_mem_size: u32,
+    pub vertex_ring_buffer_mem: *mut c_void,
+    pub vertex_ring_buffer_mem_size: u32,
+    pub fragment_ring_buffer_mem: *mut c_void,
+    pub fragment_ring_buffer_mem_size: u32,
+    pub fragment_usse_ring_buffer_mem: *mut c_void,
+    pub fragment_usse_ring_buffer_mem_size: u32,
+    pub fragment_usse_ring_buffer_offset: u32,
+}
+
+const _: () = assert!(core::mem::size_of::<ContextParams>() == 0x2C);
+
 extern "C" {
+    pub fn sceGxmCreateContext(params: *const ContextParams, context: *mut *mut Context) -> i32;
+    pub fn sceGxmDestroyContext(context: *mut Context) -> i32;
     /// Makes `size` bytes at `base` (whole pages of one memory block)
     /// readable or writable by the GPU.
     pub fn sceGxmMapMemory(base: *mut c_void, size: u32, attributes: u32) -> i32;

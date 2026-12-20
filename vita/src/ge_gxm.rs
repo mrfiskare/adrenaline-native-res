@@ -1,0 +1,1292 @@
+//! Opt-in secondary renderer backed by the pinned independent `ge-gxm` dependency.
+//!
+//! Includes a built-in sealed-frame capture producer (`nativeres_core::ge_capture`),
+//! synchronous `ge-gxm` submission (`vita/ge-gxm/frame.h`), and double-buffered
+//! DMA-staged presentation (`targets::stage_ge_readback`). External `ge-capture`
+//! extensions may still override the producer via [`register`].
+
+use core::ffi::c_void;
+use core::ptr::{addr_of, addr_of_mut, null, null_mut, read_volatile, write_volatile};
+use core::sync::atomic::{AtomicBool, AtomicPtr, AtomicU32, AtomicU64, Ordering};
+
+use nativeres_core::event_ring::{self, Next, RawEvent, Ring, RingHeader, RingReader, RingSource};
+use nativeres_core::ge_capture::{
+    self, FrameDisposition, GeCapture, HarvestSource, SealedFrame as CapturedFrame, PAGE_SIZE, SYNC_LIST_PC,
+};
+use nativeres_core::memory::physical;
+use nativeres_core::psp_link::{VramRequestTable, VRAM_REQUESTS_ADDRESS};
+use nativeres_core::triple_buffer::{Consumer, Producer, TripleBuffer, SLOTS};
+use nativeres_core::vram_requests::{VramRange, VramRequests, MAX_RANGES, VRAM_SIZE, VRAM_START};
+
+use crate::{basic_programs, frame_loop, gxm, log, options, platform, sys, targets, user_log, SingleThreaded};
+
+pub type Read = unsafe extern "C" fn(*mut c_void, u32, u32) -> *const u8;
+pub type Write = unsafe extern "C" fn(*mut c_void, u32, u32) -> *mut u8;
+
+pub struct SealedFrame {
+    pub backend: *mut c_void,
+    pub ge: *mut c_void,
+    pub pcs: &'static [u32],
+    pub memory: *mut c_void,
+    pub read: Read,
+    pub write: Write,
+    pub address: u32,
+    pub number: u32,
+}
+
+type Provider = unsafe fn() -> Option<SealedFrame>;
+static PROVIDER: AtomicPtr<()> = AtomicPtr::new(null_mut());
+
+/// Register once, from an extension's `before_hooks` callback. The provider
+/// runs on the display thread immediately before Adrenaline begins its scene.
+///
+/// # Safety
+/// The returned values must obey `vita/ge-gxm/frame.h`, describe the current
+/// Sony scanout, and stay valid through synchronous rendering. The provider
+/// owns the ge-gxm context, patcher, notification slot and private memory. It
+/// must not reuse a frame ID for different data or return old game data.
+pub unsafe fn register(provider: Provider) {
+    PROVIDER.store(provider as *mut (), Ordering::Release);
+}
+
+#[repr(C)]
+struct GeGxmMemory {
+    arena: *mut c_void,
+    arena_bytes: u32,
+    buffers: *mut c_void,
+    buffer_bytes: u32,
+    readback: *mut c_void,
+}
+
+#[repr(C)]
+struct SubmitStep {
+    kind: u32,
+    pc: u32,
+    stall: u32,
+}
+
+const GE_GXM_READBACK_BYTES: u32 = 1024 * 544 * 4;
+const GE_ARENA_BYTES: u32 = 4 * 1024 * 1024;
+const GE_BUFFERS_BYTES: u32 = 12 * 1024 * 1024;
+const GE_VRAM_BYTES: usize = VRAM_SIZE as usize;
+const GE_STAGING_BYTES: usize = 1024 * 1024;
+const GE_VDM_RING_BYTES: u32 = 256 * 1024;
+const GE_VERTEX_RING_BYTES: u32 = 1024 * 1024;
+const GE_FRAGMENT_RING_BYTES: u32 = 2 * 1024 * 1024;
+const GE_FRAGMENT_USSE_BYTES: u32 = 64 * 1024;
+
+const CAPTURE_POLL_US: u32 = 1000;
+const CAPTURE_IDLE_US: u32 = 200 * 1000;
+const CAPTURE_PRIORITY: i32 = 0x70;
+const CAPTURE_STACK_SIZE: u32 = 0x10000;
+const WORK_PRIORITY: i32 = 0xA0;
+const WORK_STACK_SIZE: u32 = 256 * 1024;
+const VRAM_WAIT_LIMIT_US: u64 = 30_000;
+
+#[no_mangle]
+#[used]
+#[allow(non_upper_case_globals)]
+pub static nativeres_plan_fixed_ge_work_stack: u32 = sys::pages(WORK_STACK_SIZE as usize);
+
+#[no_mangle]
+#[used]
+#[allow(non_upper_case_globals)]
+pub static nativeres_plan_fixed_ge_frames: u32 = sys::pages(core::mem::size_of::<CapturedFrame>() * SLOTS);
+
+#[no_mangle]
+#[used]
+#[allow(non_upper_case_globals)]
+pub static nativeres_plan_phycont_ge_arena: u32 = sys::pages(GE_ARENA_BYTES as usize);
+
+#[no_mangle]
+#[used]
+#[allow(non_upper_case_globals)]
+pub static nativeres_plan_phycont_ge_buffers: u32 = sys::pages(GE_BUFFERS_BYTES as usize);
+
+#[no_mangle]
+#[used]
+#[allow(non_upper_case_globals)]
+pub static nativeres_plan_fixed_ge_readback: u32 = sys::pages(GE_GXM_READBACK_BYTES as usize);
+
+extern "C" {
+    fn ge_create() -> *mut c_void;
+    fn ge_gxm_create(
+        out: *mut *mut c_void,
+        context: *mut gxm::Context,
+        patcher: *mut gxm::ShaderPatcher,
+        memory: *const GeGxmMemory,
+    ) -> i32;
+    fn ge_fault(ge: *const c_void) -> u32;
+    fn ge_stage(ge: *const c_void) -> u32;
+    fn sceGxmUnmapFragmentUsseMemory(base: *mut c_void) -> i32;
+    fn nativeres_ge_submit(
+        backend: *mut c_void,
+        ge: *mut c_void,
+        steps: *const SubmitStep,
+        count: u32,
+        reset_first: i32,
+        sync_pc: u32,
+        read: Read,
+        write: Write,
+        memory: *mut c_void,
+        pixels: *mut *const u32,
+        pitch: *mut u32,
+    ) -> i32;
+    fn nativeres_ge_frame(
+        backend: *mut c_void,
+        ge: *mut c_void,
+        pcs: *const u32,
+        count: u32,
+        read: Read,
+        write: Write,
+        memory: *mut c_void,
+        pixels: *mut *const u32,
+        pitch: *mut u32,
+    ) -> i32;
+}
+
+// ------------------------------------------------------------ triple-buffered frame handoff
+
+static FRAME_BUFFER: TripleBuffer = TripleBuffer::new();
+static FRAME_SLOTS: AtomicPtr<CapturedFrame> = AtomicPtr::new(null_mut());
+static FRAMES_READY: AtomicBool = AtomicBool::new(false);
+static PRODUCER: SingleThreaded<Producer> = SingleThreaded::new(TripleBuffer::sides().0);
+static CONSUMER: SingleThreaded<Consumer> = SingleThreaded::new(TripleBuffer::sides().1);
+static SESSION_GENERATION: AtomicU32 = AtomicU32::new(0);
+
+// ------------------------------------------------------------ display-thread runtime
+
+struct GeRuntime {
+    init_attempted: bool,
+    ready: bool,
+    ge: *mut c_void,
+    backend: *mut c_void,
+    vram_shadow: *mut u8,
+    vram_dirty: [u8; 256],
+    read_staging: *mut u8,
+    last_rendered: u32,
+    last_session: u32,
+    last_disposition: FrameDisposition,
+    session_needs_reset: bool,
+    last_failed: bool,
+    needs_resync: bool,
+    first_frame_logged: bool,
+    error_logs: u32,
+}
+
+static RUNTIME: SingleThreaded<GeRuntime> = SingleThreaded::new(GeRuntime {
+    init_attempted: false,
+    ready: false,
+    ge: null_mut(),
+    backend: null_mut(),
+    vram_shadow: null_mut(),
+    vram_dirty: [0; 256],
+    read_staging: null_mut(),
+    last_rendered: 0,
+    last_session: 0,
+    last_disposition: FrameDisposition::Fallback,
+    session_needs_reset: true,
+    last_failed: false,
+    needs_resync: true,
+    first_frame_logged: false,
+    error_logs: 0,
+});
+
+struct FrameView {
+    frame: *const CapturedFrame,
+    vram_shadow: *mut u8,
+    vram_dirty: *mut [u8; 256],
+    vram_loaded: [u8; 256],
+    staging: *mut u8,
+    miss_addr: u32,
+    miss_bytes: u32,
+    miss_write: bool,
+}
+
+#[inline]
+fn norm_vram(phys: u32) -> Option<u32> {
+    if (VRAM_START..0x0480_0000).contains(&phys) {
+        Some(VRAM_START | (phys & 0x001F_FFFF))
+    } else {
+        None
+    }
+}
+
+unsafe fn vram_is_dirty(dirty: &[u8; 256], page_idx: usize) -> bool {
+    (dirty[page_idx >> 3] & (1 << (page_idx & 7))) != 0
+}
+
+unsafe fn vram_set_dirty(dirty: &mut [u8; 256], page_idx: usize) {
+    dirty[page_idx >> 3] |= 1 << (page_idx & 7);
+}
+
+unsafe extern "C" fn mem_read(user: *mut c_void, addr: u32, bytes: u32) -> *const u8 {
+    if user.is_null() || bytes == 0 {
+        return null();
+    }
+    let view = &mut *user.cast::<FrameView>();
+    let frame = &*view.frame;
+    let phys = physical(addr);
+    let len = bytes as usize;
+    if let Some(vaddr) = norm_vram(phys) {
+        let off = (vaddr - VRAM_START) as usize;
+        let Some(end) = off.checked_add(len) else {
+            view.miss_addr = addr;
+            view.miss_bytes = bytes;
+            view.miss_write = false;
+            return null();
+        };
+        if end > GE_VRAM_BYTES {
+            view.miss_addr = addr;
+            view.miss_bytes = bytes;
+            view.miss_write = false;
+            return null();
+        }
+        let first_page = off / PAGE_SIZE;
+        let last_page = (end - 1) / PAGE_SIZE;
+        let dirty = &*view.vram_dirty;
+        let loaded = &mut view.vram_loaded;
+        for p in first_page..=last_page {
+            if !vram_is_dirty(dirty, p) && !vram_is_dirty(loaded, p) {
+                if let Some(src) = frame.snapshot.find_page(VRAM_START + (p * PAGE_SIZE) as u32) {
+                    core::ptr::copy_nonoverlapping(src.as_ptr(), view.vram_shadow.add(p * PAGE_SIZE), PAGE_SIZE);
+                }
+                vram_set_dirty(loaded, p);
+            }
+        }
+        return view.vram_shadow.add(off);
+    }
+    let staging = core::slice::from_raw_parts_mut(view.staging, GE_STAGING_BYTES);
+    match frame.read_sync_or_snapshot(phys, len, staging) {
+        Some(ptr) => ptr,
+        None => {
+            view.miss_addr = addr;
+            view.miss_bytes = bytes;
+            view.miss_write = false;
+            null()
+        }
+    }
+}
+
+unsafe extern "C" fn mem_write(user: *mut c_void, addr: u32, bytes: u32) -> *mut u8 {
+    if user.is_null() || bytes == 0 {
+        return null_mut();
+    }
+    let view = &mut *user.cast::<FrameView>();
+    let frame = &*view.frame;
+    let Some(vaddr) = norm_vram(physical(addr)) else {
+        view.miss_addr = addr;
+        view.miss_bytes = bytes;
+        view.miss_write = true;
+        return null_mut();
+    };
+    let off = (vaddr - VRAM_START) as usize;
+    let len = bytes as usize;
+    let Some(end) = off.checked_add(len) else {
+        view.miss_addr = addr;
+        view.miss_bytes = bytes;
+        view.miss_write = true;
+        return null_mut();
+    };
+    if end > GE_VRAM_BYTES {
+        view.miss_addr = addr;
+        view.miss_bytes = bytes;
+        view.miss_write = true;
+        return null_mut();
+    }
+    let first_page = off / PAGE_SIZE;
+    let last_page = (end - 1) / PAGE_SIZE;
+    let dirty = &mut *view.vram_dirty;
+    let loaded = &mut view.vram_loaded;
+    for p in first_page..=last_page {
+        if !vram_is_dirty(dirty, p) {
+            if !vram_is_dirty(loaded, p) {
+                if let Some(src) = frame.snapshot.find_page(VRAM_START + (p * PAGE_SIZE) as u32) {
+                    core::ptr::copy_nonoverlapping(src.as_ptr(), view.vram_shadow.add(p * PAGE_SIZE), PAGE_SIZE);
+                }
+                vram_set_dirty(loaded, p);
+            }
+            vram_set_dirty(dirty, p);
+        }
+    }
+    view.vram_shadow.add(off)
+}
+
+#[derive(Clone, Copy)]
+struct OwnedBlock {
+    id: sys::SceUID,
+    base: *mut c_void,
+    mapped: bool,
+    frag_usse: bool,
+}
+
+impl OwnedBlock {
+    const EMPTY: Self = Self { id: -1, base: null_mut(), mapped: false, frag_usse: false };
+
+    unsafe fn release(&mut self) {
+        if !self.base.is_null() {
+            if self.frag_usse {
+                let _ = sceGxmUnmapFragmentUsseMemory(self.base);
+            } else if self.mapped {
+                let _ = gxm::sceGxmUnmapMemory(self.base);
+            }
+        }
+        if self.id >= 0 {
+            sys::free_block(self.id);
+        }
+        *self = Self::EMPTY;
+    }
+}
+
+unsafe fn alloc_mapped_block(name: &'static [u8], block_type: u32, bytes: u32, attribs: u32) -> OwnedBlock {
+    let aligned = sys::pages(bytes as usize);
+    let id = sys::alloc_block(name.as_ptr(), block_type, aligned, null_mut());
+    if id < 0 {
+        return OwnedBlock::EMPTY;
+    }
+    let mut base: *mut c_void = null_mut();
+    if sys::sceKernelGetMemBlockBase(id, &mut base) < 0 || base.is_null() {
+        sys::free_block(id);
+        return OwnedBlock::EMPTY;
+    }
+    if gxm::sceGxmMapMemory(base, aligned, attribs) < 0 {
+        sys::free_block(id);
+        return OwnedBlock::EMPTY;
+    }
+    OwnedBlock { id, base, mapped: true, frag_usse: false }
+}
+
+unsafe fn alloc_plain_block(name: &'static [u8], block_type: u32, bytes: u32) -> OwnedBlock {
+    let aligned = sys::pages(bytes as usize);
+    let id = sys::alloc_block(name.as_ptr(), block_type, aligned, null_mut());
+    if id < 0 {
+        return OwnedBlock::EMPTY;
+    }
+    let mut base: *mut c_void = null_mut();
+    if sys::sceKernelGetMemBlockBase(id, &mut base) < 0 || base.is_null() {
+        sys::free_block(id);
+        return OwnedBlock::EMPTY;
+    }
+    OwnedBlock { id, base, mapped: false, frag_usse: false }
+}
+
+unsafe fn alloc_mapped(name: &'static [u8], block_type: u32, bytes: u32, attribs: u32) -> *mut c_void {
+    alloc_mapped_block(name, block_type, bytes, attribs).base
+}
+
+unsafe fn alloc_plain(name: &'static [u8], block_type: u32, bytes: u32) -> *mut u8 {
+    alloc_plain_block(name, block_type, bytes).base.cast::<u8>()
+}
+
+fn free_memory_info() -> (i32, i32) {
+    let mut info = sys::SceKernelFreeMemorySizeInfo {
+        size: core::mem::size_of::<sys::SceKernelFreeMemorySizeInfo>() as i32,
+        size_user: 0,
+        size_cdram: 0,
+        size_phycont: 0,
+    };
+    unsafe { sys::sceKernelGetFreeMemorySize(&mut info) };
+    (info.size_user, info.size_phycont)
+}
+
+#[inline(never)]
+unsafe fn create_dedicated_context() -> *mut gxm::Context {
+    let rw = gxm::MEMORY_ATTRIB_READ | gxm::MEMORY_ATTRIB_WRITE;
+    let mut host = alloc_plain_block(b"NativeResGeHost\0", sys::SCE_KERNEL_MEMBLOCK_TYPE_USER_RW, gxm::MINIMUM_CONTEXT_HOST_MEM_SIZE);
+    let mut vdm = alloc_mapped_block(b"NativeResGeVdm\0", sys::SCE_KERNEL_MEMBLOCK_TYPE_USER_RW_UNCACHE, GE_VDM_RING_BYTES, rw);
+    let mut vtx = alloc_mapped_block(b"NativeResGeVtx\0", sys::SCE_KERNEL_MEMBLOCK_TYPE_USER_RW_UNCACHE, GE_VERTEX_RING_BYTES, rw);
+    let mut frag = alloc_mapped_block(b"NativeResGeFrag\0", sys::SCE_KERNEL_MEMBLOCK_TYPE_USER_MAIN_PHYCONT_NC_RW, GE_FRAGMENT_RING_BYTES, rw);
+    if frag.base.is_null() {
+        frag = alloc_mapped_block(b"NativeResGeFrag\0", sys::SCE_KERNEL_MEMBLOCK_TYPE_USER_RW_UNCACHE, GE_FRAGMENT_RING_BYTES, rw);
+    }
+    let mut usse = alloc_plain_block(b"NativeResGeFUsse\0", sys::SCE_KERNEL_MEMBLOCK_TYPE_USER_RW_UNCACHE, GE_FRAGMENT_USSE_BYTES);
+    if host.base.is_null() || vdm.base.is_null() || vtx.base.is_null() || frag.base.is_null() || usse.base.is_null() {
+        host.release();
+        vdm.release();
+        vtx.release();
+        frag.release();
+        usse.release();
+        user_log::line(format_args!("note: ge-gxm dedicated context alloc failed, falling back to display context"));
+        return null_mut();
+    }
+    let mut usse_offset = 0u32;
+    if gxm::sceGxmMapFragmentUsseMemory(usse.base, GE_FRAGMENT_USSE_BYTES, &mut usse_offset) < 0 {
+        host.release();
+        vdm.release();
+        vtx.release();
+        frag.release();
+        usse.release();
+        user_log::line(format_args!("note: ge-gxm dedicated context USSE map failed, falling back to display context"));
+        return null_mut();
+    }
+    usse.frag_usse = true;
+    let params = gxm::ContextParams {
+        host_mem: host.base,
+        host_mem_size: gxm::MINIMUM_CONTEXT_HOST_MEM_SIZE,
+        vdm_ring_buffer_mem: vdm.base,
+        vdm_ring_buffer_mem_size: GE_VDM_RING_BYTES,
+        vertex_ring_buffer_mem: vtx.base,
+        vertex_ring_buffer_mem_size: GE_VERTEX_RING_BYTES,
+        fragment_ring_buffer_mem: frag.base,
+        fragment_ring_buffer_mem_size: GE_FRAGMENT_RING_BYTES,
+        fragment_usse_ring_buffer_mem: usse.base,
+        fragment_usse_ring_buffer_mem_size: GE_FRAGMENT_USSE_BYTES,
+        fragment_usse_ring_buffer_offset: usse_offset,
+    };
+    let mut ctx: *mut gxm::Context = null_mut();
+    let rc = gxm::sceGxmCreateContext(&params, &mut ctx);
+    if rc < 0 || ctx.is_null() {
+        host.release();
+        vdm.release();
+        vtx.release();
+        frag.release();
+        usse.release();
+        user_log::line(format_args!("note: ge-gxm dedicated context failed ({:08x}), falling back to display context", rc));
+        return null_mut();
+    }
+    ctx
+}
+
+#[inline(never)]
+unsafe fn ensure_runtime(rt: &mut GeRuntime, patcher: *mut gxm::ShaderPatcher, shared_ctx: *mut gxm::Context) -> bool {
+    if rt.init_attempted {
+        return rt.ready;
+    }
+    rt.init_attempted = true;
+    if patcher.is_null() {
+        user_log::line(format_args!("ERROR: ge-gxm init failed: shader patcher unavailable"));
+        user_log::save();
+        return false;
+    }
+    let mut ctx = create_dedicated_context();
+    let ctx_kind = if !ctx.is_null() {
+        "dedicated"
+    } else {
+        ctx = shared_ctx;
+        "shared"
+    };
+    if ctx.is_null() {
+        user_log::line(format_args!("ERROR: ge-gxm init failed: no GXM context"));
+        user_log::save();
+        return false;
+    }
+    let rw = gxm::MEMORY_ATTRIB_READ | gxm::MEMORY_ATTRIB_WRITE;
+    let arena = alloc_mapped(b"NativeResGeArena\0", sys::SCE_KERNEL_MEMBLOCK_TYPE_USER_MAIN_PHYCONT_RW, GE_ARENA_BYTES, rw);
+    let buffers = alloc_mapped(b"NativeResGeBufs\0", sys::SCE_KERNEL_MEMBLOCK_TYPE_USER_MAIN_PHYCONT_NC_RW, GE_BUFFERS_BYTES, rw);
+    let readback = alloc_mapped(b"NativeResGeRead\0", sys::SCE_KERNEL_MEMBLOCK_TYPE_USER_RW_UNCACHE, GE_GXM_READBACK_BYTES, rw);
+    let vram_shadow = alloc_plain(b"NativeResGeVram\0", sys::SCE_KERNEL_MEMBLOCK_TYPE_USER_RW, GE_VRAM_BYTES as u32);
+    let read_staging = alloc_plain(b"NativeResGeStag\0", sys::SCE_KERNEL_MEMBLOCK_TYPE_USER_RW, GE_STAGING_BYTES as u32);
+    if arena.is_null() || buffers.is_null() || readback.is_null() || vram_shadow.is_null() || read_staging.is_null() {
+        let (free_user, free_phycont) = free_memory_info();
+        user_log::line(format_args!(
+            "ERROR: ge-gxm init failed: memory allocation (free_user={}K free_phycont={}K free_cdram={}K)",
+            free_user.max(0) / 1024,
+            free_phycont.max(0) / 1024,
+            crate::blocks::free_cdram() / 1024
+        ));
+        user_log::save();
+        return false;
+    }
+    let notify = gxm::sceGxmGetNotificationRegion();
+    if !notify.is_null() {
+        write_volatile(notify, 0);
+    }
+    let ge = ge_create();
+    if ge.is_null() {
+        user_log::line(format_args!("ERROR: ge-gxm init failed: ge_create returned null"));
+        user_log::save();
+        return false;
+    }
+    let mem = GeGxmMemory {
+        arena,
+        arena_bytes: GE_ARENA_BYTES,
+        buffers,
+        buffer_bytes: GE_BUFFERS_BYTES,
+        readback,
+    };
+    let mut backend: *mut c_void = null_mut();
+    let rc = ge_gxm_create(&mut backend, ctx, patcher, &mem);
+    if rc != 0 || backend.is_null() {
+        user_log::line(format_args!("ERROR: ge-gxm init failed: ge_gxm_create rc={}", rc));
+        user_log::save();
+        return false;
+    }
+    rt.ge = ge;
+    rt.backend = backend;
+    rt.vram_shadow = vram_shadow;
+    rt.read_staging = read_staging;
+    rt.ready = true;
+    let (free_user, free_phycont) = free_memory_info();
+    user_log::line(format_args!(
+        "OK: ge-gxm backend ready (context={}, arena={}M, buffers={}M, free_user={}K, free_phycont={}K)",
+        ctx_kind,
+        GE_ARENA_BYTES / (1024 * 1024),
+        GE_BUFFERS_BYTES / (1024 * 1024),
+        free_user.max(0) / 1024,
+        free_phycont.max(0) / 1024
+    ));
+    user_log::save();
+    true
+}
+
+pub(crate) fn leave_game() {
+    targets::clear_ge_shown();
+    // Safe: called from the display thread in `begin_scene_hooked` while worker is idle.
+    let rt = unsafe { RUNTIME.get() };
+    rt.last_disposition = FrameDisposition::Fallback;
+    rt.session_needs_reset = true;
+    rt.needs_resync = true;
+    rt.first_frame_logged = false;
+}
+
+#[inline(never)]
+unsafe fn log_first_frame(frame_number: u32, pixels: *const u32, pitch: usize) {
+    let mut nonblack = 0u32;
+    let mut hash = 0xcbf2_9ce4_8422_2325u64;
+    for y in 0..544usize {
+        let row = pixels.add(y * pitch);
+        for x in 0..960usize {
+            let rgb = *row.add(x) & 0x00FF_FFFF;
+            if rgb != 0 {
+                nonblack += 1;
+            }
+            for b in rgb.to_le_bytes() {
+                hash ^= b as u64;
+                hash = hash.wrapping_mul(0x0000_0100_0000_01b3);
+            }
+        }
+    }
+    user_log::line(format_args!(
+        "OK: ge-gxm first frame #{} rendered 960x544 nonblack={} hash=0x{:016x}",
+        frame_number, nonblack, hash
+    ));
+    user_log::save();
+    user_log::finish();
+}
+
+// ------------------------------------------------------------ dedicated worker thread (256 KiB stack)
+//
+// `ge-gxm`'s `ge_create`, `ge_reset`, and `ge_run_buffers` allocate large stack
+// frames (~94 KiB, ~84 KiB, and ~75 KiB nested), exceeding AdrenalineDraw's
+// 64 KiB stack. Run all ge-gxm initialization and frame submission synchronously
+// on this dedicated thread while AdrenalineDraw blocks outside its scene.
+
+enum WorkKind {
+    None,
+    Init {
+        patcher: *mut gxm::ShaderPatcher,
+        shared_ctx: *mut gxm::Context,
+    },
+    Submit {
+        frame: *const CapturedFrame,
+        reset_first: bool,
+        sync_pc: u32,
+    },
+    External {
+        backend: *mut c_void,
+        ge: *mut c_void,
+        pcs: *const u32,
+        count: u32,
+        read: Read,
+        write: Write,
+        memory: *mut c_void,
+    },
+}
+
+#[derive(Clone, Copy)]
+struct WorkResponse {
+    ready: bool,
+    rc: i32,
+    pixels: *const u32,
+    pitch: u32,
+}
+
+struct WorkState {
+    req: WorkKind,
+    resp: WorkResponse,
+}
+
+static WORK_STATE: SingleThreaded<WorkState> = SingleThreaded::new(WorkState {
+    req: WorkKind::None,
+    resp: WorkResponse { ready: false, rc: -1, pixels: null(), pitch: 0 },
+});
+static WORK_STARTED: AtomicBool = AtomicBool::new(false);
+static WORK_LOCK: AtomicBool = AtomicBool::new(false);
+static WORK_REQ: core::sync::atomic::AtomicI32 = core::sync::atomic::AtomicI32::new(-1);
+static WORK_DONE: core::sync::atomic::AtomicI32 = core::sync::atomic::AtomicI32::new(-1);
+
+#[inline(never)]
+unsafe fn worker_submit(
+    rt: &mut GeRuntime,
+    frame_ptr: *const CapturedFrame,
+    reset_first: bool,
+    sync_pc: u32,
+) -> WorkResponse {
+    let frame = &*frame_ptr;
+    if reset_first {
+        core::ptr::write_bytes(rt.vram_shadow, 0, GE_VRAM_BYTES);
+        rt.vram_dirty.fill(0);
+    }
+    let mut view = FrameView {
+        frame,
+        vram_shadow: rt.vram_shadow,
+        vram_dirty: &mut rt.vram_dirty,
+        vram_loaded: [0; 256],
+        staging: rt.read_staging,
+        miss_addr: 0,
+        miss_bytes: 0,
+        miss_write: false,
+    };
+    let (mut pixels, mut pitch) = (null(), 0u32);
+    let rc = nativeres_ge_submit(
+        rt.backend,
+        rt.ge,
+        frame.steps.as_ptr().cast::<SubmitStep>(),
+        frame.step_count,
+        reset_first as i32,
+        sync_pc,
+        mem_read,
+        mem_write,
+        (&mut view as *mut FrameView).cast(),
+        &mut pixels,
+        &mut pitch,
+    );
+    if rc != 0 {
+        if rt.error_logs < 5 {
+            rt.error_logs += 1;
+            let (fault, stage) = (ge_fault(rt.ge), ge_stage(rt.ge));
+            user_log::line(format_args!(
+                "ERROR: ge-gxm frame #{} rc={} fault=0x{:08x} stage={} miss=0x{:08x}+{}B(w={}) steps={} sync={}",
+                frame.frame_number,
+                rc,
+                fault,
+                stage,
+                view.miss_addr,
+                view.miss_bytes,
+                view.miss_write as u32,
+                frame.step_count,
+                sync_pc != 0
+            ));
+            user_log::save();
+        }
+        return WorkResponse { ready: true, rc, pixels: null(), pitch: 0 };
+    }
+    if !rt.first_frame_logged {
+        rt.first_frame_logged = true;
+        log_first_frame(frame.frame_number, pixels, pitch as usize);
+    }
+    WorkResponse { ready: true, rc: 0, pixels, pitch }
+}
+
+#[inline(never)]
+unsafe fn worker_external(
+    backend: *mut c_void,
+    ge: *mut c_void,
+    pcs: *const u32,
+    count: u32,
+    read: Read,
+    write: Write,
+    memory: *mut c_void,
+) -> WorkResponse {
+    let (mut pixels, mut pitch) = (null(), 0u32);
+    let rc = nativeres_ge_frame(backend, ge, pcs, count, read, write, memory, &mut pixels, &mut pitch);
+    WorkResponse { ready: true, rc, pixels, pitch }
+}
+
+#[inline(never)]
+unsafe extern "C" fn ge_work_thread(_args: u32, _argp: *mut c_void) -> i32 {
+    let req_sema = WORK_REQ.load(Ordering::Acquire);
+    let done_sema = WORK_DONE.load(Ordering::Acquire);
+    loop {
+        if sys::sceKernelWaitSema(req_sema, 1, null_mut()) < 0 {
+            continue;
+        }
+        core::sync::atomic::fence(Ordering::Acquire);
+        let state = WORK_STATE.get();
+        let req = core::mem::replace(&mut state.req, WorkKind::None);
+        let rt = RUNTIME.get();
+        state.resp = match req {
+            WorkKind::None => WorkResponse { ready: rt.ready, rc: -1, pixels: null(), pitch: 0 },
+            WorkKind::Init { patcher, shared_ctx } => {
+                let ready = ensure_runtime(rt, patcher, shared_ctx);
+                WorkResponse { ready, rc: if ready { 0 } else { -1 }, pixels: null(), pitch: 0 }
+            }
+            WorkKind::Submit { frame, reset_first, sync_pc } => worker_submit(rt, frame, reset_first, sync_pc),
+            WorkKind::External { backend, ge, pcs, count, read, write, memory } => {
+                worker_external(backend, ge, pcs, count, read, write, memory)
+            }
+        };
+        core::sync::atomic::fence(Ordering::Release);
+        sys::sceKernelSignalSema(done_sema, 1);
+    }
+}
+
+#[inline(never)]
+fn ensure_worker() -> bool {
+    if WORK_STARTED.load(Ordering::Acquire) {
+        return true;
+    }
+    while WORK_LOCK.compare_exchange_weak(false, true, Ordering::Acquire, Ordering::Relaxed).is_err() {
+        unsafe { sys::sceKernelDelayThread(100) };
+    }
+    let ok = if WORK_STARTED.load(Ordering::Acquire) {
+        true
+    } else {
+        unsafe {
+            let req = sys::sceKernelCreateSema(b"NativeResGeReq\0".as_ptr(), 0, 0, 1, null_mut());
+            let done = sys::sceKernelCreateSema(b"NativeResGeDone\0".as_ptr(), 0, 0, 1, null_mut());
+            if req < 0 || done < 0 {
+                if req >= 0 {
+                    sys::sceKernelDeleteSema(req);
+                }
+                if done >= 0 {
+                    sys::sceKernelDeleteSema(done);
+                }
+                user_log::line(format_args!("ERROR: ge-gxm worker semaphore creation failed ({:08x}/{:08x})", req, done));
+                user_log::save();
+                false
+            } else {
+                WORK_REQ.store(req, Ordering::Release);
+                WORK_DONE.store(done, Ordering::Release);
+                let thread = sys::sceKernelCreateThread(
+                    b"NativeResGeWork\0".as_ptr(),
+                    ge_work_thread,
+                    WORK_PRIORITY,
+                    WORK_STACK_SIZE,
+                    0,
+                    0,
+                    null_mut(),
+                );
+                sys::note_thread(thread);
+                if thread < 0 || sys::sceKernelStartThread(thread, 0, null_mut()) < 0 {
+                    if thread >= 0 {
+                        sys::sceKernelDeleteThread(thread);
+                    }
+                    sys::sceKernelDeleteSema(req);
+                    sys::sceKernelDeleteSema(done);
+                    WORK_REQ.store(-1, Ordering::Release);
+                    WORK_DONE.store(-1, Ordering::Release);
+                    user_log::line(format_args!("ERROR: ge-gxm worker thread creation failed ({:08x})", thread));
+                    user_log::save();
+                    false
+                } else {
+                    WORK_STARTED.store(true, Ordering::Release);
+                    true
+                }
+            }
+        }
+    };
+    WORK_LOCK.store(false, Ordering::Release);
+    ok
+}
+
+#[inline(never)]
+unsafe fn call_worker(req: WorkKind) -> Option<WorkResponse> {
+    if !ensure_worker() {
+        return None;
+    }
+    let state = WORK_STATE.get();
+    state.req = req;
+    state.resp = WorkResponse { ready: false, rc: -1, pixels: null(), pitch: 0 };
+    core::sync::atomic::fence(Ordering::Release);
+    let req_sema = WORK_REQ.load(Ordering::Acquire);
+    let done_sema = WORK_DONE.load(Ordering::Acquire);
+    if sys::sceKernelSignalSema(req_sema, 1) < 0 {
+        return None;
+    }
+    if sys::sceKernelWaitSema(done_sema, 1, null_mut()) < 0 {
+        return None;
+    }
+    core::sync::atomic::fence(Ordering::Acquire);
+    Some(state.resp)
+}
+
+#[inline(never)]
+pub(crate) fn render() -> bool {
+    if options::renderer_enabled() == 0 {
+        targets::clear_ge_shown();
+        // Safe: display thread only, worker is idle.
+        unsafe { RUNTIME.get() }.needs_resync = true;
+        return false;
+    }
+
+    // External ge-capture extension hook takes precedence when registered.
+    let provider = PROVIDER.load(Ordering::Acquire);
+    if !provider.is_null() {
+        let render: Provider = unsafe { core::mem::transmute(provider) };
+        let Some(frame) = (unsafe { render() }) else { return false };
+        if !(0x0400_0000..0x0420_0000).contains(&frame.address) || frame.pcs.len() > 64 {
+            return false;
+        }
+        let Some(resp) = (unsafe {
+            call_worker(WorkKind::External {
+                backend: frame.backend,
+                ge: frame.ge,
+                pcs: frame.pcs.as_ptr(),
+                count: frame.pcs.len() as u32,
+                read: frame.read,
+                write: frame.write,
+                memory: frame.memory,
+            })
+        }) else {
+            return false;
+        };
+        if resp.rc != 0 {
+            return false;
+        }
+        let shown = unsafe { targets::targets().stage_ge_readback(frame.address, frame.number, resp.pixels, resp.pitch as usize) };
+        if shown {
+            frame_loop::RENDER_END_US.store(sys::now_us() as u32, Ordering::Relaxed);
+        }
+        return shown;
+    }
+
+    if !FRAMES_READY.load(Ordering::Acquire) {
+        return false;
+    }
+    // Safe: display thread only, worker is idle outside `call_worker`.
+    let (rt, consumer) = unsafe { (RUNTIME.get(), CONSUMER.get()) };
+    let session = SESSION_GENERATION.load(Ordering::Acquire);
+    if session != rt.last_session {
+        rt.last_session = session;
+        rt.session_needs_reset = true;
+        rt.needs_resync = true;
+        rt.last_disposition = FrameDisposition::Fallback;
+        rt.first_frame_logged = false;
+        targets::clear_ge_shown();
+    }
+
+    let Some((slot, is_new)) = FRAME_BUFFER.take(consumer) else {
+        return false;
+    };
+    if !is_new {
+        return if rt.last_disposition == FrameDisposition::Render {
+            targets::hold_ge_shown()
+        } else {
+            false
+        };
+    }
+
+    // Safe: `FRAME_BUFFER` guarantees slot ownership until next `take`.
+    let frame = unsafe { &*FRAME_SLOTS.load(Ordering::Acquire).add(slot) };
+    if frame.disposition != FrameDisposition::Render {
+        rt.last_disposition = FrameDisposition::Fallback;
+        rt.needs_resync = true;
+        targets::clear_ge_shown();
+        return false;
+    }
+    if !rt.init_attempted {
+        let patcher = basic_programs::patcher();
+        let shared_ctx = unsafe { gxm::context() };
+        let ready = unsafe { call_worker(WorkKind::Init { patcher, shared_ctx }) }.is_some_and(|r| r.ready);
+        if !ready {
+            rt.last_disposition = FrameDisposition::Fallback;
+            targets::clear_ge_shown();
+            return false;
+        }
+    } else if !rt.ready {
+        rt.last_disposition = FrameDisposition::Fallback;
+        targets::clear_ge_shown();
+        return false;
+    }
+
+    let reset_first = frame.session_reset || rt.session_needs_reset || rt.last_failed;
+    let skipped = !reset_first && frame.frame_number != rt.last_rendered.wrapping_add(1);
+    let sync_pc = if (reset_first || rt.needs_resync || frame.needs_state_sync || skipped) && frame.sync_words > 0 {
+        SYNC_LIST_PC
+    } else {
+        0
+    };
+
+    let Some(resp) = (unsafe {
+        call_worker(WorkKind::Submit {
+            frame: frame as *const CapturedFrame,
+            reset_first,
+            sync_pc,
+        })
+    }) else {
+        rt.last_failed = true;
+        rt.needs_resync = true;
+        rt.last_disposition = FrameDisposition::Fallback;
+        targets::clear_ge_shown();
+        return false;
+    };
+    if resp.rc != 0 {
+        rt.last_failed = true;
+        rt.needs_resync = true;
+        rt.last_disposition = FrameDisposition::Fallback;
+        targets::clear_ge_shown();
+        return false;
+    }
+    let shown = unsafe { targets::targets().stage_ge_readback(frame.display_address, frame.frame_number, resp.pixels, resp.pitch as usize) };
+    if shown {
+        rt.last_rendered = frame.frame_number;
+        rt.session_needs_reset = false;
+        rt.last_failed = false;
+        rt.needs_resync = false;
+        rt.last_disposition = FrameDisposition::Render;
+        frame_loop::RENDER_END_US.store(sys::now_us() as u32, Ordering::Relaxed);
+    } else {
+        rt.last_disposition = FrameDisposition::Fallback;
+        rt.needs_resync = true;
+        targets::clear_ge_shown();
+    }
+    shown
+}
+
+// ------------------------------------------------------------ built-in live capture thread
+
+static CAPTURE: SingleThreaded<GeCapture> = SingleThreaded::new(GeCapture::new());
+static CAPTURE_VRAM: SingleThreaded<VramRequests> = SingleThreaded::new(VramRequests::new());
+static CAPTURE_RING_READER: SingleThreaded<RingReader> = SingleThreaded::new(RingReader::new());
+
+struct SharedRing(*const Ring);
+
+impl SharedRing {
+    fn sync_timeouts(&self) -> u32 {
+        unsafe { read_volatile(addr_of!((*self.0).header.sync_timeouts)) }
+    }
+
+    fn set_handled(&self, count: u32) {
+        unsafe { write_volatile(addr_of!((*self.0).header.vita_handled) as *mut u32, count) };
+    }
+
+    fn request_ge_state(&self) {
+        unsafe {
+            let answered = read_volatile(addr_of!((*self.0).header.state_answered));
+            write_volatile(addr_of!((*self.0).header.vita_state_request) as *mut u32, answered.wrapping_add(1));
+        }
+    }
+
+    fn set_sync_wanted(&self, wanted: bool) {
+        let value = if wanted { event_ring::SYNC_WANTED } else { 0 };
+        unsafe { write_volatile(addr_of!((*self.0).header.vita_sync_wanted) as *mut u32, value) };
+    }
+}
+
+impl RingSource for SharedRing {
+    fn header(&self) -> RingHeader {
+        unsafe { read_volatile(addr_of!((*self.0).header)) }
+    }
+
+    fn event(&self, index: u32) -> RawEvent {
+        unsafe { read_volatile((addr_of!((*self.0).events) as *const RawEvent).add(index as usize)) }
+    }
+}
+
+fn vram_table() -> *mut VramRequestTable {
+    sys::psp_to_vita(VRAM_REQUESTS_ADDRESS) as *mut VramRequestTable
+}
+
+unsafe fn publish_vram_requests(vram: &mut VramRequests, mid_frame: bool) -> bool {
+    let table = vram_table();
+    let copied = read_volatile(addr_of!((*table).copied_generation));
+    let plan = if mid_frame {
+        vram.plan_mid_frame(copied)
+    } else {
+        let mut empty = core::iter::empty::<VramRange>();
+        vram.plan(Some(&mut empty), copied)
+    };
+    let ranges = addr_of_mut!((*table).ranges) as *mut VramRange;
+    let mut changed = read_volatile(addr_of!((*table).range_count)) != plan.count as u32;
+    for (i, r) in plan.ranges().iter().enumerate() {
+        changed |= read_volatile(ranges.add(i)) != *r;
+    }
+    if !changed {
+        return false;
+    }
+    write_volatile(addr_of_mut!((*table).range_count), 0);
+    for (i, r) in plan.ranges().iter().enumerate() {
+        write_volatile(ranges.add(i), *r);
+    }
+    let gen = read_volatile(addr_of!((*table).generation)).wrapping_add(1);
+    write_volatile(addr_of_mut!((*table).generation), gen);
+    write_volatile(addr_of_mut!((*table).range_count), plan.count as u32);
+    crate::adrenaline::writeback(table.cast(), core::mem::size_of::<VramRequestTable>() as u32);
+    vram.published(gen);
+    true
+}
+
+struct LiveSource<'a> {
+    vram: &'a mut VramRequests,
+    ring: &'a SharedRing,
+    timeouts: u32,
+    sync_wanted: bool,
+    first_wait_us: u64,
+}
+
+impl HarvestSource for LiveSource<'_> {
+    fn read_page(&mut self, page_addr: u32, out: &mut [u8; PAGE_SIZE]) -> bool {
+        let in_vram = (VRAM_START..VRAM_START + VRAM_SIZE).contains(&page_addr);
+        if in_vram {
+            if !self.vram.block_ready(page_addr) && self.sync_wanted {
+                let start = sys::now_us();
+                if self.first_wait_us == 0 {
+                    self.first_wait_us = start;
+                }
+                let table = vram_table();
+                unsafe { publish_vram_requests(self.vram, true) };
+                while !self.vram.block_ready(page_addr) {
+                    if self.ring.sync_timeouts() != self.timeouts
+                        || sys::now_us().wrapping_sub(self.first_wait_us) >= VRAM_WAIT_LIMIT_US
+                    {
+                        break;
+                    }
+                    let copied = unsafe { read_volatile(addr_of!((*table).copied_generation)) };
+                    if self.vram.note_copied(copied) {
+                        break;
+                    }
+                    unsafe { sys::sceKernelDelayThread(50) };
+                }
+            }
+            if !self.vram.block_ready(page_addr) {
+                return false;
+            }
+        }
+        let src = platform::psp_memory(page_addr, PAGE_SIZE as u32);
+        if src.is_null() {
+            return false;
+        }
+        unsafe { platform::psp_copy(out.as_mut_ptr(), src, PAGE_SIZE as u32) };
+        true
+    }
+
+    fn note_vram_read(&mut self, addr: u32, len: u32) {
+        let start = addr & !(PAGE_SIZE as u32 - 1);
+        let end = addr.saturating_add(len);
+        let mut p = start;
+        while p < end {
+            let _ = self.vram.block_ready(p);
+            p = p.wrapping_add(PAGE_SIZE as u32);
+        }
+    }
+}
+
+fn allocate_capture_frames() -> bool {
+    let bytes = sys::pages(core::mem::size_of::<CapturedFrame>() * SLOTS);
+    unsafe {
+        let id = sys::alloc_block(b"NativeResGeFrames\0".as_ptr(), sys::SCE_KERNEL_MEMBLOCK_TYPE_USER_RW, bytes, null_mut());
+        if id < 0 {
+            return false;
+        }
+        let mut base: *mut c_void = null_mut();
+        if sys::sceKernelGetMemBlockBase(id, &mut base) < 0 || base.is_null() {
+            sys::free_block(id);
+            return false;
+        }
+        let slots = base.cast::<CapturedFrame>();
+        for i in 0..SLOTS {
+            (*slots.add(i)).clear();
+        }
+        FRAME_SLOTS.store(slots, Ordering::Release);
+    }
+    FRAMES_READY.store(true, Ordering::Release);
+    true
+}
+
+unsafe extern "C" fn capture_thread(_args: u32, _argp: *mut c_void) -> i32 {
+    let have_frames = allocate_capture_frames();
+    if !have_frames {
+        user_log::line(format_args!("ERROR: not enough memory for ge-gxm capture frames"));
+        user_log::save();
+        return 0;
+    }
+    user_log::line(format_args!("OK: renderer ready, waiting for the PSP side (nativeres.prx) to start with a game"));
+    user_log::save();
+
+    let (capture, vram, reader, producer) = (CAPTURE.get(), CAPTURE_VRAM.get(), CAPTURE_RING_READER.get(), PRODUCER.get());
+    capture.reset_session();
+    let ring = SharedRing(sys::psp_to_vita(event_ring::RING_ADDRESS) as *const Ring);
+    let mut session = 0u32;
+    let mut capturing = false;
+    let mut timeouts_at_start = 0u32;
+    let mut dropped_this_frame = 0u32;
+    let mut frame_cpu_us = 0u64;
+    let mut last_run_us = crate::threads::run_us();
+
+    loop {
+        let header = ring.header();
+        if header.magic != event_ring::MAGIC || header.version != event_ring::VERSION {
+            if capturing {
+                log::flush();
+                capturing = false;
+            }
+            sys::sceKernelDelayThread(CAPTURE_IDLE_US);
+            continue;
+        }
+        if !capturing || header.session != session {
+            session = header.session;
+            let title = crate::adrenaline::title_id();
+            let length = title.iter().position(|&b| b == 0).unwrap_or(title.len());
+            log::open(&title[..length], session);
+            if length == 0 {
+                user_log::line(format_args!("OK: PSP side running, a game started"));
+            } else {
+                user_log::line(format_args!(
+                    "OK: PSP side running, game {}",
+                    core::str::from_utf8(&title[..length]).unwrap_or("?")
+                ));
+            }
+            user_log::save();
+            reader.restart();
+            capture.reset_session();
+            vram.reset();
+            ring.request_ge_state();
+            SESSION_GENERATION.fetch_add(1, Ordering::Release);
+            (*FRAME_SLOTS.load(Ordering::Acquire).add(producer.building())).clear();
+            timeouts_at_start = header.sync_timeouts;
+            dropped_this_frame = 0;
+            frame_cpu_us = 0;
+            last_run_us = crate::threads::run_us();
+            capturing = true;
+        }
+
+        let sync_wanted = options::renderer_enabled() != 0;
+        ring.set_sync_wanted(sync_wanted);
+
+        let lost = reader.catch_up(header.write_count);
+        if lost > 0 {
+            capture.note_dropped_events(lost);
+            dropped_this_frame = dropped_this_frame.saturating_add(lost);
+        }
+
+        loop {
+            let event = match reader.next(&ring) {
+                Next::Empty => break,
+                Next::Lost(n) => {
+                    capture.note_dropped_events(n);
+                    dropped_this_frame = dropped_this_frame.saturating_add(n);
+                    continue;
+                }
+                Next::Event(ev) => ev,
+            };
+            let t0 = sys::now_us();
+            let slot_ptr = FRAME_SLOTS.load(Ordering::Acquire).add(producer.building());
+            let frame = &mut *slot_ptr;
+            let mut source = LiveSource {
+                vram,
+                ring: &ring,
+                timeouts: timeouts_at_start,
+                sync_wanted,
+                first_wait_us: 0,
+            };
+            let completed = capture.handle_ring_event(event.event_type, event.args, frame, &mut source);
+            ring.set_handled(reader.consumed());
+            frame_cpu_us = frame_cpu_us.saturating_add(sys::now_us().wrapping_sub(t0));
+            if !completed {
+                continue;
+            }
+            if ring.sync_timeouts() != timeouts_at_start {
+                frame.disposition = FrameDisposition::Fallback;
+            }
+            let now = sys::now_us();
+            let run_now = crate::threads::run_us();
+            let _ = (now, run_now, last_run_us, frame_cpu_us, dropped_this_frame);
+            #[cfg(feature = "bench-measure")]
+            {
+                crate::bench_measure::game(now, event.psp_time_us, frame.frame_number);
+                if dropped_this_frame != 0 {
+                    crate::bench_measure::failed();
+                }
+                crate::bench_measure::capture(
+                    now,
+                    frame.frame_number,
+                    [
+                        frame_cpu_us,
+                        run_now.wrapping_sub(last_run_us),
+                        0,
+                        0,
+                        0,
+                        (frame.snapshot.page_count() * PAGE_SIZE) as u64,
+                    ],
+                );
+            }
+            publish_vram_requests(vram, false);
+            let completed_frame_num = frame.frame_number;
+            let next_slot = FRAME_BUFFER.publish(producer, now as u32);
+            (*FRAME_SLOTS.load(Ordering::Acquire).add(next_slot)).clear();
+            if completed_frame_num % 30 == 0 {
+                log::flush();
+            }
+            timeouts_at_start = ring.sync_timeouts();
+            dropped_this_frame = 0;
+            frame_cpu_us = 0;
+            last_run_us = run_now;
+        }
+        sys::sceKernelDelayThread(CAPTURE_POLL_US);
+    }
+}
+
+pub(crate) fn start_capture() {
+    let _ = ensure_worker();
+    // Safe: plain system calls with valid arguments.
+    unsafe {
+        let thread = sys::sceKernelCreateThread(
+            b"NativeResGeCap\0".as_ptr(),
+            capture_thread,
+            CAPTURE_PRIORITY,
+            CAPTURE_STACK_SIZE,
+            0,
+            0,
+            null_mut(),
+        );
+        sys::note_thread(thread);
+        if thread >= 0 {
+            sys::sceKernelStartThread(thread, 0, null_mut());
+        }
+    }
+}
+
+// ------------------------------------------------------------ C allocator shims for ge-gxm
+
+// The plugin has no newlib heap. Only the isolated dependency references
+// these names; use NativeRes' memory accounting and preserve C alignment.
+#[no_mangle]
+extern "C" fn nativeres_ge_malloc(size: usize) -> *mut c_void {
+    let Some(bytes) = size.max(1).checked_add(16).and_then(|n| n.checked_next_multiple_of(4096)) else {
+        return null_mut();
+    };
+    unsafe {
+        let id = sys::alloc_block(b"NativeResGeHeap\0".as_ptr(), sys::SCE_KERNEL_MEMBLOCK_TYPE_USER_RW, bytes as u32, null_mut());
+        if id < 0 {
+            return null_mut();
+        }
+        let mut base: *mut c_void = null_mut();
+        if sys::sceKernelGetMemBlockBase(id, &mut base) < 0 || base.is_null() {
+            sys::free_block(id);
+            return null_mut();
+        }
+        base.cast::<sys::SceUID>().write(id);
+        base.cast::<u8>().add(16).cast()
+    }
+}
+
+#[no_mangle]
+extern "C" fn nativeres_ge_calloc(count: usize, size: usize) -> *mut c_void {
+    let Some(bytes) = count.checked_mul(size) else { return null_mut() };
+    let p = nativeres_ge_malloc(bytes);
+    if !p.is_null() {
+        unsafe { p.cast::<u8>().write_bytes(0, bytes) };
+    }
+    p
+}
+
+#[no_mangle]
+unsafe extern "C" fn nativeres_ge_free(p: *mut c_void) {
+    if !p.is_null() {
+        sys::free_block(p.cast::<u8>().sub(16).cast::<sys::SceUID>().read());
+    }
+}
+
+#[no_mangle]
+extern "C" fn nativeres_ge_abort() -> ! {
+    panic!("ge-gxm aborted")
+}
+
+// Keep unused imports silent if feature combinations vary.
+#[allow(dead_code)]
+const _: usize = MAX_RANGES;
+#[allow(dead_code)]
+const _: u32 = ge_capture::STEP_START;
+#[allow(dead_code)]
+const _: usize = core::mem::size_of::<AtomicU64>();

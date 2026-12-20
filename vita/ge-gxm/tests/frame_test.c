@@ -1,0 +1,143 @@
+/* SPDX-License-Identifier: GPL-3.0-or-later */
+#include "../frame.h"
+#include <assert.h>
+#include <stddef.h>
+
+static struct GeGxm { int unused; } backend;
+static struct Ge { int unused; } ge;
+static int starts, ends, resets, forgets, reads, runs, result, failed_at, end_result, pixel_result;
+static int budget_left, pause_left;
+static uint32_t expected_pcs[16];
+static uint32_t expected_stalls[16];
+static uint32_t run_index;
+static const uint32_t pcs[] = {0x08800000, 0x08800040};
+static const uint32_t image[1024 * 544];
+
+static const uint8_t *read_guest(void *p, uint32_t a, uint32_t n) { (void)p; (void)a; (void)n; return NULL; }
+static uint8_t *write_guest(void *p, uint32_t a, uint32_t n) { (void)p; (void)a; (void)n; return NULL; }
+void ge_gxm_forget(GeGxm *g) { assert(g == &backend); ++forgets; }
+void ge_reset(Ge *g) { assert(g == &ge); ++resets; }
+int ge_gxm_begin(GeGxm *g, unsigned scale) { assert(g == &backend && scale == 2); return 0; }
+int ge_start(Ge *g, uint32_t pc) {
+    assert(g == &ge && starts < 16 && pc == expected_pcs[starts]);
+    ++starts;
+    return 0;
+}
+int ge_gxm_run_memory(GeGxm *g, Ge *front, uint32_t stall, uint32_t budget, GeRead read, GeWrite write, void *memory) {
+    assert(g == &backend && front == &ge && budget && read == read_guest && write == write_guest && memory == pcs);
+    ++runs;
+    if (failed_at && starts == failed_at) return result;
+    if (budget_left > 0) { --budget_left; return 2; }
+    if (pause_left > 0) { --pause_left; return 3; }
+    if (stall != 0 && expected_stalls[run_index] == 0) {
+        ++run_index;
+        return 0;
+    }
+    assert(run_index < 16 && stall == expected_stalls[run_index]);
+    ++run_index;
+    return stall != 0 ? 1 : 0;
+}
+int ge_gxm_end(GeGxm *g) { assert(g == &backend); ++ends; return end_result; }
+int ge_gxm_pixels(GeGxm *g, unsigned w, unsigned h, const uint32_t **pixels, uint32_t *pitch) {
+    assert(g == &backend && w == 960 && h == 544 && ends == 1);
+    ++reads;
+    *pixels = image;
+    *pitch = 1024;
+    return pixel_result;
+}
+
+static void reset_counters(void) {
+    starts = ends = resets = forgets = reads = runs = 0;
+    run_index = 0;
+    budget_left = pause_left = 0;
+    failed_at = result = end_result = pixel_result = 0;
+}
+
+static int submit_legacy(uint32_t count) {
+    starts = ends = resets = forgets = reads = runs = 0;
+    run_index = 0;
+    expected_pcs[0] = pcs[0];
+    expected_pcs[1] = pcs[1];
+    expected_stalls[0] = 0;
+    expected_stalls[1] = 0;
+    const uint32_t *pixels = image;
+    uint32_t pitch = 1024;
+    int rc = nativeres_ge_frame(&backend, &ge, pcs, count, read_guest, write_guest, (void *)pcs, &pixels, &pitch);
+    if (rc) assert(!pixels && !pitch);
+    else assert(pixels == image && pitch == 1024 && starts == 2 && ends == 1 && resets == 1 && forgets == 1 && reads == 1);
+    return rc;
+}
+
+int main(void) {
+    /* Legacy nativeres_ge_frame compatibility tests */
+    reset_counters();
+    assert(!submit_legacy(2));
+    assert(submit_legacy(0) && !starts && !ends);
+    assert(submit_legacy(65) && !starts && !ends);
+    for (int rc = -1; rc <= 3; ++rc) {
+        if (!rc) continue;
+        reset_counters();
+        failed_at = 1;
+        result = rc;
+        assert(submit_legacy(2) == rc && starts == 1 && ends == 1 && resets == 2 && forgets == 2 && !reads);
+    }
+    reset_counters();
+    end_result = -17;
+    assert(submit_legacy(2) == -17 && !reads);
+    reset_counters();
+    pixel_result = -25;
+    assert(submit_legacy(2) == -25 && reads == 1);
+
+    /* Persistent state without reset */
+    reset_counters();
+    expected_pcs[0] = 0x08800100;
+    expected_stalls[0] = 0;
+    NativeresGeStep simple = {NATIVERES_GE_STEP_START, 0x08800100, 0};
+    const uint32_t *pixels = NULL;
+    uint32_t pitch = 0;
+    assert(!nativeres_ge_submit(&backend, &ge, &simple, 1, 0, 0, read_guest, write_guest, (void *)pcs, &pixels, &pitch));
+    assert(resets == 0 && forgets == 0 && starts == 1 && ends == 1 && reads == 1 && pixels == image && pitch == 1024);
+
+    /* State sync prefix + START with stall + RESUME to completion, plus budget & FINISH pause */
+    reset_counters();
+    expected_pcs[0] = 0x0BFFE000;
+    expected_pcs[1] = 0x08800200;
+    expected_stalls[0] = 0;
+    expected_stalls[1] = 0x08800220;
+    expected_stalls[2] = 0;
+    budget_left = 2;
+    pause_left = 1;
+    NativeresGeStep stalled[2] = {
+        {NATIVERES_GE_STEP_START, 0x08800200, 0x08800220},
+        {NATIVERES_GE_STEP_RESUME, 0, 0},
+    };
+    assert(!nativeres_ge_submit(&backend, &ge, stalled, 2, 1, 0x0BFFE000, read_guest, write_guest, (void *)pcs, &pixels, &pitch));
+    assert(resets == 1 && forgets == 1 && starts == 2 && run_index == 3 && runs == 6 && ends == 1 && reads == 1);
+
+    /* STEP_START with non-zero stall finishing early (rc==0), followed by trailing STEP_RESUME */
+    reset_counters();
+    expected_pcs[0] = 0x08800300;
+    expected_stalls[0] = 0; /* mock returns 0 even though step passes non-zero stall */
+    NativeresGeStep finish_early[2] = {
+        {NATIVERES_GE_STEP_START, 0x08800300, 0x08800340},
+        {NATIVERES_GE_STEP_RESUME, 0, 0x08800380},
+    };
+    assert(!nativeres_ge_submit(&backend, &ge, finish_early, 2, 0, 0, read_guest, write_guest, (void *)pcs, &pixels, &pitch));
+    assert(resets == 0 && forgets == 0 && starts == 1 && run_index == 1 && runs == 1 && ends == 1 && reads == 1);
+
+    /* Invalid step kind, zero START pc, and out-of-bounds step count */
+    reset_counters();
+    NativeresGeStep bad_kind = {99, 0x08800100, 0};
+    assert(nativeres_ge_submit(&backend, &ge, &bad_kind, 1, 0, 0, read_guest, write_guest, (void *)pcs, &pixels, &pitch) == -1);
+    assert(resets == 1 && forgets == 1 && !reads);
+
+    reset_counters();
+    NativeresGeStep bad_pc = {NATIVERES_GE_STEP_START, 0, 0};
+    assert(nativeres_ge_submit(&backend, &ge, &bad_pc, 1, 0, 0, read_guest, write_guest, (void *)pcs, &pixels, &pitch) == -1);
+    assert(resets == 1 && forgets == 1 && !reads);
+
+    reset_counters();
+    assert(nativeres_ge_submit(&backend, &ge, &simple, 129, 0, 0, read_guest, write_guest, (void *)pcs, &pixels, &pitch) == -1);
+    assert(!starts && !ends);
+    return 0;
+}
