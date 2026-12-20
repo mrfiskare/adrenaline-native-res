@@ -56,6 +56,11 @@ opt-in `GE_GXM=1` build replaces the reference capture/draw path with the live
 `ge-capture` → `ge-gxm` (`NativeResGeWork`) → `ge-present` pipeline.
 Keep the upstream reference path intact until promotion gates pass.
 
+The December 2026 sprite-feedback update was integrated through `ge-gxm.lock`.
+The standalone corpus and device results are in ge-gxm's `docs/validation.md`.
+The fork's host bridge checks passed and the opt-in target plugin linked;
+this dependency update was not a new live NativeRes milestone.
+
 ## Collect comparable milestones
 
 1. Use clean ge-bench and ge-vita-companion checkouts at the revisions in
