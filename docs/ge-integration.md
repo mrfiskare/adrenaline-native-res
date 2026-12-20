@@ -40,22 +40,16 @@ license and third-party notices when distributing the linked experimental build.
 
 | Component | Contract |
 | --- | --- |
-| Sony GE and framebuffer | Original PSP GE calls still run. The experimental mode leaves the existing Sony picture selected when a frame is unavailable, inadmissible or fails to render. It never uses the reference renderer as its fallback. |
-| ge-capture | A custom NativeRes extension can register a display-thread provider in `vita/src/ge_gxm.rs`. It supplies ordered complete list PCs, private bounded read/write callbacks, frame number and scanout identity. Prove freshness, complete initial state and stable memory. The adapter only accepts whole, self-contained frames from GE reset with the scanout as the first draw surface. |
-| ge-gxm | Owns GE interpretation, texture and VRAM semantics, GXM drawing and readback. The producer owns and serializes the GE objects and mapped memory, and supplies a separate immediate context and exclusive use of ge-gxm's notification slot. The adapter runs from reset, closes scenes, and publishes nothing for a partial submission. |
-| ge-cache and ge-fast | Work at ge-gxm's resource and execution boundaries, upstream. Preserve GE memory visibility, invalidation, ordering and results. Upgrade the single dependency pin instead of implementing another renderer in NativeRes. |
-| ge-present | The return boundary is a complete image and frame identity. This first adapter synchronously stages the readback to NativeRes's existing display path. Future delivery can replace the copy and wait only with explicit ownership and completion guarantees. |
+| Sony GE and framebuffer | Original PSP GE calls still run. The experimental mode leaves the existing Sony picture selected when a frame is unavailable, inadmissible, CPU-drawn, or fails to render. It never uses the reference renderer as its fallback. |
+| ge-capture | Implemented in `core/src/ge_capture.rs` (host-testable) and driven by `vita/src/ge_gxm.rs`'s capture thread (`CAPTURE_PRIORITY = 0x70`). Walks display lists via `nativeres_core::display_list::walk`, harvests immutable 1 KiB pages into a triple-buffered `SealedFrame` (`MAX_PAGES = 2048`), coalesces `EVENT_STALL_UPDATE` into the active step to avoid redundant `ge_gxm_run_memory` passes, synthesizes persistent GE state-restore lists when resetting/resyncing, and classifies CPU-drawn frames as fallback. External extensions may still override the producer via `vita::ge_gxm::register`. |
+| ge-gxm | Authoritative single implementation of GE interpretation, texture/VRAM semantics, GXM drawing, and readback, linked strictly via `include/ge.h`, `include/ge_gxm.h`, and `vita/ge-gxm/frame.h`. All renderer bugfixes MUST land in the `ge-gxm` repository and be picked up by updating `ge-gxm.lock` (`scripts/ge-gxm-dependency.py update FULL_SHA`) rather than patched around in this fork. Because `ge-gxm`'s `ge_create` (~94 KiB), `ge_reset` (~84 KiB), and `ge_run_buffers` (~75 KiB nested) exceed `AdrenalineDraw`'s 64 KiB stack, all `ge-gxm` initialization and submission run synchronously on the dedicated `NativeResGeWork` thread (256 KiB stack, `WORK_PRIORITY = 0xA0`, lower than `CAPTURE_PRIORITY = 0x70`) while `AdrenalineDraw` blocks on lock-step semaphores outside Adrenaline's scene. |
+| ge-cache and ge-fast | Work at `ge-gxm`'s resource and execution boundaries, upstream. Preserve GE memory visibility, invalidation, ordering, and results. Upgrade the single dependency pin instead of implementing another renderer in NativeRes. |
+| ge-present | Implemented in `vita/src/targets.rs` (`stage_ge_readback`, double-buffered `1024×544×4` `USER_RW_UNCACHE` texture with `sceDmacMemcpy` when `pitch == 1024` and `X8U8U8U8_1BGR` format so GE alpha/stencil bits are ignored). Future nonblocking delivery can replace the copy and wait only with explicit ownership and completion guarantees. |
 
-The default product still uses the upstream NativeRes reference path. That
-path produces transformed draw packets; `NPSPDUMP` records first-read blocks
-and an upstream-private state snapshot, not timed guest writes and the GE state
-needed by ge-gxm. Neither is sufficient input for a faithful live submission.
-There is **no registered live producer** in this milestone. An experimental
-build currently exercises the Sony fallback when run in Adrenaline. Don't add a
-producer that points callbacks into mutable PSP memory or reads stale VRAM to
-make a workload appear compatible. Before enabling for gameplay, test stalls,
-signals, VRAM and CPU writes, savestates, game transitions and exact scanout
-selection. Preserve the upstream reference path until promotion gates pass.
+The default product still uses the upstream NativeRes reference path. The
+opt-in `GE_GXM=1` build replaces the reference capture/draw path with the live
+`ge-capture` → `ge-gxm` (`NativeResGeWork`) → `ge-present` pipeline.
+Keep the upstream reference path intact until promotion gates pass.
 
 ## Collect comparable milestones
 

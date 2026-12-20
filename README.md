@@ -7,21 +7,21 @@
 > [ge-gxm](https://github.com/mrfiskare/ge-gxm) translation core the active secondary renderer, so PSP games are drawn at
 > 960×544 with GXM while Sony's GE, display lists and game-visible behaviour stay untouched.
 >
-> **Fork status: experimental ge-gxm backend; live capture is pending.** This fork has no
+> **Fork status: live opt-in `ge-gxm` backend verified on Vita (promotion blocked on performance/oracle gates).** This fork has no
 > releases of its own. The installation steps, `releases` link and supported-games page below are
 > upstream's, so use [upstream's releases](https://github.com/Divi-0/adrenaline-native-res/releases). The fork was set up from upstream `main` at
 > `8140645`.
 >
 > | Ecosystem repository | Role | Status |
 > |---|---|---|
-> | [ge-gxm](https://github.com/mrfiskare/ge-gxm) | PSP GE → Vita GXM translation core | In development |
-> | [ge-bench](https://github.com/mrfiskare/ge-bench) | Baselines, profiling and regression measurements | Generated workloads run on Vita |
-> | **adrenaline-native-res** (this fork) | Integration fork; the final product | Pinned dependency and experimental backend |
-> | [ge-capture](https://github.com/mrfiskare/ge-capture) | Low-overhead, faithful live GE capture and transport | Planned · scaffold only |
-> | [ge-cache](https://github.com/mrfiskare/ge-cache) | Graphics resource reuse and invalidation | Planned · scaffold only |
-> | [ge-fast](https://github.com/mrfiskare/ge-fast) | Measured performance patches for ge-gxm | Planned · scaffold only |
-> | [ge-present](https://github.com/mrfiskare/ge-present) | Nonblocking frame delivery and pacing | Planned · scaffold only |
-> | [ge-vita-companion](https://github.com/mrfiskare/ge-vita-companion) | Optional access to a physical Vita for hardware checks | In development |
+> | [ge-gxm](https://github.com/mrfiskare/ge-gxm) | PSP GE → Vita GXM translation core (single authoritative renderer) | Pinned (`9d059b0`), 292/292 conformance on Vita3K 4691 & Vita |
+> | [ge-bench](https://github.com/mrfiskare/ge-bench) | Baselines, profiling and regression measurements | M0 & M1 full matrix measured on physical Vita |
+> | **adrenaline-native-res** (this fork) | Integration fork; the final product | Opt-in live `ge-gxm` backend (`GE_GXM=1`) |
+> | [ge-capture](https://github.com/mrfiskare/ge-capture) | Low-overhead, faithful live GE capture and transport | Built-in `core/src/ge_capture.rs` boundary (extensible) |
+> | [ge-cache](https://github.com/mrfiskare/ge-cache) | Graphics resource reuse and invalidation | Planned · next optimization target |
+> | [ge-fast](https://github.com/mrfiskare/ge-fast) | Measured performance patches for ge-gxm | Planned · next optimization target |
+> | [ge-present](https://github.com/mrfiskare/ge-present) | Nonblocking frame delivery and pacing | Double-buffered DMA readback staging in `targets.rs` |
+> | [ge-vita-companion](https://github.com/mrfiskare/ge-vita-companion) | Optional access to a physical Vita for hardware checks | Automated deploy/run/collect/restore active |
 >
 > - **Planned work:** [initial-one-shot.md](initial-one-shot.md) (integration prompt) ·
 >   [docs/references.md](docs/references.md) (verified sources)
