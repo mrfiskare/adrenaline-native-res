@@ -30,6 +30,10 @@ def sha(path):
 
 
 def checkout(pin):
+    # An unpublished renderer revision can be tested locally without pushing
+    # it or linking against a mutable working tree.
+    source = os.environ.get('GE_GXM_REPOSITORY')
+    remote = str(Path(source).resolve(strict=True)) if source else UPSTREAM
     dest = ROOT / 'target/ge-gxm/source'
     dest.parent.mkdir(parents=True, exist_ok=True)
     if (dest / '.git').exists():
@@ -45,7 +49,7 @@ def checkout(pin):
             repo = Path(stage) / 'src'
             repo.mkdir()
             git(repo, 'init', '-q')
-            git(repo, 'fetch', '--depth=1', UPSTREAM, pin)
+            git(repo, 'fetch', '--depth=1', '--', remote, pin)
             git(repo, 'checkout', '--detach', pin)
             repo.rename(dest)
     if git(dest, 'rev-parse', 'HEAD') != pin or git(dest, 'status', '--porcelain'):

@@ -18,6 +18,11 @@ python3 scripts/ge-gxm-dependency.py host               # ge-gxm and adapter hos
 python3 scripts/ge-gxm-dependency.py update FULL_SHA    # test candidate, link, then update pin
 ```
 
+To test a committed but unpublished revision without updating the lock, set
+`GE_GXM_REPOSITORY=../ge-gxm` and `GE_GXM_CANDIDATE=FULL_SHA` when running the
+host checks and the opt-in plugin build. The override fetches the exact commit
+from the local repository; it never compiles that repository's working tree.
+
 The update command leaves the lock unchanged if the candidate's host tests or
 target build fail. Run it in an isolated checkout; it executes the candidate's
 build scripts. Review the pin and generated `target/ge-gxm/source/build/vita/nativeres-dependency.json`.
