@@ -864,24 +864,71 @@ static GE_PRESENT: SingleThreaded<[GePresentSlot; 2]> = SingleThreaded::new([EMP
 static GE_PRESENT_NEXT: AtomicU32 = AtomicU32::new(0);
 #[cfg(feature = "ge-gxm")]
 static GE_PRESENT_SHOWN: AtomicI32 = AtomicI32::new(-1);
-
 #[cfg(feature = "ge-gxm")]
-#[no_mangle]
-#[used]
-#[allow(non_upper_case_globals)]
-pub static nativeres_plan_fixed_ge_present: u32 = 2 * sys::pages(GE_PRESENT_BYTES as usize);
+static GE_DIRECT_ACTIVE: AtomicBool = AtomicBool::new(false);
+#[cfg(feature = "ge-gxm")]
+static GE_DIRECT_TEX: SingleThreaded<gxm::Texture> = SingleThreaded::new(NO_TEXTURE);
+#[cfg(feature = "ge-gxm")]
+static GE_DIRECT_FRAME: AtomicU32 = AtomicU32::new(0);
 
 #[cfg(feature = "ge-gxm")]
 pub(crate) fn clear_ge_shown() {
     GE_PRESENT_SHOWN.store(-1, Ordering::Relaxed);
+    GE_DIRECT_ACTIVE.store(false, Ordering::Relaxed);
 }
 
 #[cfg(feature = "ge-gxm")]
 pub(crate) fn hold_ge_shown() -> bool {
-    GE_PRESENT_SHOWN.load(Ordering::Relaxed) >= 0
+    GE_DIRECT_ACTIVE.load(Ordering::Relaxed) || GE_PRESENT_SHOWN.load(Ordering::Relaxed) >= 0
 }
 
 impl Targets {
+    /// Bind a GPU-mapped linear A8B8G8R8 surface produced directly by `ge-gxm`
+    /// for zero-copy, zero-DMA presentation via the existing full-screen quad.
+    /// Display thread only, outside a scene.
+    #[cfg(feature = "ge-gxm")]
+    pub(crate) unsafe fn present_ge_surface(
+        &mut self,
+        _address: u32,
+        frame: u32,
+        data: *const core::ffi::c_void,
+        width: u32,
+        height: u32,
+        stride: u32,
+    ) -> bool {
+        if data.is_null() || width == 0 || height == 0 || stride < width {
+            clear_ge_shown();
+            return false;
+        }
+        if full_quad().is_null() || linear_indices().is_null() || basic_programs::get().is_none() {
+            clear_ge_shown();
+            return false;
+        }
+        let mut tex = NO_TEXTURE;
+        // The GE's framebuffer alpha can hold stencil values; ignore it on display.
+        if gxm::sceGxmTextureInitLinearStrided(
+            &mut tex,
+            data,
+            gxm::TEXTURE_FORMAT_X8U8U8U8_1BGR,
+            width.min(TARGET_WIDTH),
+            height.min(TARGET_HEIGHT),
+            stride * 4,
+        ) < 0
+        {
+            clear_ge_shown();
+            return false;
+        }
+        gxm::sceGxmTextureSetMinFilter(&mut tex, gxm::TEXTURE_FILTER_POINT);
+        gxm::sceGxmTextureSetMagFilter(&mut tex, gxm::TEXTURE_FILTER_POINT);
+        gxm::sceGxmTextureSetUAddrMode(&mut tex, gxm::TEXTURE_ADDR_CLAMP);
+        gxm::sceGxmTextureSetVAddrMode(&mut tex, gxm::TEXTURE_ADDR_CLAMP);
+        *GE_DIRECT_TEX.get() = tex;
+        GE_DIRECT_FRAME.store(frame, Ordering::Relaxed);
+        GE_DIRECT_ACTIVE.store(true, Ordering::Relaxed);
+        GE_PRESENT_SHOWN.store(-1, Ordering::Relaxed);
+        true
+    }
+
     /// Stage a completed ge-gxm readback into a dedicated double-buffered
     /// linear-strided 1024-pitch texture for the existing presentation path.
     /// Display thread only, outside a scene; `pixels` must remain readable
@@ -1379,6 +1426,18 @@ static SEED_ROW: SingleThreaded<[u32; TARGET_WIDTH as usize]> = SingleThreaded::
 pub fn present_frame() {
     #[cfg(feature = "ge-gxm")]
     {
+        if GE_DIRECT_ACTIVE.load(Ordering::Relaxed) {
+            // Safe: display thread only.
+            let tex = unsafe { GE_DIRECT_TEX.get() };
+            let copy_program = draw::copy_program();
+            let fragment = if copy_program.is_null() { basic_programs::get().map_or(null_mut(), |basic| basic.texture_tint_fragment) } else { copy_program };
+            if !unsafe { draw_full_quad(tex, fragment) } {
+                return;
+            }
+            FRAME_DRAWN.store(1, Ordering::Relaxed);
+            SHOWN_FRAME_NUMBER.store(GE_DIRECT_FRAME.load(Ordering::Relaxed), Ordering::Relaxed);
+            return;
+        }
         let idx = GE_PRESENT_SHOWN.load(Ordering::Relaxed);
         if idx < 0 {
             return;

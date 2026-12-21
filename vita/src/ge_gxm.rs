@@ -13,6 +13,7 @@ use nativeres_core::event_ring::{self, Next, RawEvent, Ring, RingHeader, RingRea
 use nativeres_core::ge_capture::{
     self, FrameDisposition, GeCapture, HarvestSource, SealedFrame as CapturedFrame, PAGE_SIZE, SYNC_LIST_PC,
 };
+use nativeres_core::ge_present::{Acquire, Mode as PresentMode, PacingConfig, Presenter};
 use nativeres_core::memory::physical;
 use nativeres_core::psp_link::{VramRequestTable, VRAM_REQUESTS_ADDRESS};
 use nativeres_core::triple_buffer::{Consumer, Producer, TripleBuffer, SLOTS};
@@ -74,6 +75,8 @@ const GE_VDM_RING_BYTES: u32 = 256 * 1024;
 const GE_VERTEX_RING_BYTES: u32 = 1024 * 1024;
 const GE_FRAGMENT_RING_BYTES: u32 = 2 * 1024 * 1024;
 const GE_FRAGMENT_USSE_BYTES: u32 = 64 * 1024;
+/// Dedicated GXM notification slot for ge-gxm (slot 496 belongs to M0 frame_pool).
+const GE_NOTIFICATION_SLOT: usize = 497;
 
 const CAPTURE_POLL_US: u32 = 1000;
 const CAPTURE_IDLE_US: u32 = 200 * 1000;
@@ -116,21 +119,37 @@ extern "C" {
         patcher: *mut gxm::ShaderPatcher,
         memory: *const GeGxmMemory,
     ) -> i32;
+    fn ge_gxm_set_notification(backend: *mut c_void, slot: *mut u32);
+    fn ge_gxm_fence_done(backend: *const c_void) -> u32;
+    fn ge_gxm_wait_fence(backend: *mut c_void, fence: u32) -> i32;
+    fn ge_gxm_depth(
+        backend: *mut c_void,
+        address: u32,
+        stride: u32,
+        values: *mut *const u32,
+        pitch: *mut u32,
+        width: *mut u32,
+        height: *mut u32,
+    ) -> i32;
     fn ge_fault(ge: *const c_void) -> u32;
     fn ge_stage(ge: *const c_void) -> u32;
     fn sceGxmUnmapFragmentUsseMemory(base: *mut c_void) -> i32;
-    fn nativeres_ge_submit(
+    fn nativeres_ge_submit_present(
         backend: *mut c_void,
         ge: *mut c_void,
         steps: *const SubmitStep,
         count: u32,
         reset_first: i32,
         sync_pc: u32,
+        display_address: u32,
         read: Read,
         write: Write,
         memory: *mut c_void,
-        pixels: *mut *const u32,
-        pitch: *mut u32,
+        surface: *mut *const c_void,
+        width: *mut u32,
+        height: *mut u32,
+        stride: *mut u32,
+        fence_out: *mut u32,
     ) -> i32;
     fn nativeres_ge_frame(
         backend: *mut c_void,
@@ -161,6 +180,8 @@ struct GeRuntime {
     ready: bool,
     ge: *mut c_void,
     backend: *mut c_void,
+    notify_slot: *mut u32,
+    presenter: Presenter,
     vram_shadow: *mut u8,
     vram_dirty: [u8; 256],
     read_staging: *mut u8,
@@ -179,6 +200,8 @@ static RUNTIME: SingleThreaded<GeRuntime> = SingleThreaded::new(GeRuntime {
     ready: false,
     ge: null_mut(),
     backend: null_mut(),
+    notify_slot: null_mut(),
+    presenter: Presenter::new(PacingConfig::default_vita()),
     vram_shadow: null_mut(),
     vram_dirty: [0; 256],
     read_staging: null_mut(),
@@ -389,6 +412,7 @@ fn free_memory_info() -> (i32, i32) {
     (info.size_user, info.size_phycont)
 }
 
+#[allow(dead_code)]
 #[inline(never)]
 unsafe fn create_dedicated_context() -> *mut gxm::Context {
     let rw = gxm::MEMORY_ATTRIB_READ | gxm::MEMORY_ATTRIB_WRITE;
@@ -458,12 +482,13 @@ unsafe fn ensure_runtime(rt: &mut GeRuntime, patcher: *mut gxm::ShaderPatcher, s
         user_log::save();
         return false;
     }
-    let mut ctx = create_dedicated_context();
-    let ctx_kind = if !ctx.is_null() {
-        "dedicated"
+    // Share Adrenaline's display GXM context so render scenes and display
+    // presentation execute strictly FIFO without needing a readback drain,
+    // and to reclaim ~3.3 MiB of dedicated ring memory.
+    let (ctx, ctx_kind) = if !shared_ctx.is_null() {
+        (shared_ctx, "shared")
     } else {
-        ctx = shared_ctx;
-        "shared"
+        (create_dedicated_context(), "dedicated")
     };
     if ctx.is_null() {
         user_log::line(format_args!("ERROR: ge-gxm init failed: no GXM context"));
@@ -487,7 +512,7 @@ unsafe fn ensure_runtime(rt: &mut GeRuntime, patcher: *mut gxm::ShaderPatcher, s
         user_log::save();
         return false;
     }
-    let notify = gxm::sceGxmGetNotificationRegion();
+    let notify = gxm::sceGxmGetNotificationRegion().add(GE_NOTIFICATION_SLOT);
     if !notify.is_null() {
         write_volatile(notify, 0);
     }
@@ -511,8 +536,12 @@ unsafe fn ensure_runtime(rt: &mut GeRuntime, patcher: *mut gxm::ShaderPatcher, s
         user_log::save();
         return false;
     }
+    if !notify.is_null() {
+        ge_gxm_set_notification(backend, notify);
+    }
     rt.ge = ge;
     rt.backend = backend;
+    rt.notify_slot = notify;
     rt.vram_shadow = vram_shadow;
     rt.read_staging = read_staging;
     rt.ready = true;
@@ -533,6 +562,8 @@ pub(crate) fn leave_game() {
     targets::clear_ge_shown();
     // Safe: called from the display thread in `begin_scene_hooked` while worker is idle.
     let rt = unsafe { RUNTIME.get() };
+    let done = if !rt.backend.is_null() { unsafe { ge_gxm_fence_done(rt.backend) } } else { 0 };
+    rt.presenter.reset(done);
     rt.last_disposition = FrameDisposition::Fallback;
     rt.session_needs_reset = true;
     rt.needs_resync = true;
@@ -540,26 +571,89 @@ pub(crate) fn leave_game() {
 }
 
 #[inline(never)]
-unsafe fn log_first_frame(frame_number: u32, pixels: *const u32, pitch: usize) {
+unsafe fn log_first_frame(backend: *mut c_void, frame: &CapturedFrame, pixels: *const u32, pitch: usize) {
     let mut nonblack = 0u32;
     let mut hash = 0xcbf2_9ce4_8422_2325u64;
+    let mut color_sha = nativeres_core::sha256::Sha256::new();
+    let mut row_rgb = [0u8; 960 * 3];
     for y in 0..544usize {
         let row = pixels.add(y * pitch);
         for x in 0..960usize {
-            let rgb = *row.add(x) & 0x00FF_FFFF;
+            let px = *row.add(x);
+            let rgb = px & 0x00FF_FFFF;
             if rgb != 0 {
                 nonblack += 1;
             }
-            for b in rgb.to_le_bytes() {
-                hash ^= b as u64;
+            let b = rgb.to_le_bytes();
+            row_rgb[x * 3] = b[0];
+            row_rgb[x * 3 + 1] = b[1];
+            row_rgb[x * 3 + 2] = b[2];
+            for byte in &b {
+                hash ^= *byte as u64;
                 hash = hash.wrapping_mul(0x0000_0100_0000_01b3);
             }
         }
+        color_sha.update(&row_rgb);
     }
     user_log::line(format_args!(
         "OK: ge-gxm first frame #{} rendered 960x544 nonblack={} hash=0x{:016x}",
-        frame_number, nonblack, hash
+        frame.frame_number, nonblack, hash
     ));
+
+    let input_digest = frame.canonical_input_sha256();
+    let (trace_digest, depth_addr, depth_stride) = frame.canonical_trace_sha256();
+    let color_digest = color_sha.finalize();
+
+    let mut dvals: *const u32 = null();
+    let (mut dpitch, mut dw, mut dh) = (0u32, 0u32, 0u32);
+    let drc = if depth_stride > 0 {
+        ge_gxm_depth(backend, depth_addr, depth_stride, &mut dvals, &mut dpitch, &mut dw, &mut dh)
+    } else {
+        1
+    };
+    let mut depth_hex_buf = [0u8; 64];
+    let depth_ok = drc == 0 && !dvals.is_null() && dw >= 480 && dh >= 272;
+    if depth_ok {
+        let mut depth_sha = nativeres_core::sha256::Sha256::new();
+        let mut drow = [0u8; 480 * 2];
+        for y in 0..272usize {
+            let src = dvals.add(y * dpitch as usize);
+            for x in 0..480usize {
+                let z = (*src.add(x) & 0xFFFF) as u16;
+                let b = z.to_le_bytes();
+                drow[x * 2] = b[0];
+                drow[x * 2 + 1] = b[1];
+            }
+            depth_sha.update(&drow);
+        }
+        nativeres_core::sha256::format_hex(&depth_sha.finalize(), &mut depth_hex_buf);
+    }
+
+    let (mut in_hex, mut tr_hex, mut col_hex) = ([0u8; 64], [0u8; 64], [0u8; 64]);
+    nativeres_core::sha256::format_hex(&input_digest, &mut in_hex);
+    nativeres_core::sha256::format_hex(&trace_digest, &mut tr_hex);
+    nativeres_core::sha256::format_hex(&color_digest, &mut col_hex);
+    user_log::line(format_args!(
+        "OK: ge-gxm frame #{} evidence-in input={} trace={}",
+        frame.frame_number,
+        core::str::from_utf8(&in_hex).unwrap_or("?"),
+        core::str::from_utf8(&tr_hex).unwrap_or("?")
+    ));
+    if depth_ok {
+        user_log::line(format_args!(
+            "OK: ge-gxm frame #{} evidence-out color={} depth={} depth_buf=0x{:08x}/{}",
+            frame.frame_number,
+            core::str::from_utf8(&col_hex).unwrap_or("?"),
+            core::str::from_utf8(&depth_hex_buf).unwrap_or("?"),
+            depth_addr,
+            depth_stride
+        ));
+    } else {
+        user_log::line(format_args!(
+            "ERROR: ge-gxm frame #{} depth readback unavailable rc={} addr=0x{:08x} stride={} size={}x{}",
+            frame.frame_number, drc, depth_addr, depth_stride, dw, dh
+        ));
+    }
     user_log::save();
     user_log::finish();
 }
@@ -577,10 +671,14 @@ enum WorkKind {
         patcher: *mut gxm::ShaderPatcher,
         shared_ctx: *mut gxm::Context,
     },
+    WaitFence {
+        fence: u32,
+    },
     Submit {
         frame: *const CapturedFrame,
         reset_first: bool,
         sync_pc: u32,
+        display_address: u32,
     },
     External {
         backend: *mut c_void,
@@ -597,8 +695,11 @@ enum WorkKind {
 struct WorkResponse {
     ready: bool,
     rc: i32,
-    pixels: *const u32,
+    surface: *const c_void,
+    width: u32,
+    height: u32,
     pitch: u32,
+    fence: u32,
 }
 
 struct WorkState {
@@ -608,7 +709,7 @@ struct WorkState {
 
 static WORK_STATE: SingleThreaded<WorkState> = SingleThreaded::new(WorkState {
     req: WorkKind::None,
-    resp: WorkResponse { ready: false, rc: -1, pixels: null(), pitch: 0 },
+    resp: WorkResponse { ready: false, rc: -1, surface: null(), width: 0, height: 0, pitch: 0, fence: 0 },
 });
 static WORK_STARTED: AtomicBool = AtomicBool::new(false);
 static WORK_LOCK: AtomicBool = AtomicBool::new(false);
@@ -621,6 +722,7 @@ unsafe fn worker_submit(
     frame_ptr: *const CapturedFrame,
     reset_first: bool,
     sync_pc: u32,
+    display_address: u32,
 ) -> WorkResponse {
     let frame = &*frame_ptr;
     if reset_first {
@@ -637,19 +739,23 @@ unsafe fn worker_submit(
         miss_bytes: 0,
         miss_write: false,
     };
-    let (mut pixels, mut pitch) = (null(), 0u32);
-    let rc = nativeres_ge_submit(
+    let (mut surface, mut width, mut height, mut stride, mut fence) = (null(), 0u32, 0u32, 0u32, 0u32);
+    let rc = nativeres_ge_submit_present(
         rt.backend,
         rt.ge,
         frame.steps.as_ptr().cast::<SubmitStep>(),
         frame.step_count,
         reset_first as i32,
         sync_pc,
+        display_address,
         mem_read,
         mem_write,
         (&mut view as *mut FrameView).cast(),
-        &mut pixels,
-        &mut pitch,
+        &mut surface,
+        &mut width,
+        &mut height,
+        &mut stride,
+        &mut fence,
     );
     if rc != 0 {
         if rt.error_logs < 5 {
@@ -669,13 +775,15 @@ unsafe fn worker_submit(
             ));
             user_log::save();
         }
-        return WorkResponse { ready: true, rc, pixels: null(), pitch: 0 };
+        return WorkResponse { ready: true, rc, surface: null(), width: 0, height: 0, pitch: 0, fence: 0 };
     }
     if !rt.first_frame_logged {
         rt.first_frame_logged = true;
-        log_first_frame(frame.frame_number, pixels, pitch as usize);
+        // Wait ONCE during warmup so the startup pixel/depth check hashes finished GPU surfaces.
+        let _ = ge_gxm_wait_fence(rt.backend, fence);
+        log_first_frame(rt.backend, frame, surface.cast::<u32>(), stride as usize);
     }
-    WorkResponse { ready: true, rc: 0, pixels, pitch }
+    WorkResponse { ready: true, rc: 0, surface, width, height, pitch: stride, fence }
 }
 
 #[inline(never)]
@@ -690,7 +798,7 @@ unsafe fn worker_external(
 ) -> WorkResponse {
     let (mut pixels, mut pitch) = (null(), 0u32);
     let rc = nativeres_ge_frame(backend, ge, pcs, count, read, write, memory, &mut pixels, &mut pitch);
-    WorkResponse { ready: true, rc, pixels, pitch }
+    WorkResponse { ready: true, rc, surface: pixels.cast(), width: 960, height: 544, pitch, fence: 0 }
 }
 
 #[inline(never)]
@@ -706,12 +814,18 @@ unsafe extern "C" fn ge_work_thread(_args: u32, _argp: *mut c_void) -> i32 {
         let req = core::mem::replace(&mut state.req, WorkKind::None);
         let rt = RUNTIME.get();
         state.resp = match req {
-            WorkKind::None => WorkResponse { ready: rt.ready, rc: -1, pixels: null(), pitch: 0 },
+            WorkKind::None => WorkResponse { ready: rt.ready, rc: -1, surface: null(), width: 0, height: 0, pitch: 0, fence: 0 },
             WorkKind::Init { patcher, shared_ctx } => {
                 let ready = ensure_runtime(rt, patcher, shared_ctx);
-                WorkResponse { ready, rc: if ready { 0 } else { -1 }, pixels: null(), pitch: 0 }
+                WorkResponse { ready, rc: if ready { 0 } else { -1 }, surface: null(), width: 0, height: 0, pitch: 0, fence: 0 }
             }
-            WorkKind::Submit { frame, reset_first, sync_pc } => worker_submit(rt, frame, reset_first, sync_pc),
+            WorkKind::WaitFence { fence } => {
+                let rc = if !rt.backend.is_null() { ge_gxm_wait_fence(rt.backend, fence) } else { 0 };
+                WorkResponse { ready: rt.ready, rc, surface: null(), width: 0, height: 0, pitch: 0, fence }
+            }
+            WorkKind::Submit { frame, reset_first, sync_pc, display_address } => {
+                worker_submit(rt, frame, reset_first, sync_pc, display_address)
+            }
             WorkKind::External { backend, ge, pcs, count, read, write, memory } => {
                 worker_external(backend, ge, pcs, count, read, write, memory)
             }
@@ -787,7 +901,7 @@ unsafe fn call_worker(req: WorkKind) -> Option<WorkResponse> {
     }
     let state = WORK_STATE.get();
     state.req = req;
-    state.resp = WorkResponse { ready: false, rc: -1, pixels: null(), pitch: 0 };
+    state.resp = WorkResponse { ready: false, rc: -1, surface: null(), width: 0, height: 0, pitch: 0, fence: 0 };
     core::sync::atomic::fence(Ordering::Release);
     let req_sema = WORK_REQ.load(Ordering::Acquire);
     let done_sema = WORK_DONE.load(Ordering::Acquire);
@@ -801,14 +915,27 @@ unsafe fn call_worker(req: WorkKind) -> Option<WorkResponse> {
     Some(state.resp)
 }
 
+fn wait_for_new_frame(limit_us: u32) {
+    if limit_us == 0 || FRAME_BUFFER.has_new() {
+        return;
+    }
+    let start = sys::now_us();
+    while !FRAME_BUFFER.has_new() && sys::now_us().wrapping_sub(start) < limit_us as u64 {
+        unsafe { sys::sceKernelDelayThread(200) };
+    }
+}
+
 #[inline(never)]
 pub(crate) fn render() -> bool {
+    let rt = unsafe { RUNTIME.get() };
+    let done_fence = if !rt.backend.is_null() { unsafe { ge_gxm_fence_done(rt.backend) } } else { 0 };
     if options::renderer_enabled() == 0 {
         targets::clear_ge_shown();
-        // Safe: display thread only, worker is idle.
-        unsafe { RUNTIME.get() }.needs_resync = true;
+        rt.presenter.set_mode(PresentMode::Disabled, done_fence);
+        rt.needs_resync = true;
         return false;
     }
+    rt.presenter.set_mode(PresentMode::Native, done_fence);
 
     // External ge-capture extension hook takes precedence when registered.
     let provider = PROVIDER.load(Ordering::Acquire);
@@ -834,7 +961,7 @@ pub(crate) fn render() -> bool {
         if resp.rc != 0 {
             return false;
         }
-        let shown = unsafe { targets::targets().stage_ge_readback(frame.address, frame.number, resp.pixels, resp.pitch as usize) };
+        let shown = unsafe { targets::targets().stage_ge_readback(frame.address, frame.number, resp.surface.cast(), resp.pitch as usize) };
         if shown {
             frame_loop::RENDER_END_US.store(sys::now_us() as u32, Ordering::Relaxed);
         }
@@ -845,7 +972,7 @@ pub(crate) fn render() -> bool {
         return false;
     }
     // Safe: display thread only, worker is idle outside `call_worker`.
-    let (rt, consumer) = unsafe { (RUNTIME.get(), CONSUMER.get()) };
+    let consumer = unsafe { CONSUMER.get() };
     let session = SESSION_GENERATION.load(Ordering::Acquire);
     if session != rt.last_session {
         rt.last_session = session;
@@ -853,14 +980,32 @@ pub(crate) fn render() -> bool {
         rt.needs_resync = true;
         rt.last_disposition = FrameDisposition::Fallback;
         rt.first_frame_logged = false;
+        rt.presenter.reset(done_fence);
         targets::clear_ge_shown();
+    }
+
+    // Bounded wait for a due frame (matching NativeRes M0 pacing).
+    let now_before = sys::now_us();
+    let wait_us = rt.presenter.wait_budget_us(now_before);
+    if wait_us > 0 {
+        wait_for_new_frame(wait_us);
+    }
+
+    // Enforce bounded in-flight GPU depth (2 frames) BEFORE acquiring the newest
+    // captured frame so we never accumulate latency or overwrite live surfaces.
+    let mut done_fence = if !rt.backend.is_null() { unsafe { ge_gxm_fence_done(rt.backend) } } else { 0 };
+    if let Some(wait_fence) = rt.presenter.fence_to_wait(done_fence) {
+        let t0 = sys::now_us();
+        let _ = unsafe { call_worker(WorkKind::WaitFence { fence: wait_fence }) };
+        rt.presenter.record_gpu_wait(sys::now_us().wrapping_sub(t0));
+        done_fence = unsafe { ge_gxm_fence_done(rt.backend) };
     }
 
     let Some((slot, is_new)) = FRAME_BUFFER.take(consumer) else {
         return false;
     };
     if !is_new {
-        return if rt.last_disposition == FrameDisposition::Render {
+        return if rt.last_disposition == FrameDisposition::Render && rt.presenter.repeat_or_fallback(done_fence) {
             targets::hold_ge_shown()
         } else {
             false
@@ -870,6 +1015,7 @@ pub(crate) fn render() -> bool {
     // Safe: `FRAME_BUFFER` guarantees slot ownership until next `take`.
     let frame = unsafe { &*FRAME_SLOTS.load(Ordering::Acquire).add(slot) };
     if frame.disposition != FrameDisposition::Render {
+        rt.presenter.record_fallback(done_fence);
         rt.last_disposition = FrameDisposition::Fallback;
         rt.needs_resync = true;
         targets::clear_ge_shown();
@@ -880,15 +1026,47 @@ pub(crate) fn render() -> bool {
         let shared_ctx = unsafe { gxm::context() };
         let ready = unsafe { call_worker(WorkKind::Init { patcher, shared_ctx }) }.is_some_and(|r| r.ready);
         if !ready {
+            rt.presenter.record_fallback(done_fence);
             rt.last_disposition = FrameDisposition::Fallback;
             targets::clear_ge_shown();
             return false;
         }
+        done_fence = unsafe { ge_gxm_fence_done(rt.backend) };
     } else if !rt.ready {
+        rt.presenter.record_fallback(done_fence);
         rt.last_disposition = FrameDisposition::Fallback;
         targets::clear_ge_shown();
         return false;
     }
+
+    let present_slot = match rt.presenter.acquire_for_submit(frame.frame_number, done_fence) {
+        Some(Acquire::Slot(s)) => s,
+        Some(Acquire::WaitFence(fence)) => {
+            let t0 = sys::now_us();
+            let _ = unsafe { call_worker(WorkKind::WaitFence { fence }) };
+            rt.presenter.record_gpu_wait(sys::now_us().wrapping_sub(t0));
+            done_fence = unsafe { ge_gxm_fence_done(rt.backend) };
+            match rt.presenter.acquire_for_submit(frame.frame_number, done_fence) {
+                Some(Acquire::Slot(s)) => s,
+                _ => {
+                    return if rt.last_disposition == FrameDisposition::Render && rt.presenter.repeat_or_fallback(done_fence) {
+                        targets::hold_ge_shown()
+                    } else {
+                        targets::clear_ge_shown();
+                        false
+                    };
+                }
+            }
+        }
+        None => {
+            return if rt.last_disposition == FrameDisposition::Render && rt.presenter.repeat_or_fallback(done_fence) {
+                targets::hold_ge_shown()
+            } else {
+                targets::clear_ge_shown();
+                false
+            };
+        }
+    };
 
     let reset_first = frame.session_reset || rt.session_needs_reset || rt.last_failed;
     let skipped = !reset_first && frame.frame_number != rt.last_rendered.wrapping_add(1);
@@ -903,8 +1081,10 @@ pub(crate) fn render() -> bool {
             frame: frame as *const CapturedFrame,
             reset_first,
             sync_pc,
+            display_address: frame.display_address,
         })
     }) else {
+        rt.presenter.abort_submit(present_slot, done_fence);
         rt.last_failed = true;
         rt.needs_resync = true;
         rt.last_disposition = FrameDisposition::Fallback;
@@ -912,21 +1092,30 @@ pub(crate) fn render() -> bool {
         return false;
     };
     if resp.rc != 0 {
+        rt.presenter.abort_submit(present_slot, done_fence);
         rt.last_failed = true;
         rt.needs_resync = true;
         rt.last_disposition = FrameDisposition::Fallback;
         targets::clear_ge_shown();
         return false;
     }
-    let shown = unsafe { targets::targets().stage_ge_readback(frame.display_address, frame.frame_number, resp.pixels, resp.pitch as usize) };
+    let shown = unsafe {
+        targets::targets().present_ge_surface(frame.display_address, frame.frame_number, resp.surface, resp.width, resp.height, resp.pitch)
+    };
+    let now_done = sys::now_us();
+    done_fence = unsafe { ge_gxm_fence_done(rt.backend) };
     if shown {
+        let cap_age = (now_done as u32).wrapping_sub(FRAME_BUFFER.published_us(slot)) as u64;
+        let cap_us = now_done.saturating_sub(cap_age);
+        rt.presenter.commit_presented(present_slot, frame.frame_number, resp.fence, now_done, cap_us, done_fence);
         rt.last_rendered = frame.frame_number;
         rt.session_needs_reset = false;
         rt.last_failed = false;
         rt.needs_resync = false;
         rt.last_disposition = FrameDisposition::Render;
-        frame_loop::RENDER_END_US.store(sys::now_us() as u32, Ordering::Relaxed);
+        frame_loop::RENDER_END_US.store(now_done as u32, Ordering::Relaxed);
     } else {
+        rt.presenter.abort_submit(present_slot, done_fence);
         rt.last_disposition = FrameDisposition::Fallback;
         rt.needs_resync = true;
         targets::clear_ge_shown();

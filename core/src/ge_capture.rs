@@ -363,6 +363,153 @@ impl SealedFrame {
             self.steps[self.step_count as usize - 1].stall = 0;
         }
     }
+
+    /// Collects sorted physical addresses of all present snapshot pages into `out`.
+    pub fn sorted_page_addrs(&self, out: &mut [u32; MAX_PAGES]) -> usize {
+        let mut n = 0usize;
+        for &k in &self.snapshot.keys {
+            if k != EMPTY_KEY && n < MAX_PAGES {
+                out[n] = k;
+                n += 1;
+            }
+        }
+        out[..n].sort_unstable();
+        n
+    }
+
+    /// Computes canonical SHA-256 over the sealed frame's complete input:
+    /// display address, ordered steps, state-sync list/CLUT, and sorted snapshot pages.
+    pub fn canonical_input_sha256(&self) -> [u8; 32] {
+        let mut h = crate::sha256::Sha256::new();
+        h.update(&self.display_address.to_le_bytes());
+        h.update(&self.step_count.to_le_bytes());
+        let sc = (self.step_count as usize).min(MAX_STEPS);
+        for step in &self.steps[..sc] {
+            h.update(&step.kind.to_le_bytes());
+            h.update(&step.pc.to_le_bytes());
+            h.update(&step.stall.to_le_bytes());
+        }
+        let sw = (self.sync_words as usize).min(MAX_SYNC_WORDS);
+        h.update(&(sw as u32).to_le_bytes());
+        for &w in &self.sync_list[..sw] {
+            h.update(&w.to_le_bytes());
+        }
+        let cw = (self.sync_clut_words as usize).min(MAX_SYNC_CLUT_WORDS);
+        h.update(&(cw as u32).to_le_bytes());
+        for &w in &self.sync_clut[..cw] {
+            h.update(&w.to_le_bytes());
+        }
+        let mut keys = [0u32; MAX_PAGES];
+        let n = self.sorted_page_addrs(&mut keys);
+        h.update(&(n as u32).to_le_bytes());
+        for &addr in &keys[..n] {
+            h.update(&addr.to_le_bytes());
+            if let Some(page) = self.snapshot.find_page(addr) {
+                h.update(page);
+            }
+        }
+        h.finalize()
+    }
+
+    /// Walks the sealed frame's display lists in GE execution order and returns
+    /// `(trace_sha256, depth_addr, depth_stride)`.
+    pub fn canonical_trace_sha256(&self) -> ([u8; 32], u32, u32) {
+        struct EvidenceMem<'a> {
+            frame: &'a SealedFrame,
+        }
+        impl PspMemory for EvidenceMem<'_> {
+            fn read_u32(&mut self, addr: u32) -> Option<u32> {
+                let mut buf = [0u8; 4];
+                let ptr = self.frame.read_sync_or_snapshot(physical(addr), 4, &mut buf)?;
+                let mut b = [0u8; 4];
+                unsafe { core::ptr::copy_nonoverlapping(ptr, b.as_mut_ptr(), 4) };
+                Some(u32::from_le_bytes(b))
+            }
+            fn read_u16(&mut self, addr: u32) -> Option<u16> {
+                let mut buf = [0u8; 2];
+                let ptr = self.frame.read_sync_or_snapshot(physical(addr), 2, &mut buf)?;
+                let mut b = [0u8; 2];
+                unsafe { core::ptr::copy_nonoverlapping(ptr, b.as_mut_ptr(), 2) };
+                Some(u16::from_le_bytes(b))
+            }
+            fn read_u8(&mut self, addr: u32) -> Option<u8> {
+                let mut buf = [0u8; 1];
+                let ptr = self.frame.read_sync_or_snapshot(physical(addr), 1, &mut buf)?;
+                Some(unsafe { *ptr })
+            }
+            fn read_words(&mut self, addr: u32, out: &mut [u32]) -> Option<()> {
+                let bytes = out.len().checked_mul(4)?;
+                let mut done = 0usize;
+                let mut cur = physical(addr);
+                while done < bytes {
+                    let page_off = (cur & (PAGE_SIZE as u32 - 1)) as usize;
+                    let take = (PAGE_SIZE - page_off).min(bytes - done);
+                    let mut tmp = [0u8; PAGE_SIZE];
+                    let ptr = self.frame.read_sync_or_snapshot(cur, take, &mut tmp[..take])?;
+                    unsafe { core::ptr::copy_nonoverlapping(ptr, out.as_mut_ptr().cast::<u8>().add(done), take) };
+                    done += take;
+                    cur = cur.wrapping_add(take as u32);
+                }
+                Some(())
+            }
+        }
+        struct HashVisitor {
+            h: crate::sha256::Sha256,
+            zbp: u32,
+            zbw: u32,
+        }
+        impl CommandVisitor for HashVisitor {
+            fn wants(&self, _opcode: u8) -> bool {
+                true
+            }
+            fn visit<M: PspMemory>(&mut self, command: Command, _ge: &GeState, _memory: &mut M) {
+                self.h.update(&command.0.to_le_bytes());
+                let opcode = (command.0 >> 24) as u8;
+                let data = command.0 & 0x00FF_FFFF;
+                if opcode == op::DEPTH_BUFFER_POINTER {
+                    self.zbp = data & 0x001F_FFF0;
+                } else if opcode == op::DEPTH_BUFFER_WIDTH {
+                    self.zbw = data;
+                }
+            }
+        }
+        let mut mem = EvidenceMem { frame: self };
+        let mut ge = GeState::new();
+        let mut vis = HashVisitor { h: crate::sha256::Sha256::new(), zbp: 0, zbw: 0 };
+        let mut active: Option<DisplayList> = None;
+        let mut commands = 0u32;
+        let sw = (self.sync_words as usize).min(MAX_SYNC_WORDS);
+        if sw > 0 {
+            vis.h.update(&0u32.to_le_bytes());
+            vis.h.update(&SYNC_LIST_PC.to_le_bytes());
+            vis.h.update(&0u32.to_le_bytes());
+            let mut list = DisplayList::new(0, SYNC_LIST_PC, 0);
+            let _ = walk(&mut list, &mut ge, &mut mem, &mut vis, MAX_COMMANDS_PER_WALK, &mut commands);
+        }
+        let sc = (self.step_count as usize).min(MAX_STEPS);
+        for (idx, step) in self.steps[..sc].iter().enumerate() {
+            vis.h.update(&(idx as u32).to_le_bytes());
+            vis.h.update(&step.kind.to_le_bytes());
+            vis.h.update(&step.pc.to_le_bytes());
+            vis.h.update(&step.stall.to_le_bytes());
+            if step.kind == STEP_START && step.pc != 0 {
+                let mut list = DisplayList::new(idx as i32, step.pc, step.stall);
+                let res = walk(&mut list, &mut ge, &mut mem, &mut vis, MAX_COMMANDS_PER_WALK, &mut commands);
+                active = if step.stall != 0 && matches!(res, WalkResult::Stalled) { Some(list) } else { None };
+            } else if step.kind == STEP_RESUME {
+                if let Some(ref mut list) = active {
+                    list.set_stall(step.stall);
+                    let res = walk(list, &mut ge, &mut mem, &mut vis, MAX_COMMANDS_PER_WALK, &mut commands);
+                    if step.stall == 0 || !matches!(res, WalkResult::Stalled) {
+                        active = None;
+                    }
+                }
+            }
+        }
+        let depth_addr = VRAM_START | (vis.zbp & 0x001F_FFF0);
+        let depth_stride = vis.zbw & 0x07FC;
+        (vis.h.finalize(), depth_addr, depth_stride)
+    }
 }
 
 /// Source of PSP memory pages during capture harvesting.
@@ -1344,5 +1491,38 @@ mod tests {
         // Single-page read is zero-copy.
         let (_, used_single) = snap.read_range(0x0880_0000, 16, &mut staging).unwrap();
         assert!(!used_single);
+    }
+
+    #[test]
+    fn canonical_evidence_hashes_are_deterministic_and_sensitive() {
+        let mut f = SealedFrame::new();
+        f.display_address = 0x0400_0000;
+        let list_pc = 0x0880_0000u32;
+        let mut page = [0u8; PAGE_SIZE];
+        let words = [
+            cmd(op::DEPTH_BUFFER_POINTER, 0x11_0000),
+            cmd(op::DEPTH_BUFFER_WIDTH, 0x04_0200),
+            cmd(op::FINISH, 0),
+            cmd(op::END, 0),
+        ];
+        for (i, w) in words.iter().enumerate() {
+            page[i * 4..(i + 1) * 4].copy_from_slice(&w.to_le_bytes());
+        }
+        assert!(f.snapshot.insert_page(list_pc, &page));
+        assert!(f.push_step(GeStep { kind: STEP_START, pc: list_pc, stall: 0 }));
+
+        let in1 = f.canonical_input_sha256();
+        let (tr1, daddr, dstride) = f.canonical_trace_sha256();
+        assert_eq!(daddr, 0x0411_0000);
+        assert_eq!(dstride, 512);
+        assert_eq!(in1, f.canonical_input_sha256());
+        assert_eq!(tr1, f.canonical_trace_sha256().0);
+
+        // Mutating a command word changes both input and trace digests.
+        assert!(f.snapshot.patch_words(list_pc, &[cmd(op::DEPTH_BUFFER_POINTER, 0x12_0000)]));
+        assert_ne!(in1, f.canonical_input_sha256());
+        let (tr2, daddr2, _) = f.canonical_trace_sha256();
+        assert_ne!(tr1, tr2);
+        assert_eq!(daddr2, 0x0412_0000);
     }
 }

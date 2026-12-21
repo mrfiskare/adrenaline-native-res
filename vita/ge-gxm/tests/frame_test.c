@@ -5,7 +5,9 @@
 
 static struct GeGxm { int unused; } backend;
 static struct Ge { int unused; } ge;
-static int starts, ends, resets, forgets, reads, runs, result, failed_at, end_result, pixel_result;
+static int starts, ends, async_ends, resets, forgets, reads, presents, runs, result, failed_at, end_result, pixel_result;
+static int async_end_result, present_result;
+static uint32_t mock_fence;
 static int budget_left, pause_left;
 static uint32_t expected_pcs[16];
 static uint32_t expected_stalls[16];
@@ -38,6 +40,21 @@ int ge_gxm_run_memory(GeGxm *g, Ge *front, uint32_t stall, uint32_t budget, GeRe
     return stall != 0 ? 1 : 0;
 }
 int ge_gxm_end(GeGxm *g) { assert(g == &backend); ++ends; return end_result; }
+int ge_gxm_end_async(GeGxm *g, uint32_t *fence_out) {
+    assert(g == &backend);
+    ++async_ends;
+    if (fence_out) *fence_out = ++mock_fence;
+    return async_end_result;
+}
+int ge_gxm_present_surface(GeGxm *g, uint32_t display_address, const void **data, uint32_t *w, uint32_t *h, uint32_t *s) {
+    assert(g == &backend && display_address == 0x04000000 && async_ends == 1);
+    ++presents;
+    *data = image;
+    *w = 960;
+    *h = 544;
+    *s = 1024;
+    return present_result;
+}
 int ge_gxm_pixels(GeGxm *g, unsigned w, unsigned h, const uint32_t **pixels, uint32_t *pitch) {
     assert(g == &backend && w == 960 && h == 544 && ends == 1);
     ++reads;
@@ -47,10 +64,11 @@ int ge_gxm_pixels(GeGxm *g, unsigned w, unsigned h, const uint32_t **pixels, uin
 }
 
 static void reset_counters(void) {
-    starts = ends = resets = forgets = reads = runs = 0;
+    starts = ends = async_ends = resets = forgets = reads = presents = runs = 0;
+    mock_fence = 0;
     run_index = 0;
     budget_left = pause_left = 0;
-    failed_at = result = end_result = pixel_result = 0;
+    failed_at = result = end_result = pixel_result = async_end_result = present_result = 0;
 }
 
 static int submit_legacy(uint32_t count) {
@@ -139,5 +157,39 @@ int main(void) {
     reset_counters();
     assert(nativeres_ge_submit(&backend, &ge, &simple, 129, 0, 0, read_guest, write_guest, (void *)pcs, &pixels, &pitch) == -1);
     assert(!starts && !ends);
+
+    /* Nonblocking direct-presentation submission path */
+    reset_counters();
+    expected_pcs[0] = 0x08800400;
+    expected_stalls[0] = 0;
+    NativeresGeStep direct = {NATIVERES_GE_STEP_START, 0x08800400, 0};
+    const void *surface = NULL;
+    uint32_t w = 0, h = 0, s = 0, fence = 0;
+    assert(!nativeres_ge_submit_present(&backend, &ge, &direct, 1, 0, 0, 0x04000000,
+        read_guest, write_guest, (void *)pcs, &surface, &w, &h, &s, &fence));
+    assert(surface == image && w == 960 && h == 544 && s == 1024 && fence == 1);
+    assert(starts == 1 && async_ends == 1 && ends == 0 && presents == 1 && resets == 0 && forgets == 0);
+
+    /* Direct-presentation failure ends synchronously and resets */
+    reset_counters();
+    expected_pcs[0] = 0x08800400;
+    failed_at = 1;
+    result = -7;
+    surface = image;
+    fence = 99;
+    assert(nativeres_ge_submit_present(&backend, &ge, &direct, 1, 0, 0, 0x04000000,
+        read_guest, write_guest, (void *)pcs, &surface, &w, &h, &s, &fence) == -7);
+    assert(!surface && !fence && ends == 1 && async_ends == 0 && presents == 0 && resets == 1 && forgets == 1);
+
+    /* Direct-presentation surface lookup failure resets */
+    reset_counters();
+    expected_pcs[0] = 0x08800400;
+    expected_stalls[0] = 0;
+    present_result = -25;
+    surface = image;
+    fence = 99;
+    assert(nativeres_ge_submit_present(&backend, &ge, &direct, 1, 0, 0, 0x04000000,
+        read_guest, write_guest, (void *)pcs, &surface, &w, &h, &s, &fence) == -25);
+    assert(!surface && !fence && async_ends == 1 && presents == 1 && resets == 1 && forgets == 1);
     return 0;
 }

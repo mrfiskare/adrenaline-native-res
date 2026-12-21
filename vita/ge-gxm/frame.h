@@ -16,20 +16,31 @@ typedef struct {
 } NativeresGeStep;
 
 /* Submits an ordered sequence of display-list start and stall-resume steps
- * for one sealed frame to ge-gxm.
+ * for one sealed frame to ge-gxm (synchronous readback path).
  *
  * When reset_first is nonzero, drops cached surfaces and resets GE state
  * before beginning the frame. When sync_pc is nonzero, runs that state-sync
  * prefix list to completion (stall=0) before the frame's own steps.
  *
- * The memory map is a private immutable snapshot; neither callback may alias
- * live PSPemu RAM or VRAM. Call between scenes, serialized with other uses of
- * the same context and notification slot. The caller owns Ge, GeGxm and their
- * GPU allocations. Returns 0 with synchronous 960x544 readback valid until
- * the next ge-gxm call; any other result means present Sony's framebuffer. */
+ * Returns 0 with synchronous 960x544 readback valid until the next ge-gxm call;
+ * any other result means present Sony's framebuffer. */
 int nativeres_ge_submit(GeGxm *backend, Ge *ge, const NativeresGeStep *steps, uint32_t count,
     int reset_first, uint32_t sync_pc, GeRead read, GeWrite write, void *memory,
     const uint32_t **pixels, uint32_t *pitch);
+
+/* Submits one sealed frame for direct GPU presentation with nonblocking
+ * fragment notification (no readback pass, no TransferCopy, no CPU wait).
+ *
+ * On return 0, `*surface` points to the GPU-mapped linear A8B8G8R8 surface
+ * backing `display_address` (or the first drawn target), with dimensions
+ * `*width` x `*height` and row pitch `*stride` (pixels), and `*fence_out`
+ * receives the GXM completion fence sequence. Callers must enforce bounded
+ * in-flight depth via ge_gxm_wait_fence/ge_gxm_fence_done on the shared GXM
+ * context so scanout and surface memory remain strictly FIFO-ordered. */
+int nativeres_ge_submit_present(GeGxm *backend, Ge *ge, const NativeresGeStep *steps, uint32_t count,
+    int reset_first, uint32_t sync_pc, uint32_t display_address,
+    GeRead read, GeWrite write, void *memory,
+    const void **surface, uint32_t *width, uint32_t *height, uint32_t *stride, uint32_t *fence_out);
 
 /* Bounded, self-contained replay from GE reset (stall=0 lists only).
  * Delegates to nativeres_ge_submit with reset_first=1 and sync_pc=0. */

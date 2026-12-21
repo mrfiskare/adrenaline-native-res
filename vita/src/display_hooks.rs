@@ -340,7 +340,16 @@ unsafe extern "C" fn begin_scene_hooked(
     profile.start = start;
     profile.rendered = now();
     let next: BeginScene = core::mem::transmute(BEGIN_SCENE.next());
-    next(context, flags, target, valid_region, vertex_sync, fragment_sync, color_surface, depth_stencil)
+    let rc = next(context, flags, target, valid_region, vertex_sync, fragment_sync, color_surface, depth_stencil);
+    #[cfg(feature = "ge-gxm")]
+    if rc >= 0 {
+        gxm::sceGxmSetViewport(context, 480.0, 480.0, 272.0, -272.0, 0.5, 0.5);
+        gxm::sceGxmSetRegionClip(context, gxm::REGION_CLIP_NONE, 0, 0, 0, 0);
+        gxm::sceGxmSetCullMode(context, gxm::CULL_NONE);
+        gxm::sceGxmSetFrontDepthFunc(context, gxm::DEPTH_FUNC_ALWAYS);
+        gxm::sceGxmSetFrontDepthWriteEnable(context, gxm::DEPTH_WRITE_DISABLED);
+    }
+    rc
 }
 
 type DmacMemcpy = unsafe extern "C" fn(*mut c_void, *const c_void, u32) -> i32;

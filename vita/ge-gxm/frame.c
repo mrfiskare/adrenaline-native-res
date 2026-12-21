@@ -25,13 +25,8 @@ static int run_to_target(GeGxm *backend, Ge *ge, uint32_t stall,
     return rc ? rc : -1;
 }
 
-int nativeres_ge_submit(GeGxm *backend, Ge *ge, const NativeresGeStep *steps, uint32_t count,
-    int reset_first, uint32_t sync_pc, GeRead read, GeWrite write, void *memory,
-    const uint32_t **pixels, uint32_t *pitch) {
-    if (!pixels || !pitch) return -1;
-    *pixels = NULL;
-    *pitch = 0;
-    if (!backend || !ge || !steps || !count || count > MAX_SUBMIT_STEPS || !read || !write) return -1;
+static int run_steps(GeGxm *backend, Ge *ge, const NativeresGeStep *steps, uint32_t count,
+    int reset_first, uint32_t sync_pc, GeRead read, GeWrite write, void *memory) {
     if (reset_first) {
         ge_gxm_forget(backend);
         ge_reset(ge);
@@ -59,6 +54,17 @@ int nativeres_ge_submit(GeGxm *backend, Ge *ge, const NativeresGeStep *steps, ui
             rc = -1;
         }
     }
+    return rc;
+}
+
+int nativeres_ge_submit(GeGxm *backend, Ge *ge, const NativeresGeStep *steps, uint32_t count,
+    int reset_first, uint32_t sync_pc, GeRead read, GeWrite write, void *memory,
+    const uint32_t **pixels, uint32_t *pitch) {
+    if (!pixels || !pitch) return -1;
+    *pixels = NULL;
+    *pitch = 0;
+    if (!backend || !ge || !steps || !count || count > MAX_SUBMIT_STEPS || !read || !write) return -1;
+    int rc = run_steps(backend, ge, steps, count, reset_first, sync_pc, read, write, memory);
     int end = ge_gxm_end(backend);
     if (!rc) rc = end;
     if (!rc) {
@@ -69,6 +75,44 @@ int nativeres_ge_submit(GeGxm *backend, Ge *ge, const NativeresGeStep *steps, ui
         if (!rc) {
             *pixels = result;
             *pitch = stride;
+        }
+    }
+    if (rc) {
+        ge_gxm_forget(backend);
+        ge_reset(ge);
+    }
+    return rc;
+}
+
+int nativeres_ge_submit_present(GeGxm *backend, Ge *ge, const NativeresGeStep *steps, uint32_t count,
+    int reset_first, uint32_t sync_pc, uint32_t display_address,
+    GeRead read, GeWrite write, void *memory,
+    const void **surface, uint32_t *width, uint32_t *height, uint32_t *stride, uint32_t *fence_out) {
+    if (!surface || !width || !height || !stride || !fence_out) return -1;
+    *surface = NULL;
+    *width = 0;
+    *height = 0;
+    *stride = 0;
+    *fence_out = 0;
+    if (!backend || !ge || !steps || !count || count > MAX_SUBMIT_STEPS || !read || !write) return -1;
+    int rc = run_steps(backend, ge, steps, count, reset_first, sync_pc, read, write, memory);
+    uint32_t fence = 0;
+    if (!rc) {
+        rc = ge_gxm_end_async(backend, &fence);
+    } else {
+        (void)ge_gxm_end(backend);
+    }
+    if (!rc) {
+        const void *data = NULL;
+        uint32_t w = 0, h = 0, s = 0;
+        rc = ge_gxm_present_surface(backend, display_address, &data, &w, &h, &s);
+        if (!rc && (!data || !w || !h || s < w)) rc = -1;
+        if (!rc) {
+            *surface = data;
+            *width = w;
+            *height = h;
+            *stride = s;
+            *fence_out = fence;
         }
     }
     if (rc) {
