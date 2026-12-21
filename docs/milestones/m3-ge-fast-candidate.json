@@ -1,0 +1,25 @@
+{
+  "milestone": "m3-ge-fast-candidate",
+  "status": "incomplete",
+  "optimization_accepted": false,
+  "renderer_candidate": "fe2b59b1bdef73c90173be3fcf57c084d282712d",
+  "renderer_baseline": "8b519242b07e857184a1a7b8c37dd8d99f52cd84",
+  "ge_fast": "8daf69acd11d72ca9ef85c70ca7a3f2da2902e71",
+  "standalone_vpk_sha256": "ba28865bc6224bbd4c09d8765aed68b188f8804619a08e1c42b8bcbcf89a6956",
+  "host": {"ge_gxm_tests_passed": 77, "ge_gxm_python_tests_passed": 6, "ge_fast_rust_tests_passed": 3, "milestone_python_tests_passed": 7},
+  "vita3k": {"build": 4691, "commit": "8041ef142", "suite_passed": 308, "probes_matched": 105, "probes_total": 107, "known_probe_mismatches": ["pixel-14", "pixel-15"]},
+  "physical_vita": {
+    "suite_passed": 308,
+    "framedump_sample": {"count": 3, "colour_close": 3, "depth_different": 3},
+    "paired_replay": {
+      "warmup": 5,
+      "iterations": 30,
+      "unit": "microseconds",
+      "columns": ["frontend", "cpu_submit", "end_async", "gpu_wait", "total", "sceGxmDraw_calls"],
+      "heavy": {"m2": [44336, 63470, 137, 40485, 104093, 769], "candidate": [26017, 40920, 135, 38807, 79863, 765], "colour_and_depth_match": true},
+      "fps60": {"m2": [12199, 17050, 135, 29482, 46668, 193], "candidate": [7573, 11403, 135, 28287, 39825, 189], "colour_and_depth_match": true}
+    }
+  },
+  "live": null,
+  "blockers": ["Complete and compare the corrected corpus replay", "Complete the live benchmark and same-launch consecutive-frame oracle", "Validate the exact pin before promotion"]
+}

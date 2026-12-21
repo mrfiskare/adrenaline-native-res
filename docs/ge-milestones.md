@@ -265,6 +265,40 @@ CPU-bound `worker_submit_excl_us`** (`39.91 ms` on `heavy`, `10.97 ms` on
 `3–4 µs`. Next milestone (`ge-fast`) should batch per-primitive setup/draws and
 reduce CPU triangle plane setup overhead inside `ge-gxm`.
 
+## M3 — `ge-fast` candidate
+
+**Promotion pending.** See the [candidate record](milestones/m3-ge-fast-candidate.json).
+The candidate retains the M2 lock while validation runs.
+
+The first candidate passed the built-in suite but regressed corpus cases. A
+frontend/backend library swap isolated the defect to the frontend. The GE
+truncates each matrix product, so caching `view × projection` changed the result
+of `(world × view) × projection`. Restoring the product order recovered all four
+isolated cases (one exact, three close colour; four exact depth). A new host test
+exercises the cancellation case where right association loses a term.
+
+Paired standalone physical Vita replay, one saved input per scene, 5 warmup and
+30 timed iterations per run:
+
+| Scene | Frontend only, M2 → candidate | CPU submit, M2 → candidate | Actual GXM draws | Post-submit GPU wait, M2 → candidate |
+| --- | ---: | ---: | ---: | ---: |
+| Heavy | 44.34 → 26.02 ms | 63.47 → 40.92 ms | 769 → 765 | 40.49 → 38.81 ms |
+| FPS60 | 12.20 → 7.57 ms | 17.05 → 11.40 ms | 193 → 189 | 29.48 → 28.29 ms |
+
+Both inputs retained identical colour and depth checksums. Draw counts come
+from a `sceGxmDraw` wrapper. The linear-depth batch variant remains disabled:
+it moved work to the GPU in earlier experiments. Most of the paired CPU gain
+came from the frontend. CPU submission minus the null-backend frontend was
+14.90 ms on Heavy and 3.83 ms on FPS60; this includes more than draw calls and
+is not an exclusive stage measurement. The standalone replay uses a dedicated
+context and sequential fences, so it does not measure live worker time, PSP
+capture overhead, game FPS, or presentation latency.
+
+The corrected renderer passed 308/308 built-in cases on Vita and official
+Vita3K 4691. The emulator matched 105/107 probe CRCs, with the two known M2
+mismatches (`pixel-14`, `pixel-15`). The three physical framedumps were all
+close for colour; depth differed from the PSP reference in all three.
+
 ## Later comparisons
 
 | Milestone | Required comparison |

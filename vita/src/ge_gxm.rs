@@ -191,7 +191,7 @@ struct GeRuntime {
     session_needs_reset: bool,
     last_failed: bool,
     needs_resync: bool,
-    first_frame_logged: bool,
+    diag_frames_seen: u32,
     error_logs: u32,
 }
 
@@ -211,7 +211,7 @@ static RUNTIME: SingleThreaded<GeRuntime> = SingleThreaded::new(GeRuntime {
     session_needs_reset: true,
     last_failed: false,
     needs_resync: true,
-    first_frame_logged: false,
+    diag_frames_seen: 0,
     error_logs: 0,
 });
 
@@ -567,11 +567,17 @@ pub(crate) fn leave_game() {
     rt.last_disposition = FrameDisposition::Fallback;
     rt.session_needs_reset = true;
     rt.needs_resync = true;
-    rt.first_frame_logged = false;
+    rt.diag_frames_seen = 0;
 }
 
 #[inline(never)]
-unsafe fn log_first_frame(backend: *mut c_void, frame: &CapturedFrame, pixels: *const u32, pitch: usize) {
+unsafe fn log_diagnostic_frame(
+    backend: *mut c_void,
+    frame: &CapturedFrame,
+    pixels: *const u32,
+    pitch: usize,
+    finish_log: bool,
+) {
     let mut nonblack = 0u32;
     let mut hash = 0xcbf2_9ce4_8422_2325u64;
     let mut color_sha = nativeres_core::sha256::Sha256::new();
@@ -596,11 +602,12 @@ unsafe fn log_first_frame(backend: *mut c_void, frame: &CapturedFrame, pixels: *
         color_sha.update(&row_rgb);
     }
     user_log::line(format_args!(
-        "OK: ge-gxm first frame #{} rendered 960x544 nonblack={} hash=0x{:016x}",
+        "OK: ge-gxm diagnostic frame #{} rendered 960x544 nonblack={} hash=0x{:016x}",
         frame.frame_number, nonblack, hash
     ));
 
     let input_digest = frame.canonical_input_sha256();
+    let render_input_digest = frame.canonical_render_input_sha256();
     let (trace_digest, depth_addr, depth_stride) = frame.canonical_trace_sha256();
     let color_digest = color_sha.finalize();
 
@@ -629,14 +636,16 @@ unsafe fn log_first_frame(backend: *mut c_void, frame: &CapturedFrame, pixels: *
         nativeres_core::sha256::format_hex(&depth_sha.finalize(), &mut depth_hex_buf);
     }
 
-    let (mut in_hex, mut tr_hex, mut col_hex) = ([0u8; 64], [0u8; 64], [0u8; 64]);
+    let (mut in_hex, mut rin_hex, mut tr_hex, mut col_hex) = ([0u8; 64], [0u8; 64], [0u8; 64], [0u8; 64]);
     nativeres_core::sha256::format_hex(&input_digest, &mut in_hex);
+    nativeres_core::sha256::format_hex(&render_input_digest, &mut rin_hex);
     nativeres_core::sha256::format_hex(&trace_digest, &mut tr_hex);
     nativeres_core::sha256::format_hex(&color_digest, &mut col_hex);
     user_log::line(format_args!(
-        "OK: ge-gxm frame #{} evidence-in input={} trace={}",
+        "OK: ge-gxm frame #{} evidence-in input={} render_input={} trace={}",
         frame.frame_number,
         core::str::from_utf8(&in_hex).unwrap_or("?"),
+        core::str::from_utf8(&rin_hex).unwrap_or("?"),
         core::str::from_utf8(&tr_hex).unwrap_or("?")
     ));
     if depth_ok {
@@ -655,7 +664,9 @@ unsafe fn log_first_frame(backend: *mut c_void, frame: &CapturedFrame, pixels: *
         ));
     }
     user_log::save();
-    user_log::finish();
+    if finish_log {
+        user_log::finish();
+    }
 }
 
 // ------------------------------------------------------------ dedicated worker thread (256 KiB stack)
@@ -777,11 +788,19 @@ unsafe fn worker_submit(
         }
         return WorkResponse { ready: true, rc, surface: null(), width: 0, height: 0, pitch: 0, fence: 0 };
     }
-    if !rt.first_frame_logged {
-        rt.first_frame_logged = true;
-        // Wait ONCE during warmup so the startup pixel/depth check hashes finished GPU surfaces.
-        let _ = ge_gxm_wait_fence(rt.backend, fence);
-        log_first_frame(rt.backend, frame, surface.cast::<u32>(), stride as usize);
+    rt.diag_frames_seen = rt.diag_frames_seen.saturating_add(1);
+    if matches!(rt.diag_frames_seen, 1 | 2 | 10) {
+        // These are submission ordinals, not proof of consecutive PSP frames.
+        // Never hash a partial or unfinished surface as valid oracle evidence.
+        if width == 960 && height == 544 && stride >= width && ge_gxm_wait_fence(rt.backend, fence) == 0 {
+            log_diagnostic_frame(
+                rt.backend,
+                frame,
+                surface.cast::<u32>(),
+                stride as usize,
+                rt.diag_frames_seen == 10,
+            );
+        }
     }
     WorkResponse { ready: true, rc: 0, surface, width, height, pitch: stride, fence }
 }
@@ -979,7 +998,7 @@ pub(crate) fn render() -> bool {
         rt.session_needs_reset = true;
         rt.needs_resync = true;
         rt.last_disposition = FrameDisposition::Fallback;
-        rt.first_frame_logged = false;
+        rt.diag_frames_seen = 0;
         rt.presenter.reset(done_fence);
         targets::clear_ge_shown();
     }

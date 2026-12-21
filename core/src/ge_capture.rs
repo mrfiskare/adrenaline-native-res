@@ -510,6 +510,265 @@ impl SealedFrame {
         let depth_stride = vis.zbw & 0x07FC;
         (vis.h.finalize(), depth_addr, depth_stride)
     }
+
+    /// Diagnostic digest of the memory ranges inferred by the capture walker.
+    /// This can separate unrelated page bytes (e.g. adjacent EBOOT `.bss`) in
+    /// controlled workloads. It does not record the renderer's actual reads or
+    /// state carried between frames; require the full snapshot for replay parity.
+    pub fn canonical_render_input_sha256(&self) -> [u8; 32] {
+        struct EvidenceMem<'a> {
+            frame: &'a SealedFrame,
+        }
+        impl PspMemory for EvidenceMem<'_> {
+            fn read_u32(&mut self, addr: u32) -> Option<u32> {
+                let mut buf = [0u8; 4];
+                let ptr = self.frame.read_sync_or_snapshot(physical(addr), 4, &mut buf)?;
+                let mut b = [0u8; 4];
+                unsafe { core::ptr::copy_nonoverlapping(ptr, b.as_mut_ptr(), 4) };
+                Some(u32::from_le_bytes(b))
+            }
+            fn read_u16(&mut self, addr: u32) -> Option<u16> {
+                let mut buf = [0u8; 2];
+                let ptr = self.frame.read_sync_or_snapshot(physical(addr), 2, &mut buf)?;
+                let mut b = [0u8; 2];
+                unsafe { core::ptr::copy_nonoverlapping(ptr, b.as_mut_ptr(), 2) };
+                Some(u16::from_le_bytes(b))
+            }
+            fn read_u8(&mut self, addr: u32) -> Option<u8> {
+                let mut buf = [0u8; 1];
+                let ptr = self.frame.read_sync_or_snapshot(physical(addr), 1, &mut buf)?;
+                Some(unsafe { *ptr })
+            }
+            fn read_words(&mut self, addr: u32, out: &mut [u32]) -> Option<()> {
+                let bytes = out.len().checked_mul(4)?;
+                let mut done = 0usize;
+                let mut cur = physical(addr);
+                while done < bytes {
+                    let page_off = (cur & (PAGE_SIZE as u32 - 1)) as usize;
+                    let take = (PAGE_SIZE - page_off).min(bytes - done);
+                    let mut tmp = [0u8; PAGE_SIZE];
+                    let ptr = self.frame.read_sync_or_snapshot(cur, take, &mut tmp[..take])?;
+                    unsafe { core::ptr::copy_nonoverlapping(ptr, out.as_mut_ptr().cast::<u8>().add(done), take) };
+                    done += take;
+                    cur = cur.wrapping_add(take as u32);
+                }
+                Some(())
+            }
+        }
+        struct RenderVisitor<'a> {
+            frame: &'a SealedFrame,
+            h: crate::sha256::Sha256,
+            tex_seen: [(u32, u32); 16],
+            tex_seen_len: usize,
+        }
+        impl RenderVisitor<'_> {
+            fn hash_range(&mut self, tag: u8, addr: u32, bytes: u32) {
+                self.h.update(&[tag]);
+                let start = normalize_phys(addr);
+                self.h.update(&start.to_le_bytes());
+                self.h.update(&bytes.to_le_bytes());
+                if bytes == 0 || !is_readable_phys(start) {
+                    self.h.update(&[0u8]);
+                    return;
+                }
+                let mut done = 0u32;
+                let mut cur = start;
+                let mut tmp = [0u8; PAGE_SIZE];
+                while done < bytes {
+                    let page_off = (cur & (PAGE_SIZE as u32 - 1)) as usize;
+                    let take = (PAGE_SIZE - page_off).min((bytes - done) as usize);
+                    if let Some(ptr) = self.frame.read_sync_or_snapshot(cur, take, &mut tmp[..take]) {
+                        self.h.update(&[1u8]);
+                        let slice = unsafe { core::slice::from_raw_parts(ptr, take) };
+                        self.h.update(slice);
+                    } else {
+                        self.h.update(&[0u8]);
+                    }
+                    done += take as u32;
+                    cur = cur.wrapping_add(take as u32);
+                }
+            }
+            fn hash_draw<M: PspMemory>(&mut self, ge: &GeState, count: u32, memory: &mut M) {
+                if count > 0 {
+                    let fmt = ge.vertex_format();
+                    let v_size = ge.vertex_layout().size;
+                    match fmt.index_format() {
+                        IndexFormat::None => {
+                            if let Some(bytes) = count.checked_mul(v_size) {
+                                self.hash_range(b'V', ge.vertex_address, bytes.min(1024 * 1024));
+                            }
+                        }
+                        index_fmt => {
+                            let elem_bytes = match index_fmt {
+                                IndexFormat::U8 => 1u32,
+                                IndexFormat::U16 => 2u32,
+                                IndexFormat::U32 => 4u32,
+                                IndexFormat::None => 0,
+                            };
+                            if let Some(idx_bytes) = count.checked_mul(elem_bytes) {
+                                self.hash_range(b'I', ge.index_address, idx_bytes);
+                            }
+                            if v_size > 0 {
+                                for i in 0..count {
+                                    let idx = match index_fmt {
+                                        IndexFormat::U8 => memory.read_u8(ge.index_address.wrapping_add(i)).map(u32::from),
+                                        IndexFormat::U16 => memory.read_u16(ge.index_address.wrapping_add(i * 2)).map(u32::from),
+                                        IndexFormat::U32 => memory.read_u32(ge.index_address.wrapping_add(i * 4)),
+                                        IndexFormat::None => Some(i),
+                                    };
+                                    if let Some(v) = idx {
+                                        if let Some(off) = v.checked_mul(v_size) {
+                                            self.hash_range(b'v', ge.vertex_address.wrapping_add(off), v_size);
+                                        }
+                                    } else {
+                                        break;
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+                if ge.is_texture_enabled() {
+                    let base = texture::describe_current_texture(ge);
+                    let max_level = ((ge.register(op::TEXTURE_MODE) >> 16) & 7).min(7);
+                    for level in 0..=max_level {
+                        let addr_lo = ge.register(op::TEXTURE_ADDRESS_0 + level as u8);
+                        let addr_hi = ge.register(op::TEXTURE_BUFFER_WIDTH_0 + level as u8);
+                        let size_reg = ge.register(op::TEXTURE_SIZE_0 + level as u8);
+                        let addr = physical((addr_lo & 0x00FF_FFF0) | ((addr_hi & 0x000F_0000) << 8));
+                        if addr != 0 {
+                            let desc = TextureDescriptor {
+                                address: addr,
+                                buffer_width: addr_hi & 0x07FF,
+                                width: 1 << (size_reg & 0xF).min(9),
+                                height: 1 << ((size_reg >> 8) & 0xF).min(9),
+                                ..base
+                            };
+                            let bytes = texture_bytes_for_level(&desc).min(1024 * 1024);
+                            let key = (addr, bytes);
+                            let seen = self.tex_seen[..self.tex_seen_len].contains(&key);
+                            if !seen {
+                                self.hash_range(b'T', addr, bytes);
+                                if self.tex_seen_len < self.tex_seen.len() {
+                                    self.tex_seen[self.tex_seen_len] = key;
+                                    self.tex_seen_len += 1;
+                                }
+                            }
+                        }
+                        if level == 0 && max_level == 0 {
+                            break;
+                        }
+                    }
+                }
+            }
+            fn hash_clut(&mut self, ge: &GeState, data: u32) {
+                let blocks = if data & 127 == 64 { 64 } else { data & 63 };
+                if blocks == 0 {
+                    return;
+                }
+                self.tex_seen_len = 0;
+                self.hash_range(b'C', ge.clut_address(), blocks * 32);
+            }
+            fn hash_transfer(&mut self, ge: &GeState, data: u32) {
+                self.tex_seen_len = 0;
+                let bpp = if data & 1 != 0 { 4u32 } else { 2u32 };
+                let sw = ge.register(op::TRANSFER_SOURCE_WIDTH);
+                let mut sbase = (ge.register(op::TRANSFER_SOURCE) & 0xFF_FFF0) | ((sw & 0xFF_0000) << 8);
+                if sbase & 0x0480_0000 == 0x0480_0000 {
+                    sbase &= !0x0080_0000;
+                }
+                let sstride = match sw & 0x7F8 {
+                    s if s > 0x400 => 0,
+                    s => s,
+                };
+                let spos = ge.register(op::TRANSFER_SOURCE_POSITION);
+                let (sx, sy) = (spos & 0x3FF, (spos >> 10) & 0x3FF);
+                let size = ge.register(op::TRANSFER_SIZE);
+                let width_bytes = ((size & 0x3FF) + 1) * bpp;
+                let height = ((size >> 10) & 0x3FF) + 1;
+                let srow_bytes = sstride * bpp;
+                let start = sbase.wrapping_add((sy * sstride + sx) * bpp);
+                if width_bytes.saturating_mul(height) <= 1024 * 1024 {
+                    for row in 0..height {
+                        self.hash_range(b'X', start.wrapping_add(row.saturating_mul(srow_bytes)), width_bytes);
+                    }
+                }
+            }
+        }
+        impl CommandVisitor for RenderVisitor<'_> {
+            fn wants(&self, _opcode: u8) -> bool {
+                true
+            }
+            fn visit<M: PspMemory>(&mut self, command: Command, ge: &GeState, memory: &mut M) {
+                self.h.update(&command.0.to_le_bytes());
+                match command.opcode() {
+                    op::PRIM => self.hash_draw(ge, command.data() & 0xFFFF, memory),
+                    op::BEZIER | op::SPLINE => {
+                        let u = command.data() & 0xFF;
+                        let v = (command.data() >> 8) & 0xFF;
+                        self.hash_draw(ge, u.saturating_mul(v), memory);
+                    }
+                    op::BOUNDING_BOX => {
+                        let count = command.data() & 0xFFFF;
+                        let v_size = ge.vertex_layout().size;
+                        if count > 0 && v_size > 0 {
+                            self.hash_range(b'B', ge.vertex_address, count.saturating_mul(v_size).min(1024 * 1024));
+                        }
+                    }
+                    op::CLUT_LOAD => self.hash_clut(ge, command.data()),
+                    0xCB => self.tex_seen_len = 0,
+                    op::TRANSFER_START => self.hash_transfer(ge, command.data()),
+                    _ => {}
+                }
+            }
+        }
+
+        let mut h = crate::sha256::Sha256::new();
+        h.update(b"NR-RENDER-INPUT-V1");
+        h.update(&self.display_address.to_le_bytes());
+        h.update(&self.step_count.to_le_bytes());
+        let sc = (self.step_count as usize).min(MAX_STEPS);
+        for step in &self.steps[..sc] {
+            h.update(&step.kind.to_le_bytes());
+            h.update(&step.pc.to_le_bytes());
+            h.update(&step.stall.to_le_bytes());
+        }
+        let sw = (self.sync_words as usize).min(MAX_SYNC_WORDS);
+        h.update(&(sw as u32).to_le_bytes());
+        for &w in &self.sync_list[..sw] {
+            h.update(&w.to_le_bytes());
+        }
+        let cw = (self.sync_clut_words as usize).min(MAX_SYNC_CLUT_WORDS);
+        h.update(&(cw as u32).to_le_bytes());
+        for &w in &self.sync_clut[..cw] {
+            h.update(&w.to_le_bytes());
+        }
+        let mut mem = EvidenceMem { frame: self };
+        let mut ge = GeState::new();
+        let mut vis = RenderVisitor { frame: self, h, tex_seen: [(0, 0); 16], tex_seen_len: 0 };
+        let mut active: Option<DisplayList> = None;
+        let mut commands = 0u32;
+        if sw > 0 {
+            let mut list = DisplayList::new(0, SYNC_LIST_PC, 0);
+            let _ = walk(&mut list, &mut ge, &mut mem, &mut vis, MAX_COMMANDS_PER_WALK, &mut commands);
+        }
+        for (idx, step) in self.steps[..sc].iter().enumerate() {
+            if step.kind == STEP_START && step.pc != 0 {
+                let mut list = DisplayList::new(idx as i32, step.pc, step.stall);
+                let res = walk(&mut list, &mut ge, &mut mem, &mut vis, MAX_COMMANDS_PER_WALK, &mut commands);
+                active = if step.stall != 0 && matches!(res, WalkResult::Stalled) { Some(list) } else { None };
+            } else if step.kind == STEP_RESUME {
+                if let Some(ref mut list) = active {
+                    list.set_stall(step.stall);
+                    let res = walk(list, &mut ge, &mut mem, &mut vis, MAX_COMMANDS_PER_WALK, &mut commands);
+                    if step.stall == 0 || !matches!(res, WalkResult::Stalled) {
+                        active = None;
+                    }
+                }
+            }
+        }
+        vis.h.finalize()
+    }
 }
 
 /// Source of PSP memory pages during capture harvesting.
@@ -1524,5 +1783,81 @@ mod tests {
         let (tr2, daddr2, _) = f.canonical_trace_sha256();
         assert_ne!(tr1, tr2);
         assert_eq!(daddr2, 0x0412_0000);
+    }
+
+    #[test]
+    fn canonical_render_input_ignores_unrelated_page_bytes_and_tracks_assets() {
+        let mut f = SealedFrame::new();
+        f.display_address = 0x0400_0000;
+        let list_pc = 0x0880_0000u32;
+        let vaddr = list_pc + 0x100;
+        let iaddr = list_pc + 0x140;
+        let taddr = list_pc + 0x200;
+        let caddr = list_pc + 0x300;
+        let xaddr = list_pc + 0x380;
+        let mut page = [0u8; PAGE_SIZE];
+        let words = [
+            // Indexed U8, through-mode, COL_8888 | POS_32F (16B/vertex).
+            cmd(op::VERTEX_TYPE, 0x0080_019c | (1 << 11)),
+            cmd(op::BASE, 0x0008_0000),
+            cmd(op::VERTEX_ADDRESS, vaddr & 0x00FF_FFFF),
+            cmd(op::INDEX_ADDRESS, iaddr & 0x00FF_FFFF),
+            cmd(op::TEXTURE_MAP_ENABLE, 1),
+            cmd(op::TEXTURE_MODE, 0),
+            cmd(op::TEXTURE_FORMAT, 3), // RGBA8888
+            cmd(op::TEXTURE_ADDRESS_0, taddr & 0x00FF_FFFF),
+            cmd(op::TEXTURE_BUFFER_WIDTH_0, ((taddr >> 8) & 0x000F_0000) | 8),
+            cmd(op::TEXTURE_SIZE_0, 0x0303), // 8x8
+            cmd(op::CLUT_ADDRESS, caddr & 0x00FF_FFFF),
+            cmd(op::CLUT_ADDRESS_UPPER, (caddr >> 8) & 0x000F_0000),
+            cmd(op::CLUT_LOAD, 1), // 1 block = 32 bytes
+            cmd(op::PRIM, (3 << 16) | 3),
+            cmd(op::TRANSFER_SOURCE, xaddr & 0x00FF_FFFF),
+            cmd(op::TRANSFER_SOURCE_WIDTH, ((xaddr >> 8) & 0x00FF_0000) | 8),
+            cmd(op::TRANSFER_SOURCE_POSITION, 0),
+            cmd(op::TRANSFER_SIZE, (1 << 10) | 3), // 4x2 pixels
+            cmd(op::TRANSFER_START, 1), // 4 bpp
+            cmd(op::FINISH, 0),
+            cmd(op::END, 0),
+        ];
+        for (i, w) in words.iter().enumerate() {
+            page[i * 4..(i + 1) * 4].copy_from_slice(&w.to_le_bytes());
+        }
+        // Index buffer [0, 2, 0] references vertex 0 and 2 (leaves vertex 1 unused).
+        page[0x140] = 0;
+        page[0x141] = 2;
+        page[0x142] = 0;
+        // Put recognizable non-zero bytes in accessed regions.
+        page[0x100] = 0x11; // vertex 0
+        page[0x120] = 0x22; // vertex 2
+        page[0x200] = 0x33; // texture byte
+        page[0x300] = 0x44; // CLUT byte
+        page[0x380] = 0x55; // transfer row 0
+        page[0x3A0] = 0x66; // transfer row 1 (stride 8 * 4B = 32B)
+        assert!(f.snapshot.insert_page(list_pc, &page));
+        assert!(f.push_step(GeStep { kind: STEP_START, pc: list_pc, stall: 0 }));
+
+        let base_raw = f.canonical_input_sha256();
+        let base_ren = f.canonical_render_input_sha256();
+        assert_eq!(base_ren, f.canonical_render_input_sha256());
+
+        // Mutating unrelated .bss byte on the same 1 KiB page changes raw input
+        // but leaves canonical_render_input_sha256 invariant.
+        page[0x3F0] ^= 0xFF;
+        // Also mutating unreferenced vertex 1 leaves render input invariant.
+        page[0x110] ^= 0xAA;
+        f.snapshot.clear();
+        assert!(f.snapshot.insert_page(list_pc, &page));
+        assert_ne!(base_raw, f.canonical_input_sha256());
+        assert_eq!(base_ren, f.canonical_render_input_sha256());
+
+        // Mutating each rendering-relevant asset changes render input.
+        for offset in [0x00usize, 0x100, 0x120, 0x141, 0x200, 0x300, 0x380, 0x3A0] {
+            let mut mutated = page;
+            mutated[offset] ^= 0x01;
+            f.snapshot.clear();
+            assert!(f.snapshot.insert_page(list_pc, &mutated));
+            assert_ne!(base_ren, f.canonical_render_input_sha256(), "offset {offset:#x} must affect render input");
+        }
     }
 }

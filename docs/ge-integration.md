@@ -124,6 +124,14 @@ publish only redacted result summaries and reviewed identities.
   never drop cases to improve timing. The gate checks supplied evidence;
   it does not generate a live command trace or image oracle. Those require
   a faithful capture provider. Do not copy oracle values as observations.
+- Generate the oracle by replaying the **same launch's** sealed input against
+  the reviewed baseline. Match the complete `input` digest between that replay
+  and live output. The optional `render_input` digest helps diagnose cross-launch
+  variation from shared pages; it cannot substitute for the complete input.
+- `gebench-fallback-v1` alternates CPU-drawn and GE-drawn phases every 300 PSP
+  vblanks. Half the measured game-frame count estimates the number of CPU-drawn
+  opportunities. An aggregate cannot classify individual fallbacks, so the raw
+  gate still applies. Match events to the scene phase to prove undercounting.
 - Use `--cadence-only` for diagnosis, with no acceptance claim. Emulator runs
   are functional evidence only; display-setbuf cadence is not panel scanout
   cadence or input-to-photon latency. A first rollout must pass physical-Vita

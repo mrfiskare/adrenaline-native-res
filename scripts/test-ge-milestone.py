@@ -64,6 +64,56 @@ class Gate(unittest.TestCase):
         new['overhead_scenes'] = ['heavy', 'fps60']
         self.assertIn('benchmark overhead scene lists differ', compare(old, new, 0.05)['errors'])
 
+    def test_fallback_opportunity_estimate_does_not_override_raw_gate(self):
+        old, new = run(), run()
+        fb_meta = deepcopy(old['live']['heavy'][0]['meta'])
+        fb_meta['scene'] = 'gebench-fallback-v1'
+        for m in (old, new):
+            m['scenes'] = ['fallback']
+            m['overhead_scenes'] = []
+            m['live'] = {'fallback': [{'result': {'ok': True}, 'meta': deepcopy(fb_meta), 'metrics': {
+                'native.total': 85, 'fallback.total': 881, 'game.total': 1798, 'native.interval_fps': 3.4,
+                'game.interval_fps': 59.94, 'native.p95': 190, 'native.p99': 5160, 'game.p95': 16.7, 'game.p99': 16.7}}]}
+        # Higher native throughput and a total below the estimate cannot prove
+        # that the extra fallbacks actually occurred on CPU-drawn frames.
+        new['live']['fallback'][0]['metrics'].update({'native.total': 712, 'fallback.total': 895, 'native.interval_fps': 28.4, 'native.p95': 33.2, 'native.p99': 36.2})
+        ok = compare(old, new, 0.05)
+        self.assertTrue(any('fallback.total' in e for e in ok['errors']))
+        self.assertEqual(ok['fallback_analysis']['fallback']['raw_before'], 881)
+        self.assertEqual(ok['fallback_analysis']['fallback']['raw_after'], 895)
+        self.assertEqual(ok['fallback_analysis']['fallback']['estimated_cpu_opportunities_after'], 899)
+
+        # Exceeding expected CPU-drawn fallbacks MUST fail.
+        too_many = deepcopy(new)
+        too_many['live']['fallback'][0]['metrics']['fallback.total'] = 900
+        self.assertTrue(any('fallback.total' in e for e in compare(old, too_many, 0.05)['errors']))
+
+        # Higher fallback count without improved native throughput MUST fail.
+        no_gain = deepcopy(new)
+        no_gain['live']['fallback'][0]['metrics'].update({'native.total': 85, 'native.interval_fps': 3.4, 'native.p95': 190, 'native.p99': 5160})
+        self.assertTrue(any('fallback.total' in e for e in compare(old, no_gain, 0.05)['errors']))
+
+    def test_render_input_correctness_field(self):
+        oracle = {'cases': {'heavy:1': {
+            'input': '1' * 64,
+            'render_input': 'a' * 64,
+            'command_trace': 'b' * 64,
+            'color': 'c' * 64,
+            'depth': 'd' * 64,
+        }}}
+        observed = {'artifact': 'test', 'cases': {'heavy:1': {
+            'input': '2' * 64,  # unrelated .bss bytes on shared 1 KiB page differ
+            'render_input': 'a' * 64,
+            'command_trace': 'b' * 64,
+            'color': 'c' * 64,
+            'depth': 'd' * 64,
+        }}}
+        self.assertEqual(correctness(run(), oracle, observed), ['heavy:1: missing or mismatched input evidence'])
+        observed['cases']['heavy:1']['input'] = '1' * 64
+        self.assertEqual(correctness(run(), oracle, observed), [])
+        observed['cases']['heavy:1']['render_input'] = 'f' * 64
+        self.assertTrue(correctness(run(), oracle, observed))
+
 
 if __name__ == '__main__':
     unittest.main()

@@ -136,6 +136,7 @@ def compare(before, after, tolerance):
     if any(run.get('status') != 'measured' for run in (before, after)):
         return {'errors': ['both hardware milestones must be measured'], 'scenes': {}}
     results = {}
+    fallback_analysis = {}
     for scene in before_overhead:
         a, b = (run['overhead'][scene] for run in (before, after))
         clocks = a['psp_clocks'] + b['psp_clocks']
@@ -176,14 +177,28 @@ def compare(before, after, tolerance):
             except KeyError:
                 errors.append(f'{scene}: missing {key}')
                 continue
+            if key == 'fallback.total' and old[0]['meta'].get('scene') == 'gebench-fallback-v1':
+                old_game = med(old, 'game.total')
+                new_game = med(new, 'game.total')
+                fallback_analysis[scene] = {
+                    'raw_before': initial,
+                    'raw_after': final,
+                    'estimated_cpu_opportunities_before': old_game / 2,
+                    'estimated_cpu_opportunities_after': new_game / 2,
+                    'limitation': 'The scene alternates by vblank, not frame number. '
+                                  'Aggregate totals cannot attribute a fallback to a CPU-drawn frame.',
+                }
             lost = final > initial if key == 'fallback.total' else (
                 final < initial if key == 'native.total' else
                 final > initial * (1 + tolerance) if '.p' in key else final < initial * (1 - tolerance))
             if lost or not math.isfinite(initial) or not math.isfinite(final):
                 errors.append(f'{scene}: regressed {key} ({initial:g} → {final:g})')
-    return {'errors': errors, 'scenes': results,
-            'optimization_accepted': False,
-            'limitation': 'Cadence gate only; matching GE command and image/depth evidence is mandatory for acceptance.'}
+    report = {'errors': errors, 'scenes': results,
+              'optimization_accepted': False,
+              'limitation': 'Cadence gate only; matching GE command and image/depth evidence is mandatory for acceptance.'}
+    if fallback_analysis:
+        report['fallback_analysis'] = fallback_analysis
+    return report
 
 
 def correctness(run, oracle, observed):
@@ -197,7 +212,12 @@ def correctness(run, oracle, observed):
     errors = []
     for case, expected in oracle['cases'].items():
         actual = cases[case]
-        for field in ('input', 'command_trace', 'color', 'depth'):
+        # Compare the live frame against a replay of the exact same capture.
+        # A diagnostic projection of the input is not a substitute for it.
+        fields = ('input', 'command_trace', 'color', 'depth')
+        if 'render_input' in expected:
+            fields += ('render_input',)
+        for field in fields:
             value = expected.get(field)
             if not isinstance(value, str) or not re.fullmatch('[0-9a-f]{64}', value) or actual.get(field) != value:
                 errors.append(f'{case}: missing or mismatched {field} evidence')
@@ -248,6 +268,8 @@ def main():
                 report['errors'].extend(correctness(after, load(args.oracle), load(args.evidence)))
             if after.get('build', {}).get('working_tree', True):
                 report['errors'].append('acceptance requires a clean revision build')
+            if after.get('build', {}).get('ge_gxm_candidate'):
+                report['errors'].append('acceptance requires the renderer from ge-gxm.lock')
             report['optimization_accepted'] = not report['errors']
             report.pop('limitation', None)
         print(json.dumps(report, indent=2, allow_nan=False))
