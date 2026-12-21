@@ -45,7 +45,7 @@ def main():
     env.setdefault('VITASDK', '/usr/local/vitasdk')
     env['PATH'] = os.pathsep.join((str(Path.home() / '.cargo/bin'), env['VITASDK'] + '/bin', env['PSPDEV'] + '/bin', env['PATH']))
     env.setdefault('NATIVERES_CARGO_HOME', str(Path.home() / '.cargo'))
-    for key in ('BENCH_MEASURE', 'GE_GXM_CANDIDATE', 'CARGO_TARGET_DIR'):
+    for key in ('BENCH_MEASURE', 'GE_GXM_CANDIDATE', 'GE_ORACLE', 'CARGO_TARGET_DIR'):
         env.pop(key, None)
     if a.ge_gxm_candidate:
         env['GE_GXM_CANDIDATE'] = a.ge_gxm_candidate

@@ -14,4 +14,5 @@ nativeres-vita = { path = "../vita" }
 
 [features]
 ge-gxm = ["nativeres-vita/ge-gxm"]
+ge-oracle = ["ge-gxm", "nativeres-vita/ge-oracle"]
 bench-measure = ["nativeres-vita/bench-measure"]

@@ -19,6 +19,10 @@ NATIVERES_VERSION=$(git -c safe.directory='*' describe --tags --always --dirty 2
 export NATIVERES_VERSION
 
 GE_OBJECT=
+if [ -n "${GE_ORACLE:-}" ] && [ "${GE_GXM:-0}" != 1 ]; then
+  echo 'GE_ORACLE requires GE_GXM=1' >&2
+  exit 1
+fi
 if [ "${GE_GXM:-0}" = 1 ]; then
   python3 scripts/ge-gxm-dependency.py build
   GE_OBJECT=target/ge-gxm/source/build/vita/nativeres-ge-frame.plugin.o
@@ -28,6 +32,7 @@ fi
 # memcpy/memset/memcmp/strlen, since no C library is linked.
 cargo $NIGHTLY build --release -p nativeres-plugin --target $VITA_TARGET \
   ${GE_OBJECT:+--features ge-gxm} \
+  ${GE_ORACLE:+--features ge-oracle} \
   ${BENCH_MEASURE:+--features bench-measure} \
   -Z build-std=core,compiler_builtins -Z build-std-features=compiler-builtins-mem
 

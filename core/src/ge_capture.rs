@@ -381,34 +381,43 @@ impl SealedFrame {
     /// display address, ordered steps, state-sync list/CLUT, and sorted snapshot pages.
     pub fn canonical_input_sha256(&self) -> [u8; 32] {
         let mut h = crate::sha256::Sha256::new();
-        h.update(&self.display_address.to_le_bytes());
-        h.update(&self.step_count.to_le_bytes());
+        let _ = self.write_canonical_input(|bytes| {
+            h.update(bytes);
+            Ok::<_, core::convert::Infallible>(())
+        });
+        h.finalize()
+    }
+
+    /// Stream the exact bytes covered by the raw input digest to a diagnostic sink.
+    pub fn write_canonical_input<E>(&self, mut write: impl FnMut(&[u8]) -> Result<(), E>) -> Result<(), E> {
+        write(&self.display_address.to_le_bytes())?;
+        write(&self.step_count.to_le_bytes())?;
         let sc = (self.step_count as usize).min(MAX_STEPS);
         for step in &self.steps[..sc] {
-            h.update(&step.kind.to_le_bytes());
-            h.update(&step.pc.to_le_bytes());
-            h.update(&step.stall.to_le_bytes());
+            write(&step.kind.to_le_bytes())?;
+            write(&step.pc.to_le_bytes())?;
+            write(&step.stall.to_le_bytes())?;
         }
         let sw = (self.sync_words as usize).min(MAX_SYNC_WORDS);
-        h.update(&(sw as u32).to_le_bytes());
+        write(&(sw as u32).to_le_bytes())?;
         for &w in &self.sync_list[..sw] {
-            h.update(&w.to_le_bytes());
+            write(&w.to_le_bytes())?;
         }
         let cw = (self.sync_clut_words as usize).min(MAX_SYNC_CLUT_WORDS);
-        h.update(&(cw as u32).to_le_bytes());
+        write(&(cw as u32).to_le_bytes())?;
         for &w in &self.sync_clut[..cw] {
-            h.update(&w.to_le_bytes());
+            write(&w.to_le_bytes())?;
         }
         let mut keys = [0u32; MAX_PAGES];
         let n = self.sorted_page_addrs(&mut keys);
-        h.update(&(n as u32).to_le_bytes());
+        write(&(n as u32).to_le_bytes())?;
         for &addr in &keys[..n] {
-            h.update(&addr.to_le_bytes());
+            write(&addr.to_le_bytes())?;
             if let Some(page) = self.snapshot.find_page(addr) {
-                h.update(page);
+                write(page)?;
             }
         }
-        h.finalize()
+        Ok(())
     }
 
     /// Walks the sealed frame's display lists in GE execution order and returns

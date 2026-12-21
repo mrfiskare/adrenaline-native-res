@@ -19,4 +19,5 @@ miniz_oxide = { version = "0.9", default-features = false }
 
 [features]
 ge-gxm = []
+ge-oracle = ["ge-gxm"]
 bench-measure = []

@@ -570,13 +570,39 @@ pub(crate) fn leave_game() {
     rt.diag_frames_seen = 0;
 }
 
+#[cfg(feature = "ge-oracle")]
+unsafe fn export_oracle_input(frame: &CapturedFrame, depth_addr: u32, depth_stride: u32, ordinal: u32) -> bool {
+    const FILES: [&[u8]; 3] = [
+        b"ux0:data/nativeres/ge-oracle-1.bin\0",
+        b"ux0:data/nativeres/ge-oracle-2.bin\0",
+        b"ux0:data/nativeres/ge-oracle-3.bin\0",
+    ];
+    let fd = sys::sceIoOpen(FILES[ordinal as usize - 1].as_ptr(),
+        sys::SCE_O_WRONLY | sys::SCE_O_CREAT | sys::SCE_O_TRUNC, 0o600);
+    if fd < 0 { return false; }
+    let write = |mut bytes: &[u8]| {
+        while !bytes.is_empty() {
+            let n = sys::sceIoWrite(fd, bytes.as_ptr().cast(), bytes.len() as u32);
+            if n <= 0 || n as usize > bytes.len() { return Err(()); }
+            bytes = &bytes[n as usize..];
+        }
+        Ok(())
+    };
+    let result = write(b"F1OR")
+        .and_then(|_| frame.write_canonical_input(write))
+        .and_then(|_| write(&depth_addr.to_le_bytes()))
+        .and_then(|_| write(&depth_stride.to_le_bytes()));
+    let closed = sys::sceIoClose(fd);
+    result.is_ok() && closed == 0
+}
+
 #[inline(never)]
 unsafe fn log_diagnostic_frame(
     backend: *mut c_void,
     frame: &CapturedFrame,
     pixels: *const u32,
     pitch: usize,
-    finish_log: bool,
+    ordinal: u32,
 ) {
     let mut nonblack = 0u32;
     let mut hash = 0xcbf2_9ce4_8422_2325u64;
@@ -609,6 +635,11 @@ unsafe fn log_diagnostic_frame(
     let input_digest = frame.canonical_input_sha256();
     let render_input_digest = frame.canonical_render_input_sha256();
     let (trace_digest, depth_addr, depth_stride) = frame.canonical_trace_sha256();
+    #[cfg(feature = "ge-oracle")]
+    {
+        let saved = export_oracle_input(frame, depth_addr, depth_stride, ordinal);
+        user_log::line(format_args!("ge oracle capture ordinal={} frame={} saved={}", ordinal, frame.frame_number, saved));
+    }
     let color_digest = color_sha.finalize();
 
     let mut dvals: *const u32 = null();
@@ -664,7 +695,7 @@ unsafe fn log_diagnostic_frame(
         ));
     }
     user_log::save();
-    if finish_log {
+    if ordinal == if cfg!(feature = "ge-oracle") { 3 } else { 1 } {
         user_log::finish();
     }
 }
@@ -789,7 +820,7 @@ unsafe fn worker_submit(
         return WorkResponse { ready: true, rc, surface: null(), width: 0, height: 0, pitch: 0, fence: 0 };
     }
     rt.diag_frames_seen = rt.diag_frames_seen.saturating_add(1);
-    if matches!(rt.diag_frames_seen, 1 | 2 | 10) {
+    if rt.diag_frames_seen <= if cfg!(feature = "ge-oracle") { 3 } else { 1 } {
         // These are submission ordinals, not proof of consecutive PSP frames.
         // Never hash a partial or unfinished surface as valid oracle evidence.
         if width == 960 && height == 544 && stride >= width && ge_gxm_wait_fence(rt.backend, fence) == 0 {
@@ -798,7 +829,7 @@ unsafe fn worker_submit(
                 frame,
                 surface.cast::<u32>(),
                 stride as usize,
-                rt.diag_frames_seen == 10,
+                rt.diag_frames_seen,
             );
         }
     }

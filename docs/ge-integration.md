@@ -128,6 +128,13 @@ publish only redacted result summaries and reviewed identities.
   the reviewed baseline. Match the complete `input` digest between that replay
   and live output. The optional `render_input` digest helps diagnose cross-launch
   variation from shared pages; it cannot substitute for the complete input.
+  Build with `GE_GXM=1 GE_ORACLE=1` for the private capture run. It writes the
+  first three successful submissions to `ux0:data/nativeres/ge-oracle-{1,2,3}.bin`
+  and logs both the original frame IDs and write status. Confirm consecutive
+  IDs and replay in order with retained GE/VRAM state; an incomplete or gapped
+  sequence is not oracle evidence. The `F1OR` magic and two trailing depth
+  words are outside the raw `input` hash. These files contain guest memory;
+  keep them private, remove them after collection, and never time this build.
 - `gebench-fallback-v1` alternates CPU-drawn and GE-drawn phases every 300 PSP
   vblanks. Half the measured game-frame count estimates the number of CPU-drawn
   opportunities. An aggregate cannot classify individual fallbacks, so the raw
