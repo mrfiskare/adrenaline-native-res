@@ -199,9 +199,10 @@
     "operator_screenshot_during_session": true
   },
   "blockers": [
-    "Raw fallback gate (median 894.5 to 895.5) despite phase attribution",
-    "Presentation-race fix (async staged present) for the confirmed clipping/flicker anomalies",
+    "Real-game live capture: ge-gxm path renders no native frames for real games (silent fallback classification); first real-game evidence 2026-12-21",
+    "Presentation-race fix (async staged present) for the synthetic-scene clipping/flicker anomalies",
     "Display-pass anomaly detector on the correct draw site",
+    "Raw fallback gate (median 894.5 to 895.5) despite phase attribution",
     "Clean-revision live rerun before any promotion; ge-gxm.lock remains at M2"
   ],
   "anomalies": {
@@ -239,5 +240,17 @@
     ],
     "live_vs_standalone": "frame 1 colour and depth bit-exact (8807ce7e..., 25e80e1f...); all replayed frames complete (16/16 cube centres)",
     "note": "exported inputs are private device captures"
+  },
+  "real_game_live_test": {
+    "date": "2026-12-21",
+    "build": {
+      "suprx_sha256": "f9ac52c3d0cbb5682b2f7b52aa532e927e8ff9ae7113932043a80b502f7fe5af",
+      "renderer": "fe2b59b1bdef73c90173be3fcf57c084d282712d",
+      "fork": "3d9a060"
+    },
+    "operator_report": "no tested game rendered in native resolution, including GoW and NFS which rendered natively under the upstream reference path; in-game performance below stock Adrenaline while showing the PSP-resolution picture only",
+    "log_evidence": "last session: backend ready; first successful submission (PSP frame #3) rendered 960x544 entirely black (nonblack=0); no further diagnostic ordinals and zero ERROR lines, so later frames were silently classified as fallback (CPU-drawn or inadmissible) rather than rendered",
+    "conclusion": "the ge-gxm live pipeline (ge-capture sealing/classification in the fork) does not yet handle real-game display-list patterns; every prior milestone validation used synthetic ge-bench scenes only. This is the dominant remaining gap, ranked above the presentation race",
+    "performance_note": "full-fallback operation still pays per-frame capture and classification cost, matching the operator's worse-than-stock observation"
   }
 }

@@ -351,6 +351,18 @@ Anomaly triage (see the private observations note for the full timeline):
   polls `ge_gxm_fence_done` (capture thread), presenting at most one game
   frame later. Not landed in this milestone; the working tree retains the
   zero-copy path with the defect documented at the call site.
+- **First real-game live test (2026-12-21, operator): no native output in
+  any tested game, including GoW and NFS, which render natively under the
+  upstream reference path; in-game performance below stock while only the
+  PSP-resolution picture was shown.** The private log of the last session
+  shows the backend ready and one successful submission (PSP frame #3)
+  rendered entirely black, then no further submissions and zero ERROR
+  lines: later frames were silently classified as fallback (CPU-drawn or
+  inadmissible). Every earlier milestone validation used synthetic
+  ge-bench scenes only, so real-game capture/classification was never
+  exercised. This is the dominant remaining gap, ranked above the
+  presentation race. Full-fallback operation still pays per-frame capture
+  cost, matching the worse-than-stock performance report.
 - **Fallback median +1 (894.5 to 895.5) - attributed, gate unchanged.**
   Per-5-second windowing of the recorded event timelines shows every
   fallback event inside the scene's CPU-drawn phases (about 296, 295 and
