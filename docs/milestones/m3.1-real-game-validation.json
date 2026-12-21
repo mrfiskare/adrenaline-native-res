@@ -1,0 +1,80 @@
+{
+  "milestone": "m3.1-real-game-validation",
+  "status": "partial-validation",
+  "optimization_accepted": false,
+  "renderer_candidate": "fe2b59b1bdef73c90173be3fcf57c084d282712d",
+  "renderer_pin": "8b519242b07e857184a1a7b8c37dd8d99f52cd84",
+  "tools": {
+    "ge-bench-build-pin": "921721fd59570b0917aaae63671059cff7da173f",
+    "ge-bench-gameplay": "1aae146248108f6224c9a19e41e97da67663863f",
+    "ge-vita-companion": "14c8052fa60bcc899b6525abccca424cb77e8755",
+    "ge-present": "99f8e667c1e45e6cb3fc5bdc9edb8762fcf1e312",
+    "ge-fast": "bb28ad89e1aca784f168834683c8724f0cdcc49f"
+  },
+  "target_builds": {
+    "stock": null,
+    "m0": {
+      "fork": "0ace4bece44b53f8e7cbb6ef4c217b5b562693ac",
+      "off_suprx_sha256": "7808bf5f1507a8931bbd9137c33d458e5dbbdc8ae893734f4807b4e838cb580c",
+      "on_suprx_sha256": "dd22325aa605b535f65642f73694f62cae2571330ebeada7d7105e4db9d03a23"
+    },
+    "m2_pin": {
+      "fork": "7aec2d40ee4e5187df5241138b769b9d9177d334",
+      "off_suprx_sha256": "604c4df1ebeb6af9cf11187e4f664a9c6b6e2e575a9b3fd2fed38f9b77d96f72",
+      "on_suprx_sha256": "f9fe09aa7b61d8ff8eef81283cae3e9cb1750d353f732ab3da63f0ba768ffda2"
+    },
+    "m3_override": {
+      "fork": "7aec2d40ee4e5187df5241138b769b9d9177d334",
+      "off_suprx_sha256": "3ed5c794edae532f49c7fd4a2edcec35a9e5946a5ecc64882c54e1165e66a443",
+      "on_suprx_sha256": "32ecdc0f11185eaae2eb8c7b237ce4888e315796a5ae50653ebb823f703700e9"
+    },
+    "shared_off_and_on_prx_sha256": "3f22f5dc15e5a0ff9ac7b74d58a6a0bfa43c9605ebb4efcffe6f75504f6d87ba",
+    "deployed_for_live_trials": false
+  },
+  "host": {
+    "ge_gxm_tests_passed": 77,
+    "ge_gxm_frontend_integration_passed": true,
+    "ge_bench_software_verification_passed": true,
+    "ge_bench_device_runner_tests_passed": 14,
+    "ge_vita_companion_tests_passed": 35,
+    "ge_present_tests_passed": 12,
+    "ge_fast_tests_passed": 3,
+    "milestone_python_tests_passed": 7
+  },
+  "standalone_vpk_sha256": "ba28865bc6224bbd4c09d8765aed68b188f8804619a08e1c42b8bcbcf89a6956",
+  "standalone_eboot_sha256": "904a99c86d3e6c3c23b424517ffae494f580645379550ee175592b8fac0c2e36",
+  "vita3k": {
+    "build": 4691,
+    "commit": "8041ef142",
+    "suite_passed": 308,
+    "shutdown_clean": false,
+    "probes_rerun": false,
+    "corpus_rerun": false
+  },
+  "physical_vita": {
+    "companion_version": "1.12",
+    "suite_passed": 308,
+    "first_attempt": "timeout; partial log retained",
+    "retry": "completed and test app removed",
+    "live_synthetic_rerun": "not-run",
+    "commercial_calibration": "not-run",
+    "commercial_successful_repetitions_by_configuration": {
+      "chains_of_olympus": { "stock": 0, "m0": 0, "m2": 0, "m3": 0 },
+      "underground_rivals": { "stock": 0, "m0": 0, "m2": 0, "m3": 0 }
+    }
+  },
+  "fallback_gate_reanalysis": {
+    "source": "retained M2 and M3 physical-Vita recordings; no new timing data",
+    "m2_raw": [896, 893],
+    "m3_raw": [895, 896],
+    "m2_median": 894.5,
+    "m3_median": 895.5,
+    "passed": false
+  },
+  "blockers": [
+    "Synthetic session recovery would overwrite independent PSP plugin-list changes",
+    "Installed commercial bubbles not in the host allowlist; no visual or calibrated phase observer",
+    "No independent stock cadence observer or clock alignment of GB1 to gameplay phases",
+    "Historical real-game admission/classification failure and live presentation hazard still unresolved"
+  ]
+}

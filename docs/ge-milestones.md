@@ -372,6 +372,80 @@ Anomaly triage (see the private observations note for the full timeline):
   behaviour. Raw measurements are preserved and the raw gate still fails;
   promotion stays deferred accordingly.
 
+## M3.1 — commercial gameplay benchmark foundation
+
+**Promotion deferred.** The [`M3.1` record](milestones/m3.1-real-game-validation.json)
+identifies the clean target builds and the standalone reruns. `ge-gxm.lock` remains
+at `8b51924`. No regression threshold, renderer or presentation implementation changed.
+
+### Host and target builds
+
+- `ge-bench` adds checkpointed playbooks for both commercial titles. It records
+  monotonic event brackets, uses Vita-side timed button/stick release, and can
+  retrieve and import fresh GB1 logs without treating them as phase-synchronized.
+  The ge-bench software verification and its 14 device-runner tests passed;
+  ge-vita-companion passed 35 host tests.
+- Clean recorder-off/on Vita and PSP artifacts built for M0, the current fork
+  with the M2 renderer pin, and the same fork with the exact M3 renderer override.
+  All artifact hashes matched their manifests. The M0 artifacts matched the
+  historical M0 hashes. This verifies build identities, not deployed game identities.
+- Candidate host tests: ge-gxm **77/77** plus the frontend integration test;
+  ge-present **12/12**, ge-fast **3/3**, milestone Python tests **7/7**.
+
+### Vita3K and physical Vita
+
+- **Vita3K 4691 (`8041ef142`):** standalone M3 **308/308** cases passed across both
+  supported scales; app presented, emulator exited abnormally during shutdown.
+  No new PSP probe or framedump corpus run. Historical M3 evidence remains
+  105/107 probes, 1,166 unchanged verdict pairs, 954 combined passes, zero lost jobs.
+- **Physical Vita:** standalone M3 **308/308** after one retry with a longer
+  timeout (306 seconds on the completed attempt; `DONE rc=0 cleanup=0`). The
+  harness uninstalled its standalone test app. This did not exercise Adrenaline.
+- Read-only inspection verified both bubble IDs from installed `param.sfo`
+  metadata. Neither was on the local launch allowlist. VitaCompanion 1.12 has
+  no screen or foreground-app query, and no existing Vita video feed was
+  available. Its controller commands were inspected and exercised against
+  fake services, but input delivery through Adrenaline was not verified.
+- The existing synthetic-session journal matched a managed taiHEN block, but
+  its PSP plugin-list backup preceded two additional NativeRes entries found on
+  the device. Stock calibration and live deployment were not run: restoring
+  that backup wholesale would remove independent configuration changes. The
+  existing plugin configuration and both games' files and saves were left intact.
+
+### Commercial-game comparisons (primary ten-second windows)
+
+| Configuration | God of War: Chains of Olympus — movement | Need for Speed: Underground Rivals — acceleration |
+|---|---|---|
+| A. Stock Adrenaline | Not run (0/3) | Not run (0/3) |
+| B. Original NativeRes (M0) | Not run (0/3) | Not run (0/3) |
+| C. Fork, M2 renderer | Not run (0/3) | Not run (0/3) |
+| D. Fork, M3 renderer | Not run (0/3) | Not run (0/3) |
+
+No new FPS, frametime, phase, loading or visual correctness claims follow from
+these trials. In particular, a 960×544 display buffer can contain a scaled PSP
+picture. The playbook report separates setbuf native, repeated and fallback
+pictures when a valid GB1 recording exists; current GB1 data does not timestamp
+playbook phases or prove source resolution. Require both native presentation
+evidence and separate visual/trace checks at matched gameplay phases.
+
+### Fallback gate and next project
+
+Offline gate rerun from retained physical logs: M2 raw fallback counts
+`896, 893`; M3 `895, 896`; medians **894.5 → 895.5**, still a failure.
+This reruns the gate, not hardware acquisition. The M3 attribution places
+those logged events in CPU-drawn phases, consistent with window alignment;
+it does not clear the raw count gate or measure the separate presentation
+ownership hazard. No async staging or fence-poll timing was acquired in M3.1.
+
+First establish a reversible clean PSP profile and a visual checkpoint
+observer. Then diagnose live **ge-capture admission/classification** on both
+games, based on the historical black submission followed by fallback-only
+behavior. Rank live **ge-present ownership/fencing** next for the already
+documented synthetic corruption. After both are working, measure capture
+copies, texture decode/upload, geometry/submission, GPU time and feedback or
+target switches before choosing a performance optimization. The commercial
+costs are currently unranked; there is no evidence to prioritize ge-cache.
+
 ## Later comparisons
 
 | Milestone | Required comparison |
