@@ -49,6 +49,7 @@ pub mod dump;
 pub mod early_frame;
 pub mod early_palettes;
 pub mod event_ring;
+pub mod fallback_reasons;
 pub mod feedback;
 pub mod fog_proof;
 pub mod frame;

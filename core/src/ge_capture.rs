@@ -15,6 +15,7 @@ use crate::event_ring::{
     EVENT_CALLED_LIST, EVENT_FRAMEBUFFER_FLIP, EVENT_GE_RESTORE_CONTEXT, EVENT_GE_SAVE_CONTEXT, EVENT_GE_STATE,
     EVENT_LIST_ENQUEUE, EVENT_LIST_ENQUEUE_HEAD, EVENT_STALL_UPDATE, GE_STATE_WORDS,
 };
+use crate::fallback_reasons::Reason;
 use crate::frame::TextureDescriptor;
 use crate::ge_state::GeState;
 use crate::memory::{physical, PspMemory, RAM_END, RAM_START, VRAM_END, VRAM_START};
@@ -266,6 +267,8 @@ pub struct SealedFrame {
     pub frame_number: u32,
     pub display_address: u32,
     pub disposition: FrameDisposition,
+    /// Why the frame isn't rendered: `fallback_reasons::Reason` bits, 0 if it is.
+    pub rejected: u32,
     pub session_reset: bool,
     pub needs_state_sync: bool,
     pub steps: [GeStep; MAX_STEPS],
@@ -287,6 +290,7 @@ impl SealedFrame {
             frame_number: 0,
             display_address: 0,
             disposition: FrameDisposition::Fallback,
+            rejected: 0,
             session_reset: false,
             needs_state_sync: false,
             steps: [GeStep::EMPTY; MAX_STEPS],
@@ -307,6 +311,7 @@ impl SealedFrame {
         self.frame_number = 0;
         self.display_address = 0;
         self.disposition = FrameDisposition::Fallback;
+        self.rejected = 0;
         self.session_reset = false;
         self.needs_state_sync = false;
         self.step_count = 0;
@@ -317,6 +322,12 @@ impl SealedFrame {
         self.trace_hash = FNV_OFFSET;
         self.first_draw_fb = 0;
         self.snapshot.clear();
+    }
+
+    /// Leaves the frame to Sony's picture, for `reason` too.
+    pub fn reject(&mut self, reason: Reason) {
+        self.rejected |= reason.bit();
+        self.disposition = FrameDisposition::Fallback;
     }
 
     /// Reads bytes for `ge-gxm`'s `GeRead` callback, serving the synthetic state-sync
@@ -1273,7 +1284,8 @@ pub struct GeCapture {
     frames_completed: u32,
     session_reset_pending: bool,
     needs_state_sync: bool,
-    frame_valid: bool,
+    /// `Reason` bits found while the frame was walked.
+    rejected: u32,
     sync_timed_out: bool,
     draw_count: u32,
     first_draw_fb: u32,
@@ -1301,7 +1313,7 @@ impl GeCapture {
             frames_completed: 0,
             session_reset_pending: true,
             needs_state_sync: false,
-            frame_valid: true,
+            rejected: 0,
             sync_timed_out: false,
             draw_count: 0,
             first_draw_fb: 0,
@@ -1328,7 +1340,7 @@ impl GeCapture {
     }
 
     fn reset_frame_counters(&mut self) {
-        self.frame_valid = true;
+        self.rejected = 0;
         self.sync_timed_out = false;
         self.draw_count = 0;
         self.first_draw_fb = 0;
@@ -1369,7 +1381,7 @@ impl GeCapture {
                     return false;
                 }
                 if context != 0 {
-                    self.frame_valid = false;
+                    self.rejected |= Reason::ListContext.bit();
                 }
                 let at_head = event_type == EVENT_LIST_ENQUEUE_HEAD;
                 if self.enqueue(list_addr, stall, id, context, at_head) && self.queue[0].id == id {
@@ -1405,12 +1417,12 @@ impl GeCapture {
                     self.called_count += 1;
                 }
                 if !frame.snapshot.patch_words(patch.address, &patch.words) {
-                    self.frame_valid = false;
+                    self.rejected |= Reason::CalledList.bit();
                 }
                 false
             }
             EVENT_GE_SAVE_CONTEXT | EVENT_GE_RESTORE_CONTEXT => {
-                self.frame_valid = false;
+                self.rejected |= Reason::SavedContext.bit();
                 false
             }
             EVENT_GE_STATE => {
@@ -1499,7 +1511,7 @@ impl GeCapture {
                 WalkResult::Stalled => break,
                 WalkResult::Finished => {
                     if read_failed {
-                        self.frame_valid = false;
+                        self.rejected |= Reason::ReadFailed.bit();
                     }
                     frame.finish_last_step();
                     self.pop_front();
@@ -1552,17 +1564,27 @@ impl GeCapture {
         frame.first_draw_fb = self.first_draw_fb;
 
         let in_vram = (VRAM_START..VRAM_END).contains(&display_addr);
-        let renderable = self.frame_valid
-            && !self.sync_timed_out
-            && !self.step_overflow
-            && !frame.snapshot.overflowed()
-            && self.bad_addresses == 0
-            && self.endless_lists == 0
-            && self.dropped_events == 0
-            && in_vram
-            && self.draw_count > 0
-            && self.first_draw_fb == display_addr
-            && frame.step_count > 0;
+        let drew = self.draw_count > 0;
+        let mut rejected = self.rejected;
+        for (reason, applies) in [
+            (Reason::SyncTimeout, self.sync_timed_out),
+            (Reason::TooManySteps, self.step_overflow),
+            (Reason::SnapshotFull, frame.snapshot.overflowed()),
+            (Reason::BadAddress, self.bad_addresses != 0),
+            (Reason::EndlessList, self.endless_lists != 0),
+            (Reason::EventsLost, self.dropped_events != 0),
+            (Reason::ShownOutsideVram, !in_vram),
+            (Reason::NoDraws, !drew && self.queue_len == 0),
+            (Reason::ListWaiting, !drew && self.queue_len > 0),
+            (Reason::OtherTarget, drew && self.first_draw_fb != display_addr),
+            (Reason::NoSteps, drew && frame.step_count == 0),
+        ] {
+            if applies {
+                rejected |= reason.bit();
+            }
+        }
+        let renderable = rejected == 0;
+        frame.rejected = rejected;
         frame.disposition = if renderable { FrameDisposition::Render } else { FrameDisposition::Fallback };
 
         if self.session_reset_pending && renderable {
@@ -1661,6 +1683,7 @@ mod tests {
         frame.clear();
         assert!(cap.handle_ring_event(EVENT_FRAMEBUFFER_FLIP, [fb, 512, 3, 1], &mut frame, &mut src));
         assert_eq!(frame.disposition, FrameDisposition::Fallback);
+        assert_eq!(frame.rejected, Reason::NoDraws.bit());
         assert_eq!(frame.draw_count, 0);
     }
 
@@ -1716,6 +1739,34 @@ mod tests {
         cap.handle_ring_event(EVENT_LIST_ENQUEUE, [list_pc, 0, 2, 0x0880_3000], &mut frame, &mut src);
         assert!(cap.handle_ring_event(EVENT_FRAMEBUFFER_FLIP, [fb, 512, 3, 1], &mut frame, &mut src));
         assert_eq!(frame.disposition, FrameDisposition::Fallback);
+        assert_ne!(frame.rejected & Reason::ListContext.bit(), 0);
+    }
+
+    #[test]
+    fn a_rejected_frame_says_why() {
+        let (list_pc, fb, other) = (0x0880_0000u32, 0x0400_0000u32, 0x0411_0000u32);
+        let mut src = MemSource::new();
+        let mut cap = GeCapture::new();
+        let mut frame = SealedFrame::new();
+
+        // Drawn into another buffer than the one shown.
+        src.write_words(list_pc, &make_frame_list(other, 0x0880_1000));
+        cap.handle_ring_event(EVENT_LIST_ENQUEUE, [list_pc, 0, 1, 0], &mut frame, &mut src);
+        assert!(cap.handle_ring_event(EVENT_FRAMEBUFFER_FLIP, [fb, 512, 3, 1], &mut frame, &mut src));
+        assert_eq!(frame.rejected, Reason::OtherTarget.bit());
+
+        // The list stops at its stall before any draw, and is still queued.
+        frame.clear();
+        cap.handle_ring_event(EVENT_LIST_ENQUEUE, [list_pc, list_pc + 8, 2, 0], &mut frame, &mut src);
+        assert!(cap.handle_ring_event(EVENT_FRAMEBUFFER_FLIP, [fb, 512, 3, 1], &mut frame, &mut src));
+        assert_eq!(frame.rejected, Reason::ListWaiting.bit());
+
+        // A frame the caller rejects itself.
+        frame.clear();
+        assert_eq!(frame.rejected, 0);
+        frame.disposition = FrameDisposition::Render;
+        frame.reject(Reason::SyncTimeout);
+        assert_eq!((frame.disposition, frame.rejected), (FrameDisposition::Fallback, Reason::SyncTimeout.bit()));
     }
 
     #[test]

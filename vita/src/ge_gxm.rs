@@ -10,6 +10,7 @@ use core::ptr::{addr_of, addr_of_mut, null, null_mut, read_volatile, write_volat
 use core::sync::atomic::{AtomicBool, AtomicPtr, AtomicU32, AtomicU64, Ordering};
 
 use nativeres_core::event_ring::{self, Next, RawEvent, Ring, RingHeader, RingReader, RingSource};
+use nativeres_core::fallback_reasons::{FallbackTally, Reason};
 use nativeres_core::ge_capture::{
     self, FrameDisposition, GeCapture, HarvestSource, SealedFrame as CapturedFrame, PAGE_SIZE, SYNC_LIST_PC,
 };
@@ -172,6 +173,35 @@ static FRAMES_READY: AtomicBool = AtomicBool::new(false);
 static PRODUCER: SingleThreaded<Producer> = SingleThreaded::new(TripleBuffer::sides().0);
 static CONSUMER: SingleThreaded<Consumer> = SingleThreaded::new(TripleBuffer::sides().1);
 static SESSION_GENERATION: AtomicU32 = AtomicU32::new(0);
+
+/// What became of the session's accepted frames, for the capture thread's
+/// report: the user log takes no ERROR line once a first frame was drawn.
+struct SubmitCounts {
+    drawn: AtomicU32,
+    failed: AtomicU32,
+    not_shown: AtomicU32,
+    /// The last failure: `ge_gxm`'s code, the GE fault, the address missed.
+    last_rc: AtomicU32,
+    last_fault: AtomicU32,
+    last_miss: AtomicU32,
+}
+
+static SUBMITS: SubmitCounts = SubmitCounts {
+    drawn: AtomicU32::new(0),
+    failed: AtomicU32::new(0),
+    not_shown: AtomicU32::new(0),
+    last_rc: AtomicU32::new(0),
+    last_fault: AtomicU32::new(0),
+    last_miss: AtomicU32::new(0),
+};
+
+impl SubmitCounts {
+    fn reset(&self) {
+        for count in [&self.drawn, &self.failed, &self.not_shown, &self.last_rc, &self.last_fault, &self.last_miss] {
+            count.store(0, Ordering::Relaxed);
+        }
+    }
+}
 
 // ------------------------------------------------------------ display-thread runtime
 
@@ -805,6 +835,9 @@ unsafe fn worker_submit(
         &mut fence,
     );
     if rc != 0 {
+        SUBMITS.last_rc.store(rc as u32, Ordering::Relaxed);
+        SUBMITS.last_fault.store(ge_fault(rt.ge) as u32, Ordering::Relaxed);
+        SUBMITS.last_miss.store(view.miss_addr, Ordering::Relaxed);
         if rt.error_logs < 5 {
             rt.error_logs += 1;
             let (fault, stage) = (ge_fault(rt.ge), ge_stage(rt.ge));
@@ -1147,6 +1180,7 @@ pub(crate) fn render() -> bool {
         return false;
     };
     if resp.rc != 0 {
+        SUBMITS.failed.fetch_add(1, Ordering::Relaxed);
         rt.presenter.abort_submit(present_slot, done_fence);
         rt.last_failed = true;
         rt.needs_resync = true;
@@ -1164,6 +1198,7 @@ pub(crate) fn render() -> bool {
     let now_done = sys::now_us();
     done_fence = unsafe { ge_gxm_fence_done(rt.backend) };
     if shown {
+        SUBMITS.drawn.fetch_add(1, Ordering::Relaxed);
         let cap_age = (now_done as u32).wrapping_sub(FRAME_BUFFER.published_us(slot)) as u64;
         let cap_us = now_done.saturating_sub(cap_age);
         rt.presenter.commit_presented(present_slot, frame.frame_number, resp.fence, now_done, cap_us, done_fence);
@@ -1174,6 +1209,7 @@ pub(crate) fn render() -> bool {
         rt.last_disposition = FrameDisposition::Render;
         frame_loop::RENDER_END_US.store(now_done as u32, Ordering::Relaxed);
     } else {
+        SUBMITS.not_shown.fetch_add(1, Ordering::Relaxed);
         rt.presenter.abort_submit(present_slot, done_fence);
         rt.last_disposition = FrameDisposition::Fallback;
         rt.needs_resync = true;
@@ -1349,6 +1385,7 @@ unsafe extern "C" fn capture_thread(_args: u32, _argp: *mut c_void) -> i32 {
     let mut capturing = false;
     let mut timeouts_at_start = 0u32;
     let mut dropped_this_frame = 0u32;
+    let mut tally = FallbackTally::new();
     let mut frame_cpu_us = 0u64;
     let mut last_run_us = crate::threads::run_us();
 
@@ -1378,6 +1415,8 @@ unsafe extern "C" fn capture_thread(_args: u32, _argp: *mut c_void) -> i32 {
             user_log::save();
             reader.restart();
             capture.reset_session();
+            tally = FallbackTally::new();
+            SUBMITS.reset();
             vram.reset();
             ring.request_ge_state();
             SESSION_GENERATION.fetch_add(1, Ordering::Release);
@@ -1425,7 +1464,19 @@ unsafe extern "C" fn capture_thread(_args: u32, _argp: *mut c_void) -> i32 {
                 continue;
             }
             if ring.sync_timeouts() != timeouts_at_start {
-                frame.disposition = FrameDisposition::Fallback;
+                frame.reject(Reason::SyncTimeout);
+            }
+            if tally.note(frame.rejected) {
+                user_log::report(format_args!("OK: ge-gxm capture {}", tally));
+                user_log::report(format_args!(
+                    "OK: ge-gxm renderer drawn={} failed={} not_shown={} last_failure: rc={} fault=0x{:08x} miss=0x{:08x}",
+                    SUBMITS.drawn.load(Ordering::Relaxed),
+                    SUBMITS.failed.load(Ordering::Relaxed),
+                    SUBMITS.not_shown.load(Ordering::Relaxed),
+                    SUBMITS.last_rc.load(Ordering::Relaxed) as i32,
+                    SUBMITS.last_fault.load(Ordering::Relaxed),
+                    SUBMITS.last_miss.load(Ordering::Relaxed)
+                ));
             }
             let now = sys::now_us();
             let run_now = crate::threads::run_us();
