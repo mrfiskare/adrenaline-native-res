@@ -337,6 +337,12 @@ impl DisplayList {
         self.stall = if stall == 0 { None } else { Some(physical(stall)) };
     }
 
+    /// Outside every CALL and with no OFFSET: a new list started at `pc`
+    /// runs on as this one would.
+    pub fn restarts_at_pc(&self) -> bool {
+        self.stack_len == 0 && self.offset == 0
+    }
+
     /// sceGeContinue: a paused list runs on (true if it was paused).
     pub fn resume(&mut self) -> bool {
         core::mem::replace(&mut self.paused, false)

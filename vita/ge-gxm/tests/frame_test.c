@@ -8,7 +8,7 @@ static struct Ge { int unused; } ge;
 static int starts, ends, async_ends, resets, forgets, reads, presents, runs, result, failed_at, end_result, pixel_result;
 static int async_end_result, present_result;
 static uint32_t mock_fence;
-static int budget_left, pause_left;
+static int budget_left, pause_left, dropped;
 static uint32_t expected_pcs[16];
 static uint32_t expected_stalls[16];
 static uint32_t run_index;
@@ -39,6 +39,11 @@ int ge_gxm_run_memory(GeGxm *g, Ge *front, uint32_t stall, uint32_t budget, GeRe
     ++run_index;
     return stall != 0 ? 1 : 0;
 }
+int ge_run(Ge *g, uint32_t stall, uint32_t budget, GeRead read, GeDraw draw, void *user) {
+    assert(g == &ge && !stall && budget && read && draw && !read(user, 0x08800000, 4));
+    ++dropped;
+    return -3;
+}
 int ge_gxm_end(GeGxm *g) { assert(g == &backend); ++ends; return end_result; }
 int ge_gxm_end_async(GeGxm *g, uint32_t *fence_out) {
     assert(g == &backend);
@@ -67,7 +72,7 @@ static void reset_counters(void) {
     starts = ends = async_ends = resets = forgets = reads = presents = runs = 0;
     mock_fence = 0;
     run_index = 0;
-    budget_left = pause_left = 0;
+    budget_left = pause_left = dropped = 0;
     failed_at = result = end_result = pixel_result = async_end_result = present_result = 0;
 }
 
@@ -131,6 +136,14 @@ int main(void) {
     };
     assert(!nativeres_ge_submit(&backend, &ge, stalled, 2, 1, 0x0BFFE000, read_guest, write_guest, (void *)pcs, &pixels, &pitch));
     assert(resets == 1 && forgets == 1 && starts == 2 && run_index == 3 && runs == 6 && ends == 1 && reads == 1);
+    assert(!dropped);
+
+    /* A frame that ends inside a list drops the rest, so the next can start */
+    reset_counters();
+    expected_pcs[0] = 0x08800200;
+    expected_stalls[0] = 0x08800220;
+    assert(!nativeres_ge_submit(&backend, &ge, stalled, 1, 0, 0, read_guest, write_guest, (void *)pcs, &pixels, &pitch));
+    assert(dropped == 1 && resets == 0 && forgets == 0 && ends == 1 && reads == 1);
 
     /* STEP_START with non-zero stall finishing early (rc==0), followed by trailing STEP_RESUME */
     reset_counters();

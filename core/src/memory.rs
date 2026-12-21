@@ -66,6 +66,10 @@ pub trait PspMemory {
         Some(())
     }
 
+    /// The 1 KiB page at `address` is needed as it is now, by someone who
+    /// reads it later (`ge_capture`'s snapshot). Other memory has nothing to do.
+    fn hold_page(&mut self, _address: u32) {}
+
     /// The `count` aligned words at `address` without copying them, if this
     /// memory can lend them (the block cache can when they lie in one
     /// block). `None` doesn't mean unreadable: use `read_words` then.

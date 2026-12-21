@@ -1231,6 +1231,10 @@ impl SharedRing {
         unsafe { read_volatile(addr_of!((*self.0).header.sync_timeouts)) }
     }
 
+    fn write_count(&self) -> u32 {
+        unsafe { read_volatile(addr_of!((*self.0).header.write_count)) }
+    }
+
     fn set_handled(&self, count: u32) {
         unsafe { write_volatile(addr_of!((*self.0).header.vita_handled) as *mut u32, count) };
     }
@@ -1294,6 +1298,8 @@ unsafe fn publish_vram_requests(vram: &mut VramRequests, mid_frame: bool) -> boo
 struct LiveSource<'a> {
     vram: &'a mut VramRequests,
     ring: &'a SharedRing,
+    /// The event being handled (`RingReader::consumed`).
+    event: u32,
     timeouts: u32,
     sync_wanted: bool,
     first_wait_us: u64,
@@ -1333,6 +1339,28 @@ impl HarvestSource for LiveSource<'_> {
         }
         unsafe { platform::psp_copy(out.as_mut_ptr(), src, PAGE_SIZE as u32) };
         true
+    }
+
+    fn read_line(&mut self, line_addr: u32, out: &mut [u8; 64]) -> bool {
+        // No wait for VRAM here: the page was read before.
+        let in_vram = (VRAM_START..VRAM_START + VRAM_SIZE).contains(&line_addr);
+        if in_vram && !self.vram.block_ready(line_addr) {
+            return false;
+        }
+        let src = platform::psp_memory(line_addr, 64);
+        if src.is_null() {
+            return false;
+        }
+        unsafe { platform::psp_copy(out.as_mut_ptr(), src, 64) };
+        true
+    }
+
+    fn event_number(&self) -> u32 {
+        self.event
+    }
+
+    fn events_written(&self) -> u32 {
+        self.ring.write_count()
     }
 
     fn note_vram_read(&mut self, addr: u32, len: u32) {
@@ -1453,6 +1481,7 @@ unsafe extern "C" fn capture_thread(_args: u32, _argp: *mut c_void) -> i32 {
             let mut source = LiveSource {
                 vram,
                 ring: &ring,
+                event: reader.consumed(),
                 timeouts: timeouts_at_start,
                 sync_wanted,
                 first_wait_us: 0,

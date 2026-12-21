@@ -43,7 +43,11 @@ pub const SYNC_LIST_PC: u32 = 0x0BFF_E000;
 /// Synthetic PSP RAM address serving the state-restore CLUT words.
 pub const SYNC_CLUT_ADDR: u32 = 0x0BFF_F000;
 /// Maximum stack-resident called lists captured per frame.
-pub const MAX_CALLED_LISTS: usize = 16;
+pub const MAX_CALLED_LISTS: usize = 32;
+/// Buffers drawn into that are remembered per frame.
+const MAX_TARGETS: usize = 32;
+/// What a page is copied again by (a cache line).
+const LINE_SIZE: usize = 64;
 
 pub const STEP_START: u32 = 1;
 pub const STEP_RESUME: u32 = 2;
@@ -84,10 +88,19 @@ impl CalledPatch {
 /// Bounded open-addressed table of immutable 1 KiB PSP memory pages.
 ///
 /// Clearing only resets the key array and counters (`~16 KiB` write instead of `2 MiB`).
+///
+/// Games write a frame's lists and vertices while the GE runs them, so a page
+/// is often captured before all of it is written. Each page therefore notes how
+/// many ring events the game had written when it was copied (`written`), and a
+/// line read for a later event is copied again (`fresh_lines`).
 pub struct PageSnapshot {
     keys: [u32; HASH_SLOTS],
     indices: [u16; HASH_SLOTS],
     pages: [[u8; PAGE_SIZE]; MAX_PAGES],
+    /// Per page: the ring's event count before its `fresh_lines` were copied.
+    written: [u32; MAX_PAGES],
+    /// Per page: bit i, line i is as of `written`; the others are older.
+    fresh_lines: [u16; MAX_PAGES],
     count: u16,
     overflowed: bool,
 }
@@ -98,6 +111,8 @@ impl PageSnapshot {
             keys: [EMPTY_KEY; HASH_SLOTS],
             indices: [0; HASH_SLOTS],
             pages: [[0; PAGE_SIZE]; MAX_PAGES],
+            written: [0; MAX_PAGES],
+            fresh_lines: [0; MAX_PAGES],
             count: 0,
             overflowed: false,
         }
@@ -124,13 +139,14 @@ impl PageSnapshot {
         (h as usize) & (HASH_SLOTS - 1)
     }
 
-    pub fn find_page(&self, page_addr: u32) -> Option<&[u8; PAGE_SIZE]> {
+    /// Where in `pages` the page is.
+    fn index_of(&self, page_addr: u32) -> Option<usize> {
         let key = page_addr & !(PAGE_SIZE as u32 - 1);
         let mut slot = Self::slot_index(key);
         for _ in 0..HASH_SLOTS {
             let k = self.keys[slot];
             if k == key {
-                return Some(&self.pages[self.indices[slot] as usize]);
+                return Some(self.indices[slot] as usize);
             }
             if k == EMPTY_KEY {
                 return None;
@@ -140,21 +156,12 @@ impl PageSnapshot {
         None
     }
 
+    pub fn find_page(&self, page_addr: u32) -> Option<&[u8; PAGE_SIZE]> {
+        self.index_of(page_addr).map(|index| &self.pages[index])
+    }
+
     fn find_page_mut(&mut self, page_addr: u32) -> Option<&mut [u8; PAGE_SIZE]> {
-        let key = page_addr & !(PAGE_SIZE as u32 - 1);
-        let mut slot = Self::slot_index(key);
-        for _ in 0..HASH_SLOTS {
-            let k = self.keys[slot];
-            if k == key {
-                let idx = self.indices[slot] as usize;
-                return Some(&mut self.pages[idx]);
-            }
-            if k == EMPTY_KEY {
-                return None;
-            }
-            slot = (slot + 1) & (HASH_SLOTS - 1);
-        }
-        None
+        self.index_of(page_addr).map(|index| &mut self.pages[index])
     }
 
     pub fn insert_page(&mut self, page_addr: u32, data: &[u8; PAGE_SIZE]) -> bool {
@@ -796,6 +803,18 @@ pub trait HarvestSource {
     /// Copies the 1 KiB page starting at physical `page_addr` into `out`.
     fn read_page(&mut self, page_addr: u32, out: &mut [u8; PAGE_SIZE]) -> bool;
 
+    /// Copies one 64-byte line of a page read before. False if it can't be
+    /// read right now: the line then stays as it was.
+    fn read_line(&mut self, line_addr: u32, out: &mut [u8; 64]) -> bool;
+
+    /// The number of the ring event being handled, counted as the ring's
+    /// `write_count` right after the game wrote it.
+    fn event_number(&self) -> u32;
+
+    /// The ring's `write_count` now: what the game wrote before these events
+    /// is in memory.
+    fn events_written(&self) -> u32;
+
     /// Notes that `[addr, addr + len)` in physical VRAM was requested (for the PSP VRAM copier).
     fn note_vram_read(&mut self, _addr: u32, _len: u32) {}
 }
@@ -985,10 +1004,13 @@ struct HarvestMemory<'a, S: HarvestSource> {
 }
 
 impl<S: HarvestSource> HarvestMemory<'_, S> {
-    fn ensure_page(&mut self, phys: u32) -> bool {
+    /// Makes the snapshot hold the line at `phys` as the game left it before
+    /// the event being handled.
+    fn ensure_line(&mut self, phys: u32) -> bool {
         let p = normalize_phys(phys);
         let page_addr = p & !(PAGE_SIZE as u32 - 1);
-        if self.snapshot.find_page(page_addr).is_some() {
+        if let Some(index) = self.snapshot.index_of(page_addr) {
+            self.refresh_line(index, p & !(LINE_SIZE as u32 - 1));
             return true;
         }
         if !is_readable_phys(page_addr) {
@@ -999,6 +1021,7 @@ impl<S: HarvestSource> HarvestMemory<'_, S> {
             self.source.note_vram_read(page_addr, PAGE_SIZE as u32);
         }
         let mut buf = [0u8; PAGE_SIZE];
+        let written = self.source.events_written();
         if !self.source.read_page(page_addr, &mut buf) {
             self.read_failed = true;
             return false;
@@ -1007,7 +1030,59 @@ impl<S: HarvestSource> HarvestMemory<'_, S> {
             self.read_failed = true;
             return false;
         }
+        if let Some(index) = self.snapshot.index_of(page_addr) {
+            self.snapshot.written[index] = written;
+            self.snapshot.fresh_lines[index] = u16::MAX;
+        }
+        self.keep_called_lists(page_addr, PAGE_SIZE as u32);
         true
+    }
+
+    /// Copies a line of a held page again if the game may have written it
+    /// since: the event handled now came after the copy.
+    fn refresh_line(&mut self, index: usize, line_addr: u32) {
+        let offset = line_addr as usize % PAGE_SIZE;
+        let bit = 1u16 << (offset / LINE_SIZE);
+        let current = self.source.event_number().wrapping_sub(self.snapshot.written[index]) as i32 <= 0;
+        if current && self.snapshot.fresh_lines[index] & bit != 0 {
+            return;
+        }
+        let written = self.source.events_written();
+        let mut line = [0u8; LINE_SIZE];
+        if !self.source.read_line(line_addr, &mut line) {
+            return;
+        }
+        if !current {
+            self.snapshot.written[index] = written;
+            self.snapshot.fresh_lines[index] = 0;
+        }
+        self.snapshot.fresh_lines[index] |= bit;
+        self.snapshot.pages[index][offset..offset + LINE_SIZE].copy_from_slice(&line);
+        self.keep_called_lists(line_addr, LINE_SIZE as u32);
+    }
+
+    fn keep_called_lists_in_held_pages(&mut self) {
+        for i in 0..self.called_count {
+            let page_addr = self.called[i].address & !(PAGE_SIZE as u32 - 1);
+            for page_addr in [page_addr, page_addr + PAGE_SIZE as u32] {
+                if self.snapshot.find_page(page_addr).is_some() {
+                    self.keep_called_lists(page_addr, PAGE_SIZE as u32);
+                }
+            }
+        }
+    }
+
+    /// Puts the words the plugin sent for lists on the game's stack over what
+    /// was just copied there.
+    fn keep_called_lists(&mut self, start: u32, bytes: u32) {
+        for patch in &self.called[..self.called_count] {
+            for (i, &word) in patch.words.iter().enumerate() {
+                let address = patch.address.wrapping_add(4 * i as u32);
+                if address.wrapping_sub(start) < bytes {
+                    self.snapshot.patch_words(address, &[word]);
+                }
+            }
+        }
     }
 }
 
@@ -1017,21 +1092,21 @@ impl<S: HarvestSource> PspMemory for HarvestMemory<'_, S> {
         if p & 3 != 0 {
             return None;
         }
-        // Check stack-resident called list patches first.
-        for i in 0..self.called_count {
-            let patch = &self.called[i];
-            if p >= patch.address && p < patch.address.wrapping_add(12) {
-                let idx = ((p - patch.address) / 4) as usize;
-                return Some(patch.words[idx]);
-            }
-        }
-        if !self.ensure_page(p) {
+        if !self.ensure_line(p) {
             return None;
         }
         let page_addr = p & !(PAGE_SIZE as u32 - 1);
         let off = (p & (PAGE_SIZE as u32 - 1)) as usize;
         let page = self.snapshot.find_page(page_addr)?;
         Some(u32::from_le_bytes([page[off], page[off + 1], page[off + 2], page[off + 3]]))
+    }
+
+    /// A page held already stays as it is: textures are too big to copy again
+    /// for every draw.
+    fn hold_page(&mut self, address: u32) {
+        if self.snapshot.index_of(normalize_phys(address)).is_none() {
+            self.ensure_line(address);
+        }
     }
 
     fn read_words(&mut self, address: u32, out: &mut [u32]) -> Option<()> {
@@ -1099,8 +1174,7 @@ fn touch_range<M: PspMemory>(memory: &mut M, addr: u32, bytes: u32) {
     let last = (end - 1) & !(PAGE_SIZE as u32 - 1);
     let mut page = first;
     while page <= last {
-        // One aligned word read ensures `HarvestMemory` pulls the whole 1 KiB page once.
-        let _ = memory.read_u32(page);
+        memory.hold_page(page);
         if page == last {
             break;
         }
@@ -1108,7 +1182,23 @@ fn touch_range<M: PspMemory>(memory: &mut M, addr: u32, bytes: u32) {
     }
 }
 
+/// Touches every line of vertices or indices, which the game may have written
+/// since an earlier read of their page.
+fn touch_lines<M: PspMemory>(memory: &mut M, addr: u32, bytes: u32) {
+    let start = normalize_phys(addr);
+    if bytes == 0 || !is_readable_phys(start) {
+        return;
+    }
+    let Some(end) = start.checked_add(bytes) else { return };
+    for line in (start & !(LINE_SIZE as u32 - 1)..end).step_by(LINE_SIZE) {
+        if memory.read_u32(line).is_none() {
+            return;
+        }
+    }
+}
+
 struct SyncVisitor<'a> {
+    targets: &'a mut Targets,
     draw_count: &'a mut u32,
     first_draw_fb: &'a mut u32,
     command_count: &'a mut u32,
@@ -1120,6 +1210,7 @@ struct SyncVisitor<'a> {
 impl SyncVisitor<'_> {
     fn harvest_draw<M: PspMemory>(&mut self, ge: &GeState, count: u32, memory: &mut M) {
         *self.draw_count += 1;
+        self.targets.note(physical(ge.framebuffer_address()));
         if *self.first_draw_fb == 0 {
             let fb = physical(ge.framebuffer_address());
             if fb != 0 {
@@ -1132,7 +1223,7 @@ impl SyncVisitor<'_> {
             match fmt.index_format() {
                 IndexFormat::None => {
                     if let Some(bytes) = count.checked_mul(v_size) {
-                        touch_range(memory, ge.vertex_address, bytes.min(1024 * 1024));
+                        touch_lines(memory, ge.vertex_address, bytes.min(1024 * 1024));
                     }
                 }
                 index_fmt => {
@@ -1143,7 +1234,7 @@ impl SyncVisitor<'_> {
                         IndexFormat::None => 0,
                     };
                     if let Some(idx_bytes) = count.checked_mul(elem_bytes) {
-                        touch_range(memory, ge.index_address, idx_bytes);
+                        touch_lines(memory, ge.index_address, idx_bytes);
                     }
                     let mut max_idx = 0u32;
                     let mut ok = true;
@@ -1163,7 +1254,7 @@ impl SyncVisitor<'_> {
                     }
                     if ok && v_size > 0 {
                         if let Some(v_bytes) = max_idx.checked_add(1).and_then(|n| n.checked_mul(v_size)) {
-                            touch_range(memory, ge.vertex_address, v_bytes.min(1024 * 1024));
+                            touch_lines(memory, ge.vertex_address, v_bytes.min(1024 * 1024));
                         }
                     }
                 }
@@ -1259,12 +1350,40 @@ impl CommandVisitor for SyncVisitor<'_> {
                 let count = command.data() & 0xFFFF;
                 let v_size = ge.vertex_layout().size;
                 if let Some(bytes) = count.checked_mul(v_size) {
-                    touch_range(memory, ge.vertex_address, bytes.min(1024 * 1024));
+                    touch_lines(memory, ge.vertex_address, bytes.min(1024 * 1024));
                 }
             }
             op::CLUT_LOAD => self.harvest_clut(ge, command.data(), memory),
             op::TRANSFER_START => self.harvest_transfer(ge, command.data(), memory),
             _ => {}
+        }
+    }
+}
+
+/// The buffers a frame's draws went into.
+struct Targets {
+    addresses: [u32; MAX_TARGETS],
+    count: usize,
+}
+
+impl Targets {
+    const fn new() -> Self {
+        Self { addresses: [0; MAX_TARGETS], count: 0 }
+    }
+
+    fn clear(&mut self) {
+        self.count = 0;
+    }
+
+    fn contains(&self, address: u32) -> bool {
+        self.addresses[..self.count].contains(&address)
+    }
+
+    /// Past `MAX_TARGETS` buffers the last one gives way.
+    fn note(&mut self, address: u32) {
+        if !self.contains(address) {
+            self.count = (self.count + 1).min(MAX_TARGETS);
+            self.addresses[self.count - 1] = address;
         }
     }
 }
@@ -1289,6 +1408,8 @@ pub struct GeCapture {
     sync_timed_out: bool,
     draw_count: u32,
     first_draw_fb: u32,
+    targets: Targets,
+    last_targets: Targets,
     command_count: u32,
     trace_hash: u64,
     dropped_events: u32,
@@ -1317,6 +1438,8 @@ impl GeCapture {
             sync_timed_out: false,
             draw_count: 0,
             first_draw_fb: 0,
+            targets: Targets::new(),
+            last_targets: Targets::new(),
             command_count: 0,
             trace_hash: FNV_OFFSET,
             dropped_events: 0,
@@ -1337,6 +1460,7 @@ impl GeCapture {
         self.session_reset_pending = true;
         self.needs_state_sync = false;
         self.reset_frame_counters();
+        self.last_targets.clear();
     }
 
     fn reset_frame_counters(&mut self) {
@@ -1344,6 +1468,8 @@ impl GeCapture {
         self.sync_timed_out = false;
         self.draw_count = 0;
         self.first_draw_fb = 0;
+        core::mem::swap(&mut self.targets, &mut self.last_targets);
+        self.targets.clear();
         self.command_count = 0;
         self.trace_hash = FNV_OFFSET;
         self.dropped_events = 0;
@@ -1384,12 +1510,16 @@ impl GeCapture {
                     self.rejected |= Reason::ListContext.bit();
                 }
                 let at_head = event_type == EVENT_LIST_ENQUEUE_HEAD;
-                if self.enqueue(list_addr, stall, id, context, at_head) && self.queue[0].id == id {
-                    let pc = physical(list_addr);
-                    let stall_phys = physical(stall);
-                    if !frame.push_step(GeStep { kind: STEP_START, pc, stall: stall_phys }) {
-                        self.step_overflow = true;
-                    }
+                // The GE reuses a queue id once its list is done. If we still
+                // hold a list with this id we missed its end: drop it, or the
+                // lists after it would wait forever.
+                let held = self.queue[..self.queue_len].iter().position(|list| list.id == id);
+                if let Some(index) = held {
+                    self.queue.copy_within(index + 1..self.queue_len, index);
+                    self.queue_len -= 1;
+                }
+                if self.enqueue(list_addr, stall, id, context, at_head) && (held == Some(0) || self.queue[0].id == id) {
+                    self.start_front(frame);
                     self.walk_front(frame, source);
                 }
                 false
@@ -1400,7 +1530,14 @@ impl GeCapture {
                 if let Some(idx) = self.queue[..self.queue_len].iter().position(|l| l.id == id) {
                     self.queue[idx].stall = (stall_phys != 0).then_some(stall_phys);
                     if idx == 0 {
-                        if !frame.update_stall_or_resume(stall_phys) {
+                        if frame.step_count == 0 {
+                            // The frame before ended inside this list, and its
+                            // start went with that frame.
+                            if !self.queue[0].restarts_at_pc() {
+                                self.rejected |= Reason::OpenList.bit();
+                            }
+                            self.start_front(frame);
+                        } else if !frame.update_stall_or_resume(stall_phys) {
                             self.step_overflow = true;
                         }
                         self.walk_front(frame, source);
@@ -1415,10 +1552,18 @@ impl GeCapture {
                 } else if self.called_count < MAX_CALLED_LISTS {
                     self.called[self.called_count] = patch;
                     self.called_count += 1;
-                }
-                if !frame.snapshot.patch_words(patch.address, &patch.words) {
+                } else {
                     self.rejected |= Reason::CalledList.bit();
                 }
+                // In a page held already; otherwise once the walk reads it.
+                HarvestMemory {
+                    snapshot: &mut frame.snapshot,
+                    source,
+                    called: &self.called,
+                    called_count: self.called_count,
+                    read_failed: false,
+                }
+                .keep_called_lists_in_held_pages();
                 false
             }
             EVENT_GE_SAVE_CONTEXT | EVENT_GE_RESTORE_CONTEXT => {
@@ -1480,6 +1625,15 @@ impl GeCapture {
         true
     }
 
+    /// The frame's step that starts the front list where it is now.
+    fn start_front(&mut self, frame: &mut SealedFrame) {
+        let front = &self.queue[0];
+        let step = GeStep { kind: STEP_START, pc: front.pc, stall: front.stall.unwrap_or(0) };
+        if !frame.push_step(step) {
+            self.step_overflow = true;
+        }
+    }
+
     fn pop_front(&mut self) {
         if self.queue_len > 0 {
             self.queue.copy_within(1..self.queue_len, 0);
@@ -1498,6 +1652,7 @@ impl GeCapture {
             };
             let mut visitor = SyncVisitor {
                 draw_count: &mut self.draw_count,
+                targets: &mut self.targets,
                 first_draw_fb: &mut self.first_draw_fb,
                 command_count: &mut self.command_count,
                 trace_hash: &mut self.trace_hash,
@@ -1516,11 +1671,7 @@ impl GeCapture {
                     frame.finish_last_step();
                     self.pop_front();
                     if self.queue_len > 0 {
-                        let next = &self.queue[0];
-                        let stall = next.stall.unwrap_or(0);
-                        if !frame.push_step(GeStep { kind: STEP_START, pc: next.pc, stall }) {
-                            self.step_overflow = true;
-                        }
+                        self.start_front(frame);
                     }
                 }
                 WalkResult::Paused => {
@@ -1565,6 +1716,10 @@ impl GeCapture {
 
         let in_vram = (VRAM_START..VRAM_END).contains(&display_addr);
         let drew = self.draw_count > 0;
+        // Any draw into the buffer shown: many games draw shadows, reflections
+        // or bloom into other buffers first.
+        let shown_drawn = self.first_draw_fb == display_addr || self.targets.contains(display_addr);
+        let shown_late = self.last_targets.contains(display_addr);
         let mut rejected = self.rejected;
         for (reason, applies) in [
             (Reason::SyncTimeout, self.sync_timed_out),
@@ -1576,7 +1731,8 @@ impl GeCapture {
             (Reason::ShownOutsideVram, !in_vram),
             (Reason::NoDraws, !drew && self.queue_len == 0),
             (Reason::ListWaiting, !drew && self.queue_len > 0),
-            (Reason::OtherTarget, drew && self.first_draw_fb != display_addr),
+            (Reason::OtherTarget, drew && !shown_drawn && !shown_late),
+            (Reason::ShownLate, drew && !shown_drawn && shown_late),
             (Reason::NoSteps, drew && frame.step_count == 0),
         ] {
             if applies {
@@ -1609,14 +1765,19 @@ mod tests {
     struct MemSource {
         pages: BTreeMap<u32, [u8; PAGE_SIZE]>,
         vram_notes: Vec<(u32, u32)>,
+        /// Writes so far: each stands for one ring event.
+        written: u32,
+        /// The event handled now, if not the newest.
+        event: Option<u32>,
     }
 
     impl MemSource {
         fn new() -> Self {
-            Self { pages: BTreeMap::new(), vram_notes: Vec::new() }
+            Self { pages: BTreeMap::new(), vram_notes: Vec::new(), written: 1, event: None }
         }
 
         fn write_words(&mut self, addr: u32, words: &[u32]) {
+            self.written += 1;
             let mut cur = physical(addr);
             for &w in words {
                 let page_addr = cur & !(PAGE_SIZE as u32 - 1);
@@ -1633,6 +1794,22 @@ mod tests {
             let page = self.pages.get(&(page_addr & !(PAGE_SIZE as u32 - 1))).copied().unwrap_or([0u8; PAGE_SIZE]);
             out.copy_from_slice(&page);
             true
+        }
+
+        fn read_line(&mut self, line_addr: u32, out: &mut [u8; 64]) -> bool {
+            let mut page = [0u8; PAGE_SIZE];
+            self.read_page(line_addr, &mut page);
+            let offset = line_addr as usize % PAGE_SIZE;
+            out.copy_from_slice(&page[offset..offset + 64]);
+            true
+        }
+
+        fn event_number(&self) -> u32 {
+            self.event.unwrap_or(self.written)
+        }
+
+        fn events_written(&self) -> u32 {
+            self.written
         }
 
         fn note_vram_read(&mut self, addr: u32, len: u32) {
@@ -1726,17 +1903,21 @@ mod tests {
             cmd(op::FINISH, 0),
             cmd(op::END, 0),
         ]);
+        src.write_words(sub_pc + 0x40, &[0x1234_5678]);
         let mut cap = GeCapture::new();
         let mut frame = SealedFrame::new();
         let patch = [cmd(op::BASE, (verts >> 8) & 0x0F_0000), cmd(op::VERTEX_ADDRESS, verts & 0x00FF_FFFF), cmd(op::RET, 0)];
         cap.handle_ring_event(EVENT_CALLED_LIST, [sub_pc, patch[0], patch[1], patch[2]], &mut frame, &mut src);
-        let mut staging = [0u8; 12];
-        let (ptr, _) = frame.snapshot.read_range(sub_pc, 12, &mut staging).unwrap();
-        let word0 = unsafe { u32::from_le_bytes(*(ptr as *const [u8; 4])) };
-        assert_eq!(word0, patch[0]);
 
         // List with saved context is conservatively declined.
         cap.handle_ring_event(EVENT_LIST_ENQUEUE, [list_pc, 0, 2, 0x0880_3000], &mut frame, &mut src);
+        let word = |frame: &SealedFrame, address: u32| {
+            let mut bytes = [0u8; 4];
+            assert!(frame.snapshot.copy_into(address, &mut bytes));
+            u32::from_le_bytes(bytes)
+        };
+        assert_eq!(word(&frame, sub_pc), patch[0], "the words sent, not the stack's");
+        assert_eq!(word(&frame, sub_pc + 0x40), 0x1234_5678, "the rest of the stack's page is kept");
         assert!(cap.handle_ring_event(EVENT_FRAMEBUFFER_FLIP, [fb, 512, 3, 1], &mut frame, &mut src));
         assert_eq!(frame.disposition, FrameDisposition::Fallback);
         assert_ne!(frame.rejected & Reason::ListContext.bit(), 0);
@@ -1767,6 +1948,147 @@ mod tests {
         frame.disposition = FrameDisposition::Render;
         frame.reject(Reason::SyncTimeout);
         assert_eq!((frame.disposition, frame.rejected), (FrameDisposition::Fallback, Reason::SyncTimeout.bit()));
+    }
+
+    /// A list drawing `draws` triangles into each of `targets` in turn.
+    fn drawing(targets: &[u32], draws: usize) -> Vec<u32> {
+        let mut words = Vec::new();
+        for &fb in targets {
+            let list = make_frame_list(fb, 0x0880_4000);
+            words.extend(&list[..list.len() - 3]);
+            for _ in 0..draws {
+                words.push(cmd(op::PRIM, (3 << 16) | 3));
+            }
+        }
+        words.extend([cmd(op::FINISH, 0), cmd(op::END, 0)]);
+        words
+    }
+
+    /// The list `words` at `pc`, written in two parts with the GE running:
+    /// the second one after the first was walked.
+    fn send_in_two_parts(cap: &mut GeCapture, frame: &mut SealedFrame, src: &mut MemSource, pc: u32, words: &[u32], cut: usize, id: u32) {
+        let at = |count: usize| pc + 4 * count as u32;
+        src.write_words(pc, &words[..cut]);
+        cap.handle_ring_event(EVENT_LIST_ENQUEUE, [pc, at(cut), id, 0], frame, src);
+        src.write_words(at(cut), &words[cut..]);
+        cap.handle_ring_event(EVENT_STALL_UPDATE, [id, at(words.len()), 0, 0], frame, src);
+    }
+
+    /// The words after the stall lie in a page captured before they were
+    /// written. Missing them lost the frame's draws and the list's END, and
+    /// every later frame waited behind that list.
+    #[test]
+    fn words_written_after_a_stall_are_captured() {
+        let (pc, fb) = (0x0880_0000u32, 0x0400_0000u32);
+        let mut src = MemSource::new();
+        let mut cap = GeCapture::new();
+        let mut frame = SealedFrame::new();
+        for n in 0..200u32 {
+            let words = drawing(&[fb], 4 + n as usize % 3);
+            send_in_two_parts(&mut cap, &mut frame, &mut src, pc, &words, 9, n % 64);
+            assert!(cap.handle_ring_event(EVENT_FRAMEBUFFER_FLIP, [fb, 512, 3, 1], &mut frame, &mut src));
+            assert_eq!((frame.rejected, frame.draw_count), (0, 4 + n % 3), "frame {n}");
+            assert_eq!(cap.queue_len, 0);
+            let mut held = vec![0u8; words.len() * 4];
+            assert!(frame.snapshot.copy_into(pc, &mut held));
+            assert!(held.chunks(4).zip(&words).all(|(bytes, word)| bytes == word.to_le_bytes()), "frame {n}: ge-gxm reads the snapshot");
+            frame.clear();
+        }
+    }
+
+    /// Vertices written into a page captured before (sceGuGetMemory puts them
+    /// between the list's commands).
+    #[test]
+    fn vertices_written_after_their_page_was_captured_are_captured() {
+        let (pc, fb, verts) = (0x0880_0000u32, 0x0400_0000u32, 0x0880_0100u32);
+        let mut src = MemSource::new();
+        let mut cap = GeCapture::new();
+        let mut frame = SealedFrame::new();
+        let words = make_frame_list(fb, verts);
+        src.write_words(pc, &words);
+        cap.handle_ring_event(EVENT_LIST_ENQUEUE, [pc, pc + 8, 1, 0], &mut frame, &mut src);
+        src.write_words(verts, &[1, 2, 3, 4, 5, 6, 7, 8, 9]);
+        cap.handle_ring_event(EVENT_STALL_UPDATE, [1, 0, 0, 0], &mut frame, &mut src);
+        let mut held = [0u8; 36];
+        assert!(frame.snapshot.copy_into(verts, &mut held));
+        assert_eq!(held.chunks(4).map(|b| b[0]).collect::<Vec<_>>(), [1, 2, 3, 4, 5, 6, 7, 8, 9]);
+    }
+
+    /// A page copied after the game wrote an event needs no copy for it: the
+    /// capture often runs behind the game.
+    #[test]
+    fn a_page_copied_after_an_event_was_written_is_not_copied_for_it() {
+        let (pc, fb) = (0x0880_0000u32, 0x0400_0000u32);
+        let mut src = MemSource::new();
+        let mut cap = GeCapture::new();
+        let mut frame = SealedFrame::new();
+        src.write_words(pc, &drawing(&[fb], 4));
+        (src.written, src.event) = (20, Some(10));
+        cap.handle_ring_event(EVENT_LIST_ENQUEUE, [pc, pc + 8, 1, 0], &mut frame, &mut src);
+        let index = frame.snapshot.index_of(pc).unwrap();
+        assert_eq!((frame.snapshot.written[index], frame.snapshot.fresh_lines[index]), (20, u16::MAX));
+        src.event = Some(20);
+        cap.handle_ring_event(EVENT_STALL_UPDATE, [1, pc + 12, 0, 0], &mut frame, &mut src);
+        assert_eq!(frame.snapshot.fresh_lines[index], u16::MAX, "still the first copy");
+        (src.written, src.event) = (21, Some(21));
+        cap.handle_ring_event(EVENT_STALL_UPDATE, [1, pc + 16, 0, 0], &mut frame, &mut src);
+        // The walk reads its list 256 bytes at a time.
+        assert_eq!((frame.snapshot.written[index], frame.snapshot.fresh_lines[index]), (21, 0b1111), "only the lines read");
+    }
+
+    #[test]
+    fn a_frame_that_draws_other_buffers_first_is_rendered() {
+        let (pc, fb, bloom) = (0x0880_0000u32, 0x0400_0000u32, 0x0411_0000u32);
+        let mut src = MemSource::new();
+        let mut cap = GeCapture::new();
+        let mut frame = SealedFrame::new();
+        src.write_words(pc, &drawing(&[bloom, fb, bloom], 1));
+        cap.handle_ring_event(EVENT_LIST_ENQUEUE, [pc, 0, 1, 0], &mut frame, &mut src);
+        assert!(cap.handle_ring_event(EVENT_FRAMEBUFFER_FLIP, [fb, 512, 3, 1], &mut frame, &mut src));
+        assert_eq!((frame.disposition, frame.rejected), (FrameDisposition::Render, 0));
+
+        // Drawn into the other buffer only: the one shown is a frame old.
+        frame.clear();
+        src.write_words(pc, &drawing(&[bloom], 1));
+        cap.handle_ring_event(EVENT_LIST_ENQUEUE, [pc, 0, 2, 0], &mut frame, &mut src);
+        assert!(cap.handle_ring_event(EVENT_FRAMEBUFFER_FLIP, [fb, 512, 3, 1], &mut frame, &mut src));
+        assert_eq!(frame.rejected, Reason::ShownLate.bit());
+    }
+
+    #[test]
+    fn a_reused_id_drops_the_list_it_named_before() {
+        let (stuck, pc, fb) = (0x0880_0000u32, 0x0880_2000u32, 0x0400_0000u32);
+        let mut src = MemSource::new();
+        let mut cap = GeCapture::new();
+        let mut frame = SealedFrame::new();
+        src.write_words(pc, &make_frame_list(fb, 0x0880_4000));
+        cap.handle_ring_event(EVENT_LIST_ENQUEUE, [stuck, stuck + 8, 5, 0], &mut frame, &mut src);
+        // Waits behind it, then runs once the first one is gone.
+        cap.handle_ring_event(EVENT_LIST_ENQUEUE, [pc, 0, 6, 0], &mut frame, &mut src);
+        assert_eq!(cap.draw_count, 0);
+        cap.handle_ring_event(EVENT_LIST_ENQUEUE, [pc, 0, 5, 0], &mut frame, &mut src);
+        assert_eq!((cap.draw_count, cap.queue_len), (2, 0));
+        assert_eq!(frame.steps[1..3], [GeStep { kind: STEP_START, pc, stall: 0 }; 2]);
+    }
+
+    /// The rest of a list the frame before ended in is started where it was:
+    /// that frame's snapshot is gone, and ge-gxm would skip a bare resume.
+    #[test]
+    fn a_list_open_at_the_flip_goes_on_in_the_next_frame() {
+        let (pc, fb0, fb1) = (0x0880_0000u32, 0x0400_0000u32, 0x0408_8000u32);
+        let mut src = MemSource::new();
+        let mut cap = GeCapture::new();
+        let mut frame = SealedFrame::new();
+        src.write_words(pc, &drawing(&[fb0, fb1], 1));
+        let half = pc + 4 * (drawing(&[fb0], 1).len() as u32 - 2);
+        cap.handle_ring_event(EVENT_LIST_ENQUEUE, [pc, half, 1, 0], &mut frame, &mut src);
+        assert!(cap.handle_ring_event(EVENT_FRAMEBUFFER_FLIP, [fb0, 512, 3, 1], &mut frame, &mut src));
+        assert_eq!((frame.rejected, frame.draw_count), (0, 1));
+        frame.clear();
+        cap.handle_ring_event(EVENT_STALL_UPDATE, [1, 0, 0, 0], &mut frame, &mut src);
+        assert!(cap.handle_ring_event(EVENT_FRAMEBUFFER_FLIP, [fb1, 512, 3, 1], &mut frame, &mut src));
+        assert_eq!((frame.rejected, frame.draw_count), (0, 1));
+        assert_eq!(frame.steps[0], GeStep { kind: STEP_START, pc: half, stall: 0 });
     }
 
     #[test]

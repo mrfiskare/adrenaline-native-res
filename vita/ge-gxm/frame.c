@@ -25,6 +25,16 @@ static int run_to_target(GeGxm *backend, Ge *ge, uint32_t stall,
     return rc ? rc : -1;
 }
 
+static const uint8_t *read_nothing(void *memory, uint32_t address, uint32_t bytes) {
+    (void)memory; (void)address; (void)bytes;
+    return NULL;
+}
+
+static int draw_nothing(void *memory, const GeVertex *vertices, uint32_t count, const GeRaster *raster) {
+    (void)memory; (void)vertices; (void)count; (void)raster;
+    return 0;
+}
+
 static int run_steps(GeGxm *backend, Ge *ge, const NativeresGeStep *steps, uint32_t count,
     int reset_first, uint32_t sync_pc, GeRead read, GeWrite write, void *memory) {
     if (reset_first) {
@@ -53,6 +63,12 @@ static int run_steps(GeGxm *backend, Ge *ge, const NativeresGeStep *steps, uint3
         } else {
             rc = -1;
         }
+    }
+    if (!rc && list_active) {
+        /* The frame ended inside a list; the next one starts the rest of it
+         * anew. ge_start refuses while a list is open, and a failed run ends
+         * it, leaving the registers as they are. */
+        (void)ge_run(ge, 0, 1, read_nothing, draw_nothing, NULL);
     }
     return rc;
 }

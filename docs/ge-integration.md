@@ -41,12 +41,27 @@ milestone gate before promoting a dependency update. Roll back by restoring the
 previous `ge-gxm.lock` and rebuilding with the same tools. Keep the upstream
 license and third-party notices when distributing the linked experimental build.
 
+## Why frames fall back
+
+In a `GE_GXM=1` build, `ux0:data/nativeres/log.txt` gets two lines per game session after 120, 1200
+and 7200 frames, with totals since the session started:
+
+```text
+OK: ge-gxm capture frames=1200 accepted=1100 rejected=100: list context 90, no draws 10
+OK: ge-gxm renderer drawn=700 failed=0 not_shown=0 last_failure: rc=0 fault=0x00000000 miss=0x00000000
+```
+
+A frame with several reasons counts for each; the six most frequent are named
+(`core/src/fallback_reasons.rs` lists them all). `no draws` is normal for CPU-drawn pictures such as
+movies. `list waiting` means capture is stuck behind a list whose end it never saw. The renderer draws
+only the newest accepted frame, so `drawn` can stay below `accepted` without a failure.
+
 ## Runtime boundaries
 
 | Component | Contract |
 | --- | --- |
 | Sony GE and framebuffer | Original PSP GE calls still run. The experimental mode leaves the existing Sony picture selected when a frame is unavailable, inadmissible, CPU-drawn, or fails to render. It never uses the reference renderer as its fallback. |
-| ge-capture | Implemented in `core/src/ge_capture.rs` (host-testable) and driven by `vita/src/ge_gxm.rs`'s capture thread (`CAPTURE_PRIORITY = 0x70`). Walks display lists via `nativeres_core::display_list::walk`, harvests immutable 1 KiB pages into a triple-buffered `SealedFrame` (`MAX_PAGES = 2048`), coalesces `EVENT_STALL_UPDATE` into the active step to avoid redundant `ge_gxm_run_memory` passes, synthesizes persistent GE state-restore lists when resetting/resyncing, and classifies CPU-drawn frames as fallback. External extensions may still override the producer via `vita::ge_gxm::register`. |
+| ge-capture | Implemented in `core/src/ge_capture.rs` (host-testable) and driven by `vita/src/ge_gxm.rs`'s capture thread (`CAPTURE_PRIORITY = 0x70`). Walks display lists via `nativeres_core::display_list::walk`, harvests immutable 1 KiB pages into a triple-buffered `SealedFrame` (`MAX_PAGES = 2048`), coalesces `EVENT_STALL_UPDATE` into the active step to avoid redundant `ge_gxm_run_memory` passes, synthesizes persistent GE state-restore lists when resetting/resyncing, and classifies CPU-drawn frames as fallback. Lines of a page read again for a later ring event are copied again, since games write lists and vertices while the GE runs them; textures keep their first copy in a frame. External extensions may still override the producer via `vita::ge_gxm::register`. |
 | ge-gxm | Authoritative single implementation of GE interpretation, texture/VRAM semantics, GXM drawing, and readback, linked strictly via `include/ge.h`, `include/ge_gxm.h`, and `vita/ge-gxm/frame.h`. All renderer bugfixes MUST land in the `ge-gxm` repository and be picked up by updating `ge-gxm.lock` (`scripts/ge-gxm-dependency.py update FULL_SHA`) rather than patched around in this fork. Because `ge-gxm`'s `ge_create` (~94 KiB), `ge_reset` (~84 KiB), and `ge_run_buffers` (~75 KiB nested) exceed `AdrenalineDraw`'s 64 KiB stack, all `ge-gxm` initialization and submission run synchronously on the dedicated `NativeResGeWork` thread (256 KiB stack, `WORK_PRIORITY = 0xA0`, lower than `CAPTURE_PRIORITY = 0x70`) while `AdrenalineDraw` blocks on lock-step semaphores outside Adrenaline's scene. |
 | ge-cache and ge-fast | Work at `ge-gxm`'s resource and execution boundaries, upstream. Preserve GE memory visibility, invalidation, ordering, and results. Upgrade the single dependency pin instead of implementing another renderer in NativeRes. |
 | ge-present | Implemented in `ge-present` (`core/src/ge_present.rs`, zero-dependency `#![no_std]` policy: `BufferPool`, `Presenter`, `PresentCounters`, bounded `max_in_flight=2`) and `vita/src/targets.rs` (`present_ge_surface`: zero-copy linear-strided `X8U8U8U8_1BGR` view directly over the `ge-gxm` GPU color surface, eliminating the 67.85 ms readback wait and 2.36 ms DMAC staging copy; `stage_ge_readback` is retained for external `register()` providers). `vita/src/ge_gxm.rs` runs on Adrenaline's `shared_ctx` (+2 MiB `free_user`, +2 MiB `free_phycont`) with async fence slot `497` and restores vita2d's default state in `vita/src/display_hooks.rs`. Warmup frame #1 logs canonical SHA-256 `evidence-in` / `evidence-out` digests (`core/src/sha256.rs`). |

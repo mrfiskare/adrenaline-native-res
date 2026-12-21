@@ -37,13 +37,19 @@ pub enum Reason {
     NoDraws,
     /// Nothing was drawn while a list was still waiting for its end.
     ListWaiting,
-    /// The first draw went to another buffer than the one shown.
+    /// The GE drew, but not into the buffer shown, nor in the frame before.
     OtherTarget,
+    /// The buffer shown was drawn in the frame before (its flip came after
+    /// the next frame's first list).
+    ShownLate,
+    /// A list left open by the frame before goes on inside a CALL or with an
+    /// OFFSET, where it can't be started again.
+    OpenList,
     /// Draws without a list start in this frame.
     NoSteps,
 }
 
-const REASONS: [(Reason, &str); 15] = [
+const REASONS: [(Reason, &str); 17] = [
     (Reason::ListContext, "list context"),
     (Reason::SavedContext, "saved context"),
     (Reason::CalledList, "called list"),
@@ -57,7 +63,9 @@ const REASONS: [(Reason, &str); 15] = [
     (Reason::ShownOutsideVram, "shown outside VRAM"),
     (Reason::NoDraws, "no draws"),
     (Reason::ListWaiting, "list waiting"),
-    (Reason::OtherTarget, "other target first"),
+    (Reason::OtherTarget, "other target"),
+    (Reason::ShownLate, "shown a frame late"),
+    (Reason::OpenList, "open list"),
     (Reason::NoSteps, "no steps"),
 ];
 
@@ -146,7 +154,7 @@ mod tests {
             tally.note(Reason::OtherTarget.bit() | Reason::ReadFailed.bit());
         }
         tally.note(Reason::OtherTarget.bit());
-        assert_eq!(tally.to_string(), "frames=6 accepted=1 rejected=5: other target first 4, read failed 3, no draws 1");
+        assert_eq!(tally.to_string(), "frames=6 accepted=1 rejected=5: other target 4, read failed 3, no draws 1");
     }
 
     #[test]
