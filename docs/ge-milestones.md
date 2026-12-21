@@ -298,6 +298,8 @@ The corrected renderer passed 308/308 built-in cases on Vita and official
 Vita3K 4691. The emulator matched 105/107 probe CRCs, with the two known M2
 mismatches (`pixel-14`, `pixel-15`). The three physical framedumps were all
 close for colour; depth differed from the PSP reference in all three.
+All 1,166 Vita3K corpus cases retained their individual M2 colour and depth
+verdicts. The combined pass count was 954 and no jobs were lost in a batch.
 
 ## Later comparisons
 

@@ -62,6 +62,8 @@ def collect(args):
     identity = {name: bench.sha256(args.artifacts / name) for name in (
         off.name, bench.PLUGIN.name, 'off-nativeres.prx', 'on-nativeres.prx')}
     build = json.loads(args.build.read_text(encoding='utf-8'))
+    if build.get('ge_oracle'):
+        raise ValueError('oracle capture builds must not be used for performance collection')
     if build['revision'] != args.revision or build['renderer'] != args.renderer or build['artifacts'] != identity:
         raise ValueError('artifact identities do not match the build manifest')
     if not re.fullmatch('[0-9a-f]{40}', args.revision):
@@ -270,6 +272,8 @@ def main():
                 report['errors'].append('acceptance requires a clean revision build')
             if after.get('build', {}).get('ge_gxm_candidate'):
                 report['errors'].append('acceptance requires the renderer from ge-gxm.lock')
+            if after.get('build', {}).get('ge_oracle'):
+                report['errors'].append('oracle capture builds must not be used for performance collection')
             report['optimization_accepted'] = not report['errors']
             report.pop('limitation', None)
         print(json.dumps(report, indent=2, allow_nan=False))
