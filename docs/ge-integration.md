@@ -135,6 +135,9 @@ publish only redacted result summaries and reviewed identities.
   sequence is not oracle evidence. The `F1OR` magic and two trailing depth
   words are outside the raw `input` hash. These files contain guest memory;
   keep them private, remove them after collection, and never time this build.
+  `cargo run --release -p nativeres-replay --bin ge-oracle-input -- FRAME.bin`
+  validates the capture and reports its raw input, diagnostic input, and trace
+  digests for comparison with the same launch's log.
 - `gebench-fallback-v1` alternates CPU-drawn and GE-drawn phases every 300 PSP
   vblanks. Half the measured game-frame count estimates the number of CPU-drawn
   opportunities. An aggregate cannot classify individual fallbacks, so the raw

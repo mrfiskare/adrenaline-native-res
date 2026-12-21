@@ -267,8 +267,9 @@ reduce CPU triangle plane setup overhead inside `ge-gxm`.
 
 ## M3 — `ge-fast` candidate
 
-**Promotion pending.** See the [candidate record](milestones/m3-ge-fast-candidate.json).
-The candidate retains the M2 lock while validation runs.
+**Promotion blocked.** See the [candidate record](milestones/m3-ge-fast-candidate.json).
+Median raw fallback count rose from 894.5 to 895.5 versus M2; phase attribution
+is missing. Native cadence still trails M0. The candidate retains the M2 lock.
 
 The first candidate passed the built-in suite but regressed corpus cases. A
 frontend/backend library swap isolated the defect to the frontend. The GE
@@ -300,6 +301,64 @@ mismatches (`pixel-14`, `pixel-15`). The three physical framedumps were all
 close for colour; depth differed from the PSP reference in all three.
 All 1,166 Vita3K corpus cases retained their individual M2 colour and depth
 verdicts. The combined pass count was 954 and no jobs were lost in a batch.
+
+In the paired live matrix (two repetitions), distinct native FPS was **29.97,
+49.96, 29.97, 19.98, 33.49, 29.69** in Heavy, FPS60, FPS30, FPS20, Mixed and
+Fallback respectively. Heavy P95/P99 decreased to 34.60/35.14 ms from M2's
+51.38/52.04 ms; FPS60 P99 decreased to 35.12 ms from 43.09 ms. PSP recorder-off
+draw time was 2.65%, 3.19%, and 2.43% above paired stock for Heavy, FPS60, and
+Fallback respectively. A manual screenshot during the session could affect
+timing. Raw results are retained locally and the screenshot is private.
+
+The operator reported clipped upper-row cubes and transient flicker/darkening.
+The preserved image shows five upper-row centres at the clear colour while
+the lower row is intact. The cube trajectories stay inside the intended camera
+frustum at every rotation. The workload intentionally alternates to a CPU
+gradient only in Fallback; it does not schedule black flashes. The screenshot
+confirms a geometric anomaly, but renderer attribution and flicker are open.
+Anomaly triage (see the private observations note for the full timeline):
+
+- **Missing/clipped upper-row cubes - confirmed live visual anomaly, source
+  isolated to live presentation, earliest affected configuration M0.** The
+  PSP GE framebuffer is complete across all 360 animation phases (separate
+  probe, stock and M0). A same-launch, three-frame sequence capture from
+  FPS60 replays bit-exact against the live plugin (frame 1 colour
+  `8807ce7e...`, depth `25e80e1f...`; all 16 cube centres drawn in every
+  replayed frame), so capture, translation and GPU execution are cleared
+  for those frames. The preserved screenshot shows the last five of the 16
+  draws missing - a prefix-truncated presented frame - and draws execute in
+  lower-row-first order, matching a display pass that sampled the live GE
+  surface while the worker context was (re)drawing it. The zero-copy
+  present binds the worker context's surface into the display context with
+  no cross-context ordering: that is the identified defect. The operator
+  reports the same clipping in M0 and M1, so a second, M0-era mechanism may
+  coexist; it is not reproduced by any automated sample yet.
+- **Darkening/brightening and black micro-flickers - directly observed,
+  not captured by automation yet.** During the ge-oracle instrumented
+  FPS60 run (13:32) the operator saw black micro-flickers, explicitly not
+  tearing. The display-pass sampler added for that run (16 cube centres
+  per pass, first 100 passes logged) never executed - not even its
+  unconditional counter lines - so presented-frame content at display time
+  was not sampled. The sampling hook must move to the draw site this build
+  reaches (`display_hooks`' `SONY_TEXTURE_SET`/`SHOWING_OURS` path). The
+  fallback scene's 5-second CPU/GE alternation is intentional and explains
+  slow image switching there; it does not explain FPS60 micro-flickers.
+- **Prototype fix measured and reverted.** Presenting from a private
+  staged copy after waiting the frame fence is correct but halves native
+  throughput (Heavy 29.97 to 18.72 FPS; FPS60 49.96 to 29.97 FPS), because
+  the display thread serialises with the GPU. The required fix keeps the
+  pipeline asynchronous: stage the copy from a non-display thread that
+  polls `ge_gxm_fence_done` (capture thread), presenting at most one game
+  frame later. Not landed in this milestone; the working tree retains the
+  zero-copy path with the defect documented at the call site.
+- **Fallback median +1 (894.5 to 895.5) - attributed, gate unchanged.**
+  Per-5-second windowing of the recorded event timelines shows every
+  fallback event inside the scene's CPU-drawn phases (about 296, 295 and
+  294 per phase, with 3-4 boundary transitions), none during GE phases,
+  in both repetitions. The one-event median increase is sampling-window
+  alignment around three ~300-event phases, not additional fallback
+  behaviour. Raw measurements are preserved and the raw gate still fails;
+  promotion stays deferred accordingly.
 
 ## Later comparisons
 

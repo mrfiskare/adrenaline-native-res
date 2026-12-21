@@ -1,34 +1,243 @@
 {
   "milestone": "m3-ge-fast-candidate",
-  "status": "incomplete",
+  "status": "measured-candidate",
   "optimization_accepted": false,
   "renderer_candidate": "fe2b59b1bdef73c90173be3fcf57c084d282712d",
   "renderer_baseline": "8b519242b07e857184a1a7b8c37dd8d99f52cd84",
   "ge_fast": "8daf69acd11d72ca9ef85c70ca7a3f2da2902e71",
   "standalone_vpk_sha256": "ba28865bc6224bbd4c09d8765aed68b188f8804619a08e1c42b8bcbcf89a6956",
-  "host": {"ge_gxm_tests_passed": 77, "ge_gxm_python_tests_passed": 6, "ge_fast_rust_tests_passed": 3, "milestone_python_tests_passed": 7},
+  "host": {
+    "ge_gxm_tests_passed": 77,
+    "ge_gxm_python_tests_passed": 6,
+    "ge_fast_rust_tests_passed": 3,
+    "milestone_python_tests_passed": 7
+  },
   "vita3k": {
-    "build": 4691, "commit": "8041ef142", "suite_passed": 308,
-    "probes_matched": 105, "probes_total": 107, "known_probe_mismatches": ["pixel-14", "pixel-15"],
+    "build": 4691,
+    "commit": "8041ef142",
+    "suite_passed": 308,
+    "probes_matched": 105,
+    "probes_total": 107,
+    "known_probe_mismatches": [
+      "pixel-14",
+      "pixel-15"
+    ],
     "corpus": {
-      "revision": "e94a1c214cbda54ec8c9cb8d8a35734239760030", "cases": 1166,
-      "colour": {"exact": 294, "close": 768, "wrong": 71, "refused": 5, "crashed": 0, "no_reference": 28},
-      "depth": {"exact": 1002, "within_one": 9, "different": 98, "not_compared": 57},
-      "combined_passes": 954, "changed_verdicts": 0, "lost_in_batch": 0
+      "revision": "e94a1c214cbda54ec8c9cb8d8a35734239760030",
+      "cases": 1166,
+      "colour": {
+        "exact": 294,
+        "close": 768,
+        "wrong": 71,
+        "refused": 5,
+        "crashed": 0,
+        "no_reference": 28
+      },
+      "depth": {
+        "exact": 1002,
+        "within_one": 9,
+        "different": 98,
+        "not_compared": 57
+      },
+      "combined_passes": 954,
+      "changed_verdicts": 0,
+      "lost_in_batch": 0
     }
   },
   "physical_vita": {
     "suite_passed": 308,
-    "framedump_sample": {"count": 3, "colour_close": 3, "depth_different": 3},
+    "framedump_sample": {
+      "count": 3,
+      "colour_close": 3,
+      "depth_different": 3
+    },
     "paired_replay": {
       "warmup": 5,
       "iterations": 30,
       "unit": "microseconds",
-      "columns": ["frontend", "cpu_submit", "end_async", "gpu_wait", "total", "sceGxmDraw_calls"],
-      "heavy": {"m2": [44336, 63470, 137, 40485, 104093, 769], "candidate": [26017, 40920, 135, 38807, 79863, 765], "colour_and_depth_match": true},
-      "fps60": {"m2": [12199, 17050, 135, 29482, 46668, 193], "candidate": [7573, 11403, 135, 28287, 39825, 189], "colour_and_depth_match": true}
+      "columns": [
+        "frontend",
+        "cpu_submit",
+        "end_async",
+        "gpu_wait",
+        "total",
+        "sceGxmDraw_calls"
+      ],
+      "heavy": {
+        "m2": [
+          44336,
+          63470,
+          137,
+          40485,
+          104093,
+          769
+        ],
+        "candidate": [
+          26017,
+          40920,
+          135,
+          38807,
+          79863,
+          765
+        ],
+        "colour_and_depth_match": true
+      },
+      "fps60": {
+        "m2": [
+          12199,
+          17050,
+          135,
+          29482,
+          46668,
+          193
+        ],
+        "candidate": [
+          7573,
+          11403,
+          135,
+          28287,
+          39825,
+          189
+        ],
+        "colour_and_depth_match": true
+      }
     }
   },
-  "live": null,
-  "blockers": ["Complete the live benchmark and same-launch consecutive-frame oracle", "Validate the exact pin before promotion"]
+  "live": {
+    "conditions": "vita-lab-stock-adrenaline-8.0.2",
+    "working_tree": true,
+    "recorder_sha256": "5ecc4b89ec5e887c86e8adfebd689290d968335729e24a44c14c9db28afe2d4d",
+    "warmup_seconds": 30,
+    "sample_seconds": 30,
+    "repetitions": 2,
+    "median_columns": [
+      "game_fps",
+      "native_fps",
+      "native_p50_ms",
+      "native_p95_ms",
+      "native_p99_ms",
+      "native_1pct_low_fps",
+      "capture_cpu_mean_us",
+      "queue_to_setbuf_mean_us",
+      "fallbacks",
+      "repeats"
+    ],
+    "heavy": [
+      32.262,
+      29.97,
+      33.362,
+      34.603,
+      35.136,
+      28.284,
+      1599.616,
+      23017.575,
+      0,
+      0
+    ],
+    "fps60": [
+      59.94,
+      49.96,
+      17.661,
+      32.977,
+      35.124,
+      27.114,
+      645.608,
+      20605.315,
+      0,
+      266.5
+    ],
+    "fps30": [
+      29.97,
+      29.97,
+      33.357,
+      34.745,
+      35.335,
+      28.061,
+      654.072,
+      18504.565,
+      0,
+      899
+    ],
+    "fps20": [
+      19.98,
+      19.981,
+      50.075,
+      51.605,
+      52.224,
+      19.071,
+      649.322,
+      16571.615,
+      0,
+      1199
+    ],
+    "mixed": [
+      36.686,
+      33.489,
+      32.237,
+      50.65,
+      51.555,
+      19.317,
+      649.364,
+      18584.36,
+      0,
+      782
+    ],
+    "fallback": [
+      59.94,
+      29.687,
+      17.705,
+      33.335,
+      35.485,
+      0.783,
+      351.939,
+      18748.694,
+      895.5,
+      142
+    ],
+    "cadence_vs_m2": "failed: fallback median 894.5 to 895.5",
+    "cadence_vs_m0": "failed: baseline native cadence not recovered on heavy, fps60, mixed and fallback",
+    "operator_screenshot_during_session": true
+  },
+  "blockers": [
+    "Raw fallback gate (median 894.5 to 895.5) despite phase attribution",
+    "Presentation-race fix (async staged present) for the confirmed clipping/flicker anomalies",
+    "Display-pass anomaly detector on the correct draw site",
+    "Clean-revision live rerun before any promotion; ge-gxm.lock remains at M2"
+  ],
+  "anomalies": {
+    "missing_upper_row_cubes": {
+      "classification": "confirmed live visual anomaly, not intentional",
+      "evidence": [
+        "PSP GE framebuffer complete over 360 phases (stock and M0)",
+        "same-launch 3-frame sequence replay bit-exact vs live",
+        "screenshot shows last 5 of 16 draws missing (prefix-truncated presented frame)"
+      ],
+      "source_isolated_to": "live presentation (zero-copy bind of the worker context's surface into the display context, no cross-context ordering)",
+      "earliest_affected": "M0 (operator observation); automated reproduction of the M0-era sighting pending",
+      "status": "unresolved; prototype staged-copy fix halves throughput (heavy 29.97->18.72, fps60 49.96->29.97) and was reverted; async capture-thread staging is the required fix"
+    },
+    "darkening_brightening_black_micro_flicker": {
+      "classification": "directly observed by operator during ge-oracle instrumented fps60 run; not intentional",
+      "automated_capture": "failed - the display-pass sampler never executed (hook placed on an unreached path); must move to display_hooks' draw site",
+      "status": "unresolved"
+    },
+    "fallback_scene_slow_image_switching": {
+      "classification": "intentional scene design (5-second CPU/GE alternation)"
+    }
+  },
+  "fallback_phase_attribution": {
+    "method": "5-second windowing of gb1 fallback and game event timelines",
+    "result": "all fallback events inside CPU-drawn phases (~296/295/294 per phase plus 3-4 boundary frames), none in GE phases, both repetitions",
+    "conclusion": "raw median +1 (894.5 to 895.5) is sampling-window alignment; raw gate unchanged and still fails; promotion deferred"
+  },
+  "consecutive_frame_oracle": {
+    "scene": "fps60",
+    "frames": [
+      1,
+      197,
+      199
+    ],
+    "live_vs_standalone": "frame 1 colour and depth bit-exact (8807ce7e..., 25e80e1f...); all replayed frames complete (16/16 cube centres)",
+    "note": "exported inputs are private device captures"
+  }
 }

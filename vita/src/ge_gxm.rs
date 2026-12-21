@@ -571,19 +571,20 @@ pub(crate) fn leave_game() {
 }
 
 #[cfg(feature = "ge-oracle")]
-unsafe fn export_oracle_input(frame: &CapturedFrame, depth_addr: u32, depth_stride: u32, ordinal: u32) -> bool {
+unsafe fn export_oracle_input(frame: &CapturedFrame, depth_addr: u32, depth_stride: u32, ordinal: u32) -> i32 {
     const FILES: [&[u8]; 3] = [
         b"ux0:data/nativeres/ge-oracle-1.bin\0",
         b"ux0:data/nativeres/ge-oracle-2.bin\0",
         b"ux0:data/nativeres/ge-oracle-3.bin\0",
     ];
+    sys::sceIoMkdir(b"ux0:data/nativeres\0".as_ptr(), 0o777);
     let fd = sys::sceIoOpen(FILES[ordinal as usize - 1].as_ptr(),
-        sys::SCE_O_WRONLY | sys::SCE_O_CREAT | sys::SCE_O_TRUNC, 0o600);
-    if fd < 0 { return false; }
+        sys::SCE_O_WRONLY | sys::SCE_O_CREAT | sys::SCE_O_TRUNC, 0o777);
+    if fd < 0 { return fd; }
     let write = |mut bytes: &[u8]| {
         while !bytes.is_empty() {
             let n = sys::sceIoWrite(fd, bytes.as_ptr().cast(), bytes.len() as u32);
-            if n <= 0 || n as usize > bytes.len() { return Err(()); }
+            if n <= 0 || n as usize > bytes.len() { return Err(if n < 0 { n } else { -1 }); }
             bytes = &bytes[n as usize..];
         }
         Ok(())
@@ -593,7 +594,7 @@ unsafe fn export_oracle_input(frame: &CapturedFrame, depth_addr: u32, depth_stri
         .and_then(|_| write(&depth_addr.to_le_bytes()))
         .and_then(|_| write(&depth_stride.to_le_bytes()));
     let closed = sys::sceIoClose(fd);
-    result.is_ok() && closed == 0
+    result.err().unwrap_or(closed.min(0))
 }
 
 #[inline(never)]
@@ -637,8 +638,8 @@ unsafe fn log_diagnostic_frame(
     let (trace_digest, depth_addr, depth_stride) = frame.canonical_trace_sha256();
     #[cfg(feature = "ge-oracle")]
     {
-        let saved = export_oracle_input(frame, depth_addr, depth_stride, ordinal);
-        user_log::line(format_args!("ge oracle capture ordinal={} frame={} saved={}", ordinal, frame.frame_number, saved));
+        let rc = export_oracle_input(frame, depth_addr, depth_stride, ordinal);
+        user_log::line(format_args!("ge oracle capture ordinal={} frame={} saved={} rc=0x{:08x}", ordinal, frame.frame_number, rc == 0, rc as u32));
     }
     let color_digest = color_sha.finalize();
 
@@ -673,11 +674,15 @@ unsafe fn log_diagnostic_frame(
     nativeres_core::sha256::format_hex(&trace_digest, &mut tr_hex);
     nativeres_core::sha256::format_hex(&color_digest, &mut col_hex);
     user_log::line(format_args!(
-        "OK: ge-gxm frame #{} evidence-in input={} render_input={} trace={}",
+        "OK: ge-gxm frame #{} evidence-in input={} trace={}",
         frame.frame_number,
         core::str::from_utf8(&in_hex).unwrap_or("?"),
-        core::str::from_utf8(&rin_hex).unwrap_or("?"),
         core::str::from_utf8(&tr_hex).unwrap_or("?")
+    ));
+    user_log::line(format_args!(
+        "OK: ge-gxm frame #{} render_input={}",
+        frame.frame_number,
+        core::str::from_utf8(&rin_hex).unwrap_or("?")
     ));
     if depth_ok {
         user_log::line(format_args!(
@@ -695,7 +700,7 @@ unsafe fn log_diagnostic_frame(
         ));
     }
     user_log::save();
-    if ordinal == if cfg!(feature = "ge-oracle") { 3 } else { 1 } {
+    if !cfg!(feature = "ge-oracle") && ordinal == 1 {
         user_log::finish();
     }
 }
@@ -1149,6 +1154,10 @@ pub(crate) fn render() -> bool {
         targets::clear_ge_shown();
         return false;
     }
+    // KNOWN DEFECT (unresolved, documented in docs/ge-milestones.md): this
+    // zero-copy bind races the worker context's redraw of the same surface;
+    // a blocking staged copy is correct but halves native throughput, so the
+    // async-safe restage (capture-thread fence polling) is the required fix.
     let shown = unsafe {
         targets::targets().present_ge_surface(frame.display_address, frame.frame_number, resp.surface, resp.width, resp.height, resp.pitch)
     };

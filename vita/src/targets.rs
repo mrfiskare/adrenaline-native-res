@@ -871,6 +871,22 @@ static GE_DIRECT_TEX: SingleThreaded<gxm::Texture> = SingleThreaded::new(NO_TEXT
 #[cfg(feature = "ge-gxm")]
 static GE_DIRECT_FRAME: AtomicU32 = AtomicU32::new(0);
 
+/// Private ge-oracle diagnostics: the bound surface and its stride, so the
+/// display pass can sample what is actually being shown.
+#[cfg(feature = "ge-oracle")]
+static GE_DIRECT_SURFACE: AtomicU32 = AtomicU32::new(0);
+#[cfg(feature = "ge-oracle")]
+static GE_DIRECT_SURF_STRIDE: AtomicU32 = AtomicU32::new(0);
+/// Cube-centre sample points of the 16-cube ge-bench scenes at 960x544.
+#[cfg(feature = "ge-oracle")]
+const TEAR_POINTS: [(u32, u32); 16] = [
+    (114, 220), (219, 220), (323, 220), (428, 220), (532, 220), (637, 220), (741, 220), (846, 220),
+    (114, 324), (219, 324), (323, 324), (428, 324), (532, 324), (637, 324), (741, 324), (846, 324),
+];
+#[cfg(feature = "ge-oracle")]
+static TEAR_STATE: SingleThreaded<(u32, u32, u32, u32, u32)> =
+    SingleThreaded::new((0, 0, 0, 0, 0)); // pass, torn, dark, bright, flips
+
 #[cfg(feature = "ge-gxm")]
 pub(crate) fn clear_ge_shown() {
     GE_PRESENT_SHOWN.store(-1, Ordering::Relaxed);
@@ -883,10 +899,13 @@ pub(crate) fn hold_ge_shown() -> bool {
 }
 
 impl Targets {
-    /// Bind a GPU-mapped linear A8B8G8R8 surface produced directly by `ge-gxm`
-    /// for zero-copy, zero-DMA presentation via the existing full-screen quad.
+    /// Bind a GPU-mapped linear A8B8G8R8 surface produced directly by `ge-gxm`.
+    /// Unused by the internal present path since the cross-context read/write
+    /// race fix: kept for experiments and external `register()` providers
+    /// that can prove their surface is never redrawn during presentation.
     /// Display thread only, outside a scene.
     #[cfg(feature = "ge-gxm")]
+    #[allow(dead_code)]
     pub(crate) unsafe fn present_ge_surface(
         &mut self,
         _address: u32,
@@ -924,6 +943,11 @@ impl Targets {
         gxm::sceGxmTextureSetVAddrMode(&mut tex, gxm::TEXTURE_ADDR_CLAMP);
         *GE_DIRECT_TEX.get() = tex;
         GE_DIRECT_FRAME.store(frame, Ordering::Relaxed);
+        #[cfg(feature = "ge-oracle")]
+        {
+            GE_DIRECT_SURFACE.store(data as u32, Ordering::Relaxed);
+            GE_DIRECT_SURF_STRIDE.store(stride, Ordering::Relaxed);
+        }
         GE_DIRECT_ACTIVE.store(true, Ordering::Relaxed);
         GE_PRESENT_SHOWN.store(-1, Ordering::Relaxed);
         true
@@ -1427,6 +1451,54 @@ pub fn present_frame() {
     #[cfg(feature = "ge-gxm")]
     {
         if GE_DIRECT_ACTIVE.load(Ordering::Relaxed) {
+            #[cfg(feature = "ge-oracle")]
+            {
+                // Sample what this display pass is about to show: the live
+                // worker surface, read as the display scene will sample it.
+                // A drawn cube centre is never the clear colour; a centre
+                // still at the clear colour says the GPU had not reached it.
+                let data = GE_DIRECT_SURFACE.load(Ordering::Relaxed) as *const u32;
+                let stride = GE_DIRECT_SURF_STRIDE.load(Ordering::Relaxed) as usize;
+                if !data.is_null() && stride >= TARGET_WIDTH as usize {
+                    let mut clear_centres = 0;
+                    for &(x, y) in TEAR_POINTS.iter() {
+                        let at = y as usize * stride + x as usize;
+                        // Safe: uncached GPU-mapped surface, a plain read.
+                        let pixel = unsafe { core::ptr::read_volatile(data.add(at)) };
+                        if pixel & 0x00ff_ffff == 0x0030_2010 {
+                            clear_centres += 1;
+                        }
+                    }
+                    let state = unsafe { TEAR_STATE.get() };
+                    // state: (pass, last 0 none/1 bright/2 dark, with_clear,
+                    // all_drawn, flips)
+                    state.0 += 1;
+                    let last = state.1;
+                    let is_dark = clear_centres > 0;
+                    if is_dark {
+                        state.2 += 1;
+                    } else {
+                        state.3 += 1;
+                    }
+                    state.1 = if is_dark { 2 } else { 1 };
+                    if (last == 1 && is_dark) || (last == 2 && !is_dark) {
+                        state.4 += 1;
+                    }
+                    if state.0 <= 100 && state.0 % 20 == 0 {
+                        crate::user_log::line(format_args!(
+                            "tear first100 pass={} with_clear={} all_drawn={}",
+                            state.0, state.2, state.3
+                        ));
+                    }
+                    if state.0 % 600 == 0 {
+                        crate::user_log::line(format_args!(
+                            "tear summary pass={} with_clear={} all_drawn={} flips={}",
+                            state.0, state.2, state.3, state.4
+                        ));
+                        crate::user_log::save();
+                    }
+                }
+            }
             // Safe: display thread only.
             let tex = unsafe { GE_DIRECT_TEX.get() };
             let copy_program = draw::copy_program();

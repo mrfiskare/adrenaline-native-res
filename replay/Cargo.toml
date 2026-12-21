@@ -2,6 +2,7 @@
 name = "nativeres-replay"
 version = "0.1.0"
 edition = "2021"
+default-run = "replay"
 license = "GPL-3.0-or-later"
 description = "Replays a frame dumped on the Vita and renders it to a PNG on the PC"
 
