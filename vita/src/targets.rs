@@ -900,9 +900,8 @@ pub(crate) fn hold_ge_shown() -> bool {
 
 impl Targets {
     /// Bind a GPU-mapped linear A8B8G8R8 surface produced directly by `ge-gxm`.
-    /// Unused by the internal present path since the cross-context read/write
-    /// race fix: kept for experiments and external `register()` providers
-    /// that can prove their surface is never redrawn during presentation.
+    /// The surface must be drawn on the display's GXM context, in scenes
+    /// submitted before the display's (`ge_gxm::render`).
     /// Display thread only, outside a scene.
     #[cfg(feature = "ge-gxm")]
     #[allow(dead_code)]
@@ -1453,10 +1452,10 @@ pub fn present_frame() {
         if GE_DIRECT_ACTIVE.load(Ordering::Relaxed) {
             #[cfg(feature = "ge-oracle")]
             {
-                // Sample what this display pass is about to show: the live
-                // worker surface, read as the display scene will sample it.
-                // A drawn cube centre is never the clear colour; a centre
-                // still at the clear colour says the GPU had not reached it.
+                // The surface this display pass is about to show, as the CPU
+                // sees it now: the GPU may still be drawing it, and the
+                // display scene samples it only afterwards. A centre at the
+                // clear colour is therefore no proof of a torn picture.
                 let data = GE_DIRECT_SURFACE.load(Ordering::Relaxed) as *const u32;
                 let stride = GE_DIRECT_SURF_STRIDE.load(Ordering::Relaxed) as usize;
                 if !data.is_null() && stride >= TARGET_WIDTH as usize {
