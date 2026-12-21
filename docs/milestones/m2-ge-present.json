@@ -1,0 +1,1333 @@
+{
+  "protocol": 1,
+  "milestone": "m2-ge-present",
+  "renderer": "ge-gxm",
+  "revision": "9477b67943843ba92ffebc1c5ba33f5035dfa028",
+  "tools": {
+    "ge-bench": "921721fd59570b0917aaae63671059cff7da173f",
+    "ge-vita-companion": "afec69b1597717213463d87bdd519bb726c6b105"
+  },
+  "helpers": {
+    "EBOOT.PBP": "912131ea2d0d3e990011456f5d234b4ee25f00cebb935afa12e7f5f430235d2f",
+    "gebench_boot.prx": "063dae6257738d9af1a5bdfd1348c1624ea273eda595106ee37c41f020e1b3b4",
+    "envprobe.vpk": "8e2f7dc68b80975edb107c23085b929ba08ac73cdfb3b3ae3514eb4b5b81f55a"
+  },
+  "artifacts": {
+    "off-adrenaline-native-res.suprx": "a60dc9a4c8601775b33f4b62bcca672425912a69da9167f91cf90248ea866a88",
+    "on-adrenaline-native-res.suprx": "f64d4f7572d808e4ed52fafb62694bdca17b01f18e55c986df9d5b1950d7d62a",
+    "off-nativeres.prx": "3f22f5dc15e5a0ff9ac7b74d58a6a0bfa43c9605ebb4efcffe6f75504f6d87ba",
+    "on-nativeres.prx": "3f22f5dc15e5a0ff9ac7b74d58a6a0bfa43c9605ebb4efcffe6f75504f6d87ba"
+  },
+  "conditions": "vita-lab-stock-adrenaline-8.0.2",
+  "scenes": [
+    "heavy",
+    "fps60",
+    "fps30",
+    "fps20",
+    "mixed",
+    "fallback"
+  ],
+  "overhead_scenes": [
+    "heavy",
+    "fps60",
+    "fallback"
+  ],
+  "runs": 2,
+  "build": {
+    "revision": "9477b67943843ba92ffebc1c5ba33f5035dfa028",
+    "working_tree": false,
+    "ge_bench": "921721fd59570b0917aaae63671059cff7da173f",
+    "renderer": "ge-gxm",
+    "artifacts": {
+      "off-adrenaline-native-res.suprx": "a60dc9a4c8601775b33f4b62bcca672425912a69da9167f91cf90248ea866a88",
+      "off-nativeres.prx": "3f22f5dc15e5a0ff9ac7b74d58a6a0bfa43c9605ebb4efcffe6f75504f6d87ba",
+      "on-adrenaline-native-res.suprx": "f64d4f7572d808e4ed52fafb62694bdca17b01f18e55c986df9d5b1950d7d62a",
+      "on-nativeres.prx": "3f22f5dc15e5a0ff9ac7b74d58a6a0bfa43c9605ebb4efcffe6f75504f6d87ba"
+    },
+    "instrumentation": {
+      "nativeres-measure.patch": "d0e13105104e5f3405e88347f4a14f4d253b203a054008a0cebee2f98659e9de",
+      "bench_measure.rs": "d6f78f365cdf83734cb3db70d8d5d51c1769578e8ac8f540613f69e47e093900"
+    },
+    "dependency": {
+      "package": "3fb2a1bce470db0ba7f0ea68dd347e02f54f71d55122b6d220fc66ea8784669d",
+      "eboot": "324ec71866de9eb6911a8c8308e9efc97a57237811da81398faa1a9a6fc539a5",
+      "revision": "8b519242b07e857184a1a7b8c37dd8d99f52cd84",
+      "tree": "6d54708272a953d136ba28068f551abd2e2994da",
+      "nativeres": "8140645230b629130330e36bafb4a6d48edeffd0",
+      "library_inputs": {
+        "include/ge.h": "4485cb9ebab69e0c794409a23de26bd7c626410411644f96b2b950b664618810",
+        "include/ge_gxm.h": "857ee17bac45faae28181094b142a1ce260a059f179e1826f5f1b600f2cd1087",
+        "build/vita/shader_bytes.h": "68410d69d47dc63f73643ea285c47f8faedf5684da40fb4c4a20043774420151",
+        "build/vita/libgegxm.a": "91be3229271e50f0d974089d55670f70e354ef2cca6fe638750f084c2c7af723",
+        "build/rust/armv7-sony-vita-newlibeabihf/release/libgefront.a": "3e5d59969d9ae7dc64d3dc72f3a69ee387c7a9903152ae709d29c8534b386f09"
+      },
+      "archives": {
+        "libgegxm-deterministic.a": "91be3229271e50f0d974089d55670f70e354ef2cca6fe638750f084c2c7af723",
+        "libgefront.a": "3e5d59969d9ae7dc64d3dc72f3a69ee387c7a9903152ae709d29c8534b386f09"
+      },
+      "plugin_object": "f42274c026138855ed08f933a24cccf6552d254b4daf24a4d3778039faebf156",
+      "bridge": {
+        "frame.c": "56466d78d30e6b41d7b1e87029b2831dfe37202fecc407f535a5e539995fb61e",
+        "frame.h": "649fcfe3da570418e0a66163f1db75fccb58f8ea02ebdd18eb11b0945a774a9d"
+      },
+      "toolchain": {
+        "cc": "10.3.0",
+        "rust": "rustc 1.101.0-nightly (21b707e3f 2026-09-30)"
+      }
+    }
+  },
+  "overhead": {
+    "heavy": {
+      "run": "20261221-024856-overhead-heavy",
+      "directory": "local/runs/20261221-024856-overhead-heavy",
+      "platform": "vita",
+      "ok": true,
+      "scene": "heavy",
+      "package": "f64d4f7572d808e4ed52fafb62694bdca17b01f18e55c986df9d5b1950d7d62a",
+      "setups": {
+        "stock": {
+          "game_fps": [
+            33.167,
+            33.139
+          ],
+          "draw_ms": [
+            30.153,
+            30.156
+          ],
+          "percent_vs_stock": 0.0
+        },
+        "nativeres": {
+          "game_fps": [
+            32.368,
+            32.368
+          ],
+          "draw_ms": [
+            30.864,
+            30.865
+          ],
+          "percent_vs_stock": 2.355
+        },
+        "recorder": {
+          "game_fps": [
+            32.368,
+            32.368
+          ],
+          "draw_ms": [
+            30.863,
+            30.864
+          ],
+          "percent_vs_stock": 2.351
+        }
+      },
+      "psp_clocks": [
+        [
+          "psp_cpu=222",
+          "psp_bus=111"
+        ],
+        [
+          "psp_cpu=222",
+          "psp_bus=111"
+        ],
+        [
+          "psp_cpu=222",
+          "psp_bus=111"
+        ],
+        [
+          "psp_cpu=222",
+          "psp_bus=111"
+        ],
+        [
+          "psp_cpu=222",
+          "psp_bus=111"
+        ],
+        [
+          "psp_cpu=222",
+          "psp_bus=111"
+        ]
+      ]
+    },
+    "fps60": {
+      "run": "20261221-025917-overhead-fps60",
+      "directory": "local/runs/20261221-025917-overhead-fps60",
+      "platform": "vita",
+      "ok": true,
+      "scene": "fps60",
+      "package": "f64d4f7572d808e4ed52fafb62694bdca17b01f18e55c986df9d5b1950d7d62a",
+      "setups": {
+        "stock": {
+          "game_fps": [
+            59.94,
+            59.94
+          ],
+          "draw_ms": [
+            10.69,
+            10.689
+          ],
+          "percent_vs_stock": 0.0
+        },
+        "nativeres": {
+          "game_fps": [
+            59.94,
+            59.94
+          ],
+          "draw_ms": [
+            10.94,
+            10.942
+          ],
+          "percent_vs_stock": 2.353
+        },
+        "recorder": {
+          "game_fps": [
+            59.94,
+            59.94
+          ],
+          "draw_ms": [
+            10.939,
+            10.944
+          ],
+          "percent_vs_stock": 2.357
+        }
+      },
+      "psp_clocks": [
+        [
+          "psp_cpu=222",
+          "psp_bus=111"
+        ],
+        [
+          "psp_cpu=222",
+          "psp_bus=111"
+        ],
+        [
+          "psp_cpu=222",
+          "psp_bus=111"
+        ],
+        [
+          "psp_cpu=222",
+          "psp_bus=111"
+        ],
+        [
+          "psp_cpu=222",
+          "psp_bus=111"
+        ],
+        [
+          "psp_cpu=222",
+          "psp_bus=111"
+        ]
+      ]
+    },
+    "fallback": {
+      "run": "20261221-030937-overhead-fallback",
+      "directory": "local/runs/20261221-030937-overhead-fallback",
+      "platform": "vita",
+      "ok": true,
+      "scene": "fallback",
+      "package": "f64d4f7572d808e4ed52fafb62694bdca17b01f18e55c986df9d5b1950d7d62a",
+      "setups": {
+        "stock": {
+          "game_fps": [
+            59.94,
+            59.94
+          ],
+          "draw_ms": [
+            7.174,
+            7.173
+          ],
+          "percent_vs_stock": 0.0
+        },
+        "nativeres": {
+          "game_fps": [
+            59.94,
+            59.94
+          ],
+          "draw_ms": [
+            7.298,
+            7.302
+          ],
+          "percent_vs_stock": 1.763
+        },
+        "recorder": {
+          "game_fps": [
+            59.94,
+            59.94
+          ],
+          "draw_ms": [
+            7.301,
+            7.303
+          ],
+          "percent_vs_stock": 1.791
+        }
+      },
+      "psp_clocks": [
+        [
+          "psp_cpu=222",
+          "psp_bus=111"
+        ],
+        [
+          "psp_cpu=222",
+          "psp_bus=111"
+        ],
+        [
+          "psp_cpu=222",
+          "psp_bus=111"
+        ],
+        [
+          "psp_cpu=222",
+          "psp_bus=111"
+        ],
+        [
+          "psp_cpu=222",
+          "psp_bus=111"
+        ],
+        [
+          "psp_cpu=222",
+          "psp_bus=111"
+        ]
+      ]
+    }
+  },
+  "live": {
+    "heavy": [
+      {
+        "result": {
+          "run": "20261221-032026-live-heavy",
+          "directory": "local/runs/20261221-032026-live-heavy",
+          "platform": "vita",
+          "ok": true,
+          "scene": "heavy",
+          "build": "9477b67943843ba92ffebc1c5ba33f5035dfa028",
+          "package": "f64d4f7572d808e4ed52fafb62694bdca17b01f18e55c986df9d5b1950d7d62a",
+          "files": {
+            "960x544": "local/runs/20261221-032026-live-heavy/run.tsv"
+          },
+          "env": {
+            "firmware": "3.65",
+            "cpu_mhz": "444",
+            "gpu_mhz": "222",
+            "bus_mhz": "222"
+          },
+          "game_fps": 32.354,
+          "native_fps": 19.98,
+          "repeats": 0,
+          "fallbacks": 0
+        },
+        "meta": {
+          "boundary": "display-setbuf",
+          "build": "9477b67943843ba92ffebc1c5ba33f5035dfa028",
+          "bus_mhz": "222",
+          "clock_policy": "fixed",
+          "cpu_mhz": "444",
+          "firmware": "3.65",
+          "gpu_mhz": "222",
+          "host": "ps-vita;vitacompanion-loaded",
+          "instrumentation": "bench-measure;gpu-drain=off",
+          "package": "f64d4f7572d808e4ed52fafb62694bdca17b01f18e55c986df9d5b1950d7d62a",
+          "patch": "nativeres-measure-v2",
+          "platform": "vita",
+          "resolution": "960x544",
+          "scene": "gebench-heavy-v1",
+          "settings": "nativeres-defaults;psp_cpu=222;psp_bus=111",
+          "source": "nativeres-gb1",
+          "synthetic": "true",
+          "variant": "fork",
+          "warmup_ms": "30000",
+          "window_ms": "30000"
+        },
+        "metrics": {
+          "game.intervals": 970.0,
+          "game.mean": 30.907772164948454,
+          "game.p50": 30.96600000000035,
+          "game.p95": 31.564999999995052,
+          "game.p99": 31.947999999996682,
+          "game.one_percent_low": 31.266219351288935,
+          "game.interval_fps": 32.354321581743406,
+          "native.intervals": 598.0,
+          "native.mean": 50.04947157190637,
+          "native.p50": 50.008999999998196,
+          "native.p95": 51.36500000000524,
+          "native.p99": 52.11200000000099,
+          "native.one_percent_low": 19.127407662440305,
+          "native.interval_fps": 19.980230931375452,
+          "game.total": 971.0,
+          "native.total": 599.0,
+          "capture.direct_bytes.total": 22868992.0,
+          "capture.copy.observations": 971.0,
+          "capture.copy.mean": 0.0,
+          "capture.copy.max": 0.0,
+          "capture.cpu.observations": 971.0,
+          "capture.cpu.mean": 1592.4243048403707,
+          "capture.cpu.max": 2240.0,
+          "capture.run.observations": 971.0,
+          "capture.run.mean": 2225.582904222451,
+          "capture.run.max": 2409.0,
+          "capture.stream_wait.observations": 971.0,
+          "capture.stream_wait.mean": 0.0,
+          "capture.stream_wait.max": 0.0,
+          "queue_to_setbuf.observations": 599.0,
+          "queue_to_setbuf.mean": 24167.90651085142,
+          "queue_to_setbuf.max": 25917.0,
+          "recorder.busy.observations": 971.0,
+          "recorder.busy.mean": 0.0,
+          "recorder.busy.max": 0.0,
+          "repeat.total": 0,
+          "fallback.total": 0
+        }
+      },
+      {
+        "result": {
+          "run": "20261221-032155-live-heavy",
+          "directory": "local/runs/20261221-032155-live-heavy",
+          "platform": "vita",
+          "ok": true,
+          "scene": "heavy",
+          "build": "9477b67943843ba92ffebc1c5ba33f5035dfa028",
+          "package": "f64d4f7572d808e4ed52fafb62694bdca17b01f18e55c986df9d5b1950d7d62a",
+          "files": {
+            "960x544": "local/runs/20261221-032155-live-heavy/run.tsv"
+          },
+          "env": {
+            "firmware": "3.65",
+            "cpu_mhz": "444",
+            "gpu_mhz": "222",
+            "bus_mhz": "222"
+          },
+          "game_fps": 32.354,
+          "native_fps": 19.981,
+          "repeats": 0,
+          "fallbacks": 0
+        },
+        "meta": {
+          "boundary": "display-setbuf",
+          "build": "9477b67943843ba92ffebc1c5ba33f5035dfa028",
+          "bus_mhz": "222",
+          "clock_policy": "fixed",
+          "cpu_mhz": "444",
+          "firmware": "3.65",
+          "gpu_mhz": "222",
+          "host": "ps-vita;vitacompanion-loaded",
+          "instrumentation": "bench-measure;gpu-drain=off",
+          "package": "f64d4f7572d808e4ed52fafb62694bdca17b01f18e55c986df9d5b1950d7d62a",
+          "patch": "nativeres-measure-v2",
+          "platform": "vita",
+          "resolution": "960x544",
+          "scene": "gebench-heavy-v1",
+          "settings": "nativeres-defaults;psp_cpu=222;psp_bus=111",
+          "source": "nativeres-gb1",
+          "synthetic": "true",
+          "variant": "fork",
+          "warmup_ms": "30000",
+          "window_ms": "30000"
+        },
+        "metrics": {
+          "game.intervals": 970.0,
+          "game.mean": 30.90849484536082,
+          "game.p50": 30.96100000000297,
+          "game.p95": 31.560000000004948,
+          "game.p99": 31.943999999995867,
+          "game.one_percent_low": 31.264068830973244,
+          "game.interval_fps": 32.353565096040064,
+          "native.intervals": 598.0,
+          "native.mean": 50.04852341137128,
+          "native.p50": 50.02799999999843,
+          "native.p95": 51.382000000005064,
+          "native.p99": 51.958999999995285,
+          "native.one_percent_low": 19.202457914612676,
+          "native.interval_fps": 19.980609453360916,
+          "game.total": 971.0,
+          "native.total": 599.0,
+          "capture.direct_bytes.total": 22868992.0,
+          "capture.copy.observations": 971.0,
+          "capture.copy.mean": 0.0,
+          "capture.copy.max": 0.0,
+          "capture.cpu.observations": 971.0,
+          "capture.cpu.mean": 1594.406797116375,
+          "capture.cpu.max": 2271.0,
+          "capture.run.observations": 971.0,
+          "capture.run.mean": 2224.7682801235837,
+          "capture.run.max": 2447.0,
+          "capture.stream_wait.observations": 971.0,
+          "capture.stream_wait.mean": 0.0,
+          "capture.stream_wait.max": 0.0,
+          "queue_to_setbuf.observations": 599.0,
+          "queue_to_setbuf.mean": 24185.07512520868,
+          "queue_to_setbuf.max": 25968.0,
+          "recorder.busy.observations": 971.0,
+          "recorder.busy.mean": 0.0,
+          "recorder.busy.max": 0.0,
+          "repeat.total": 0,
+          "fallback.total": 0
+        }
+      }
+    ],
+    "fps60": [
+      {
+        "result": {
+          "run": "20261221-032323-live-fps60",
+          "directory": "local/runs/20261221-032323-live-fps60",
+          "platform": "vita",
+          "ok": true,
+          "scene": "fps60",
+          "build": "9477b67943843ba92ffebc1c5ba33f5035dfa028",
+          "package": "f64d4f7572d808e4ed52fafb62694bdca17b01f18e55c986df9d5b1950d7d62a",
+          "files": {
+            "960x544": "local/runs/20261221-032323-live-fps60/run.tsv"
+          },
+          "env": {
+            "firmware": "3.65",
+            "cpu_mhz": "444",
+            "gpu_mhz": "222",
+            "bus_mhz": "222"
+          },
+          "game_fps": 59.94,
+          "native_fps": 47.321,
+          "repeats": 227,
+          "fallbacks": 0
+        },
+        "meta": {
+          "boundary": "display-setbuf",
+          "build": "9477b67943843ba92ffebc1c5ba33f5035dfa028",
+          "bus_mhz": "222",
+          "clock_policy": "fixed",
+          "cpu_mhz": "444",
+          "firmware": "3.65",
+          "gpu_mhz": "222",
+          "host": "ps-vita;vitacompanion-loaded",
+          "instrumentation": "bench-measure;gpu-drain=off",
+          "package": "f64d4f7572d808e4ed52fafb62694bdca17b01f18e55c986df9d5b1950d7d62a",
+          "patch": "nativeres-measure-v2",
+          "platform": "vita",
+          "resolution": "960x544",
+          "scene": "gebench-fps60-v1",
+          "settings": "nativeres-defaults;psp_cpu=222;psp_bus=111",
+          "source": "nativeres-gb1",
+          "synthetic": "true",
+          "variant": "fork",
+          "warmup_ms": "30000",
+          "window_ms": "30000"
+        },
+        "metrics": {
+          "game.intervals": 1797.0,
+          "game.mean": 16.68333555926538,
+          "game.p50": 16.68300000000454,
+          "game.p95": 16.688999999998487,
+          "game.p99": 16.69499999999971,
+          "game.one_percent_low": 59.88701316848756,
+          "game.interval_fps": 59.940051942708344,
+          "native.intervals": 1418.0,
+          "native.mean": 21.132316643159378,
+          "native.p50": 18.21600000000035,
+          "native.p95": 33.08400000000256,
+          "native.p99": 43.129000000000815,
+          "native.one_percent_low": 22.589919173269973,
+          "native.interval_fps": 47.32088851809365,
+          "game.total": 1798.0,
+          "native.total": 1419.0,
+          "repeat.total": 227.0,
+          "capture.direct_bytes.total": 36823040.0,
+          "capture.copy.observations": 1798.0,
+          "capture.copy.mean": 0.0,
+          "capture.copy.max": 0.0,
+          "capture.cpu.observations": 1798.0,
+          "capture.cpu.mean": 645.0222469410456,
+          "capture.cpu.max": 1329.0,
+          "capture.run.observations": 1798.0,
+          "capture.run.mean": 1029.7786429365963,
+          "capture.run.max": 1182.0,
+          "capture.stream_wait.observations": 1798.0,
+          "capture.stream_wait.mean": 0.0,
+          "capture.stream_wait.max": 0.0,
+          "queue_to_setbuf.observations": 1646.0,
+          "queue_to_setbuf.mean": 21497.448359659782,
+          "queue_to_setbuf.max": 34606.0,
+          "recorder.busy.observations": 1798.0,
+          "recorder.busy.mean": 0.0,
+          "recorder.busy.max": 0.0,
+          "fallback.total": 0
+        }
+      },
+      {
+        "result": {
+          "run": "20261221-032452-live-fps60",
+          "directory": "local/runs/20261221-032452-live-fps60",
+          "platform": "vita",
+          "ok": true,
+          "scene": "fps60",
+          "build": "9477b67943843ba92ffebc1c5ba33f5035dfa028",
+          "package": "f64d4f7572d808e4ed52fafb62694bdca17b01f18e55c986df9d5b1950d7d62a",
+          "files": {
+            "960x544": "local/runs/20261221-032452-live-fps60/run.tsv"
+          },
+          "env": {
+            "firmware": "3.65",
+            "cpu_mhz": "444",
+            "gpu_mhz": "222",
+            "bus_mhz": "222"
+          },
+          "game_fps": 59.94,
+          "native_fps": 46.926,
+          "repeats": 259,
+          "fallbacks": 0
+        },
+        "meta": {
+          "boundary": "display-setbuf",
+          "build": "9477b67943843ba92ffebc1c5ba33f5035dfa028",
+          "bus_mhz": "222",
+          "clock_policy": "fixed",
+          "cpu_mhz": "444",
+          "firmware": "3.65",
+          "gpu_mhz": "222",
+          "host": "ps-vita;vitacompanion-loaded",
+          "instrumentation": "bench-measure;gpu-drain=off",
+          "package": "f64d4f7572d808e4ed52fafb62694bdca17b01f18e55c986df9d5b1950d7d62a",
+          "patch": "nativeres-measure-v2",
+          "platform": "vita",
+          "resolution": "960x544",
+          "scene": "gebench-fps60-v1",
+          "settings": "nativeres-defaults;psp_cpu=222;psp_bus=111",
+          "source": "nativeres-gb1",
+          "synthetic": "true",
+          "variant": "fork",
+          "warmup_ms": "30000",
+          "window_ms": "30000"
+        },
+        "metrics": {
+          "game.intervals": 1797.0,
+          "game.mean": 16.683332776850186,
+          "game.p50": 16.68300000000454,
+          "game.p95": 16.6929999999993,
+          "game.p99": 16.695999999996275,
+          "game.one_percent_low": 59.89059983762653,
+          "game.interval_fps": 59.94006193939866,
+          "native.intervals": 1406.0,
+          "native.mean": 21.31036699857751,
+          "native.p50": 18.252000000000407,
+          "native.p95": 33.05800000000454,
+          "native.p99": 43.04200000000128,
+          "native.one_percent_low": 22.847673040659814,
+          "native.interval_fps": 46.92551752237543,
+          "game.total": 1798.0,
+          "native.total": 1407.0,
+          "repeat.total": 259.0,
+          "capture.direct_bytes.total": 36823040.0,
+          "capture.copy.observations": 1798.0,
+          "capture.copy.mean": 0.0,
+          "capture.copy.max": 0.0,
+          "capture.cpu.observations": 1798.0,
+          "capture.cpu.mean": 641.285873192436,
+          "capture.cpu.max": 1297.0,
+          "capture.run.observations": 1798.0,
+          "capture.run.mean": 1029.2825361512791,
+          "capture.run.max": 1242.0,
+          "capture.stream_wait.observations": 1798.0,
+          "capture.stream_wait.mean": 0.0,
+          "capture.stream_wait.max": 0.0,
+          "queue_to_setbuf.observations": 1666.0,
+          "queue_to_setbuf.mean": 21272.713085234092,
+          "queue_to_setbuf.max": 34601.0,
+          "recorder.busy.observations": 1798.0,
+          "recorder.busy.mean": 0.0,
+          "recorder.busy.max": 0.0,
+          "fallback.total": 0
+        }
+      }
+    ],
+    "fps30": [
+      {
+        "result": {
+          "run": "20261221-032620-live-fps30",
+          "directory": "local/runs/20261221-032620-live-fps30",
+          "platform": "vita",
+          "ok": true,
+          "scene": "fps30",
+          "build": "9477b67943843ba92ffebc1c5ba33f5035dfa028",
+          "package": "f64d4f7572d808e4ed52fafb62694bdca17b01f18e55c986df9d5b1950d7d62a",
+          "files": {
+            "960x544": "local/runs/20261221-032620-live-fps30/run.tsv"
+          },
+          "env": {
+            "firmware": "3.65",
+            "cpu_mhz": "444",
+            "gpu_mhz": "222",
+            "bus_mhz": "222"
+          },
+          "game_fps": 29.97,
+          "native_fps": 29.972,
+          "repeats": 899,
+          "fallbacks": 0
+        },
+        "meta": {
+          "boundary": "display-setbuf",
+          "build": "9477b67943843ba92ffebc1c5ba33f5035dfa028",
+          "bus_mhz": "222",
+          "clock_policy": "fixed",
+          "cpu_mhz": "444",
+          "firmware": "3.65",
+          "gpu_mhz": "222",
+          "host": "ps-vita;vitacompanion-loaded",
+          "instrumentation": "bench-measure;gpu-drain=off",
+          "package": "f64d4f7572d808e4ed52fafb62694bdca17b01f18e55c986df9d5b1950d7d62a",
+          "patch": "nativeres-measure-v2",
+          "platform": "vita",
+          "resolution": "960x544",
+          "scene": "gebench-fps30-v1",
+          "settings": "nativeres-defaults;psp_cpu=222;psp_bus=111",
+          "source": "nativeres-gb1",
+          "synthetic": "true",
+          "variant": "fork",
+          "warmup_ms": "30000",
+          "window_ms": "30000"
+        },
+        "metrics": {
+          "game.intervals": 898.0,
+          "game.mean": 33.36666703786225,
+          "game.p50": 33.36699999999837,
+          "game.p95": 33.37399999999616,
+          "game.p99": 33.37799999999697,
+          "game.one_percent_low": 29.959454871074215,
+          "game.interval_fps": 29.9700296366211,
+          "native.intervals": 898.0,
+          "native.mean": 33.36450111358579,
+          "native.p50": 33.354999999995925,
+          "native.p95": 34.73099999999977,
+          "native.p99": 35.41500000000087,
+          "native.one_percent_low": 28.162226943740837,
+          "native.interval_fps": 29.97197520189526,
+          "game.total": 899.0,
+          "native.total": 899.0,
+          "repeat.total": 899.0,
+          "capture.direct_bytes.total": 18411520.0,
+          "capture.copy.observations": 899.0,
+          "capture.copy.mean": 0.0,
+          "capture.copy.max": 0.0,
+          "capture.cpu.observations": 899.0,
+          "capture.cpu.mean": 666.9588431590656,
+          "capture.cpu.max": 1328.0,
+          "capture.run.observations": 899.0,
+          "capture.run.mean": 1244.4927697441601,
+          "capture.run.max": 1362.0,
+          "capture.stream_wait.observations": 899.0,
+          "capture.stream_wait.mean": 0.0,
+          "capture.stream_wait.max": 0.0,
+          "queue_to_setbuf.observations": 1798.0,
+          "queue_to_setbuf.mean": 18840.957174638486,
+          "queue_to_setbuf.max": 21575.0,
+          "recorder.busy.observations": 899.0,
+          "recorder.busy.mean": 0.0,
+          "recorder.busy.max": 0.0,
+          "fallback.total": 0
+        }
+      },
+      {
+        "result": {
+          "run": "20261221-032749-live-fps30",
+          "directory": "local/runs/20261221-032749-live-fps30",
+          "platform": "vita",
+          "ok": true,
+          "scene": "fps30",
+          "build": "9477b67943843ba92ffebc1c5ba33f5035dfa028",
+          "package": "f64d4f7572d808e4ed52fafb62694bdca17b01f18e55c986df9d5b1950d7d62a",
+          "files": {
+            "960x544": "local/runs/20261221-032749-live-fps30/run.tsv"
+          },
+          "env": {
+            "firmware": "3.65",
+            "cpu_mhz": "444",
+            "gpu_mhz": "222",
+            "bus_mhz": "222"
+          },
+          "game_fps": 29.97,
+          "native_fps": 29.971,
+          "repeats": 899,
+          "fallbacks": 0
+        },
+        "meta": {
+          "boundary": "display-setbuf",
+          "build": "9477b67943843ba92ffebc1c5ba33f5035dfa028",
+          "bus_mhz": "222",
+          "clock_policy": "fixed",
+          "cpu_mhz": "444",
+          "firmware": "3.65",
+          "gpu_mhz": "222",
+          "host": "ps-vita;vitacompanion-loaded",
+          "instrumentation": "bench-measure;gpu-drain=off",
+          "package": "f64d4f7572d808e4ed52fafb62694bdca17b01f18e55c986df9d5b1950d7d62a",
+          "patch": "nativeres-measure-v2",
+          "platform": "vita",
+          "resolution": "960x544",
+          "scene": "gebench-fps30-v1",
+          "settings": "nativeres-defaults;psp_cpu=222;psp_bus=111",
+          "source": "nativeres-gb1",
+          "synthetic": "true",
+          "variant": "fork",
+          "warmup_ms": "30000",
+          "window_ms": "30000"
+        },
+        "metrics": {
+          "game.intervals": 898.0,
+          "game.mean": 33.366663697105075,
+          "game.p50": 33.36699999999837,
+          "game.p95": 33.37700000000041,
+          "game.p99": 33.37800000000425,
+          "game.one_percent_low": 29.959654332162888,
+          "game.interval_fps": 29.970032637298438,
+          "native.intervals": 898.0,
+          "native.mean": 33.365429844098024,
+          "native.p50": 33.387000000002445,
+          "native.p95": 34.76800000000367,
+          "native.p99": 35.346999999994296,
+          "native.one_percent_low": 28.042362662528916,
+          "native.interval_fps": 29.971140928576677,
+          "game.total": 899.0,
+          "native.total": 899.0,
+          "repeat.total": 899.0,
+          "capture.direct_bytes.total": 18411520.0,
+          "capture.copy.observations": 899.0,
+          "capture.copy.mean": 0.0,
+          "capture.copy.max": 0.0,
+          "capture.cpu.observations": 899.0,
+          "capture.cpu.mean": 671.9176863181312,
+          "capture.cpu.max": 1343.0,
+          "capture.run.observations": 899.0,
+          "capture.run.mean": 1241.3147942157952,
+          "capture.run.max": 1364.0,
+          "capture.stream_wait.observations": 899.0,
+          "capture.stream_wait.mean": 0.0,
+          "capture.stream_wait.max": 0.0,
+          "queue_to_setbuf.observations": 1798.0,
+          "queue_to_setbuf.mean": 18843.5978865406,
+          "queue_to_setbuf.max": 21424.0,
+          "recorder.busy.observations": 899.0,
+          "recorder.busy.mean": 0.0,
+          "recorder.busy.max": 0.0,
+          "fallback.total": 0
+        }
+      }
+    ],
+    "fps20": [
+      {
+        "result": {
+          "run": "20261221-032918-live-fps20",
+          "directory": "local/runs/20261221-032918-live-fps20",
+          "platform": "vita",
+          "ok": true,
+          "scene": "fps20",
+          "build": "9477b67943843ba92ffebc1c5ba33f5035dfa028",
+          "package": "f64d4f7572d808e4ed52fafb62694bdca17b01f18e55c986df9d5b1950d7d62a",
+          "files": {
+            "960x544": "local/runs/20261221-032918-live-fps20/run.tsv"
+          },
+          "env": {
+            "firmware": "3.65",
+            "cpu_mhz": "444",
+            "gpu_mhz": "222",
+            "bus_mhz": "222"
+          },
+          "game_fps": 19.98,
+          "native_fps": 19.981,
+          "repeats": 1199,
+          "fallbacks": 0
+        },
+        "meta": {
+          "boundary": "display-setbuf",
+          "build": "9477b67943843ba92ffebc1c5ba33f5035dfa028",
+          "bus_mhz": "222",
+          "clock_policy": "fixed",
+          "cpu_mhz": "444",
+          "firmware": "3.65",
+          "gpu_mhz": "222",
+          "host": "ps-vita;vitacompanion-loaded",
+          "instrumentation": "bench-measure;gpu-drain=off",
+          "package": "f64d4f7572d808e4ed52fafb62694bdca17b01f18e55c986df9d5b1950d7d62a",
+          "patch": "nativeres-measure-v2",
+          "platform": "vita",
+          "resolution": "960x544",
+          "scene": "gebench-fps20-v1",
+          "settings": "nativeres-defaults;psp_cpu=222;psp_bus=111",
+          "source": "nativeres-gb1",
+          "synthetic": "true",
+          "variant": "fork",
+          "warmup_ms": "30000",
+          "window_ms": "30000"
+        },
+        "metrics": {
+          "game.intervals": 598.0,
+          "game.mean": 50.049986622073554,
+          "game.p50": 50.049999999995634,
+          "game.p95": 50.05600000000413,
+          "game.p99": 50.0570000000007,
+          "game.one_percent_low": 19.977225962402578,
+          "game.interval_fps": 19.98002532050568,
+          "native.intervals": 599.0,
+          "native.mean": 50.04775125208686,
+          "native.p50": 50.044999999998254,
+          "native.p95": 51.67399999999907,
+          "native.p99": 52.41899999999441,
+          "native.one_percent_low": 18.99906587926136,
+          "native.interval_fps": 19.980917723217438,
+          "game.total": 599.0,
+          "native.total": 600.0,
+          "repeat.total": 1199.0,
+          "capture.direct_bytes.total": 12267520.0,
+          "capture.copy.observations": 599.0,
+          "capture.copy.mean": 0.0,
+          "capture.copy.max": 0.0,
+          "capture.cpu.observations": 599.0,
+          "capture.cpu.mean": 657.6744574290484,
+          "capture.cpu.max": 1310.0,
+          "capture.run.observations": 599.0,
+          "capture.run.mean": 1448.8430717863105,
+          "capture.run.max": 1575.0,
+          "capture.stream_wait.observations": 599.0,
+          "capture.stream_wait.mean": 0.0,
+          "capture.stream_wait.max": 0.0,
+          "queue_to_setbuf.observations": 1799.0,
+          "queue_to_setbuf.mean": 16810.181767648693,
+          "queue_to_setbuf.max": 21716.0,
+          "recorder.busy.observations": 599.0,
+          "recorder.busy.mean": 0.0,
+          "recorder.busy.max": 0.0,
+          "fallback.total": 0
+        }
+      },
+      {
+        "result": {
+          "run": "20261221-033046-live-fps20",
+          "directory": "local/runs/20261221-033046-live-fps20",
+          "platform": "vita",
+          "ok": true,
+          "scene": "fps20",
+          "build": "9477b67943843ba92ffebc1c5ba33f5035dfa028",
+          "package": "f64d4f7572d808e4ed52fafb62694bdca17b01f18e55c986df9d5b1950d7d62a",
+          "files": {
+            "960x544": "local/runs/20261221-033046-live-fps20/run.tsv"
+          },
+          "env": {
+            "firmware": "3.65",
+            "cpu_mhz": "444",
+            "gpu_mhz": "222",
+            "bus_mhz": "222"
+          },
+          "game_fps": 19.98,
+          "native_fps": 19.981,
+          "repeats": 1199,
+          "fallbacks": 0
+        },
+        "meta": {
+          "boundary": "display-setbuf",
+          "build": "9477b67943843ba92ffebc1c5ba33f5035dfa028",
+          "bus_mhz": "222",
+          "clock_policy": "fixed",
+          "cpu_mhz": "444",
+          "firmware": "3.65",
+          "gpu_mhz": "222",
+          "host": "ps-vita;vitacompanion-loaded",
+          "instrumentation": "bench-measure;gpu-drain=off",
+          "package": "f64d4f7572d808e4ed52fafb62694bdca17b01f18e55c986df9d5b1950d7d62a",
+          "patch": "nativeres-measure-v2",
+          "platform": "vita",
+          "resolution": "960x544",
+          "scene": "gebench-fps20-v1",
+          "settings": "nativeres-defaults;psp_cpu=222;psp_bus=111",
+          "source": "nativeres-gb1",
+          "synthetic": "true",
+          "variant": "fork",
+          "warmup_ms": "30000",
+          "window_ms": "30000"
+        },
+        "metrics": {
+          "game.intervals": 598.0,
+          "game.mean": 50.04999999999998,
+          "game.p50": 50.049999999995634,
+          "game.p95": 50.059000000001106,
+          "game.p99": 50.05999999999767,
+          "game.one_percent_low": 19.975962258748343,
+          "game.interval_fps": 19.980019980019986,
+          "native.intervals": 599.0,
+          "native.mean": 50.04657762938226,
+          "native.p50": 50.01900000000023,
+          "native.p95": 51.705000000001746,
+          "native.p99": 52.279000000009546,
+          "native.one_percent_low": 19.06626161452999,
+          "native.interval_fps": 19.98138628789877,
+          "game.total": 599.0,
+          "native.total": 600.0,
+          "repeat.total": 1199.0,
+          "capture.direct_bytes.total": 12267520.0,
+          "capture.copy.observations": 599.0,
+          "capture.copy.mean": 0.0,
+          "capture.copy.max": 0.0,
+          "capture.cpu.observations": 599.0,
+          "capture.cpu.mean": 653.288814691152,
+          "capture.cpu.max": 1307.0,
+          "capture.run.observations": 599.0,
+          "capture.run.mean": 1443.7045075125209,
+          "capture.run.max": 1624.0,
+          "capture.stream_wait.observations": 599.0,
+          "capture.stream_wait.mean": 0.0,
+          "capture.stream_wait.max": 0.0,
+          "queue_to_setbuf.observations": 1799.0,
+          "queue_to_setbuf.mean": 16798.60200111173,
+          "queue_to_setbuf.max": 21774.0,
+          "recorder.busy.observations": 599.0,
+          "recorder.busy.mean": 0.0,
+          "recorder.busy.max": 0.0,
+          "fallback.total": 0
+        }
+      }
+    ],
+    "mixed": [
+      {
+        "result": {
+          "run": "20261221-033215-live-mixed",
+          "directory": "local/runs/20261221-033215-live-mixed",
+          "platform": "vita",
+          "ok": true,
+          "scene": "mixed",
+          "build": "9477b67943843ba92ffebc1c5ba33f5035dfa028",
+          "package": "f64d4f7572d808e4ed52fafb62694bdca17b01f18e55c986df9d5b1950d7d62a",
+          "files": {
+            "960x544": "local/runs/20261221-033215-live-mixed/run.tsv"
+          },
+          "env": {
+            "firmware": "3.65",
+            "cpu_mhz": "444",
+            "gpu_mhz": "222",
+            "bus_mhz": "222"
+          },
+          "game_fps": 36.686,
+          "native_fps": 32.754,
+          "repeats": 766,
+          "fallbacks": 0
+        },
+        "meta": {
+          "boundary": "display-setbuf",
+          "build": "9477b67943843ba92ffebc1c5ba33f5035dfa028",
+          "bus_mhz": "222",
+          "clock_policy": "fixed",
+          "cpu_mhz": "444",
+          "firmware": "3.65",
+          "gpu_mhz": "222",
+          "host": "ps-vita;vitacompanion-loaded",
+          "instrumentation": "bench-measure;gpu-drain=off",
+          "package": "f64d4f7572d808e4ed52fafb62694bdca17b01f18e55c986df9d5b1950d7d62a",
+          "patch": "nativeres-measure-v2",
+          "platform": "vita",
+          "resolution": "960x544",
+          "scene": "gebench-mixed-v1",
+          "settings": "nativeres-defaults;psp_cpu=222;psp_bus=111",
+          "source": "nativeres-gb1",
+          "synthetic": "true",
+          "variant": "fork",
+          "warmup_ms": "30000",
+          "window_ms": "30000"
+        },
+        "metrics": {
+          "game.intervals": 1098.0,
+          "game.mean": 27.25856193078331,
+          "game.p50": 16.69000000000233,
+          "game.p95": 50.050999999999476,
+          "game.p99": 50.05599999999686,
+          "game.one_percent_low": 19.97762505993334,
+          "game.interval_fps": 36.68572107872984,
+          "native.intervals": 982.0,
+          "native.mean": 30.53028818737272,
+          "native.p50": 32.33999999999651,
+          "native.p95": 50.63500000000204,
+          "native.p99": 51.3859999999986,
+          "native.one_percent_low": 19.36520846646971,
+          "native.interval_fps": 32.75435835596201,
+          "game.total": 1099.0,
+          "native.total": 983.0,
+          "repeat.total": 766.0,
+          "capture.direct_bytes.total": 22507520.0,
+          "capture.copy.observations": 1099.0,
+          "capture.copy.mean": 0.0,
+          "capture.copy.max": 0.0,
+          "capture.cpu.observations": 1099.0,
+          "capture.cpu.mean": 650.2675159235669,
+          "capture.cpu.max": 1329.0,
+          "capture.run.observations": 1099.0,
+          "capture.run.mean": 1164.0500454959054,
+          "capture.run.max": 1557.0,
+          "capture.stream_wait.observations": 1099.0,
+          "capture.stream_wait.mean": 0.0,
+          "capture.stream_wait.max": 0.0,
+          "queue_to_setbuf.observations": 1749.0,
+          "queue_to_setbuf.mean": 18959.187535734705,
+          "queue_to_setbuf.max": 34601.0,
+          "recorder.busy.observations": 1099.0,
+          "recorder.busy.mean": 0.0,
+          "recorder.busy.max": 0.0,
+          "fallback.total": 0
+        }
+      },
+      {
+        "result": {
+          "run": "20261221-033343-live-mixed",
+          "directory": "local/runs/20261221-033343-live-mixed",
+          "platform": "vita",
+          "ok": true,
+          "scene": "mixed",
+          "build": "9477b67943843ba92ffebc1c5ba33f5035dfa028",
+          "package": "f64d4f7572d808e4ed52fafb62694bdca17b01f18e55c986df9d5b1950d7d62a",
+          "files": {
+            "960x544": "local/runs/20261221-033343-live-mixed/run.tsv"
+          },
+          "env": {
+            "firmware": "3.65",
+            "cpu_mhz": "444",
+            "gpu_mhz": "222",
+            "bus_mhz": "222"
+          },
+          "game_fps": 36.686,
+          "native_fps": 32.054,
+          "repeats": 789,
+          "fallbacks": 0
+        },
+        "meta": {
+          "boundary": "display-setbuf",
+          "build": "9477b67943843ba92ffebc1c5ba33f5035dfa028",
+          "bus_mhz": "222",
+          "clock_policy": "fixed",
+          "cpu_mhz": "444",
+          "firmware": "3.65",
+          "gpu_mhz": "222",
+          "host": "ps-vita;vitacompanion-loaded",
+          "instrumentation": "bench-measure;gpu-drain=off",
+          "package": "f64d4f7572d808e4ed52fafb62694bdca17b01f18e55c986df9d5b1950d7d62a",
+          "patch": "nativeres-measure-v2",
+          "platform": "vita",
+          "resolution": "960x544",
+          "scene": "gebench-mixed-v1",
+          "settings": "nativeres-defaults;psp_cpu=222;psp_bus=111",
+          "source": "nativeres-gb1",
+          "synthetic": "true",
+          "variant": "fork",
+          "warmup_ms": "30000",
+          "window_ms": "30000"
+        },
+        "metrics": {
+          "game.intervals": 1098.0,
+          "game.mean": 27.258560109289654,
+          "game.p50": 16.69100000000617,
+          "game.p95": 50.050999999999476,
+          "game.p99": 50.05399999999645,
+          "game.one_percent_low": 19.978024173409402,
+          "game.interval_fps": 36.68572353017291,
+          "native.intervals": 961.0,
+          "native.mean": 31.19727159209155,
+          "native.p50": 32.62700000000041,
+          "native.p95": 50.68300000000454,
+          "native.p99": 51.56400000000576,
+          "native.one_percent_low": 19.292579688000306,
+          "native.interval_fps": 32.054085148058206,
+          "game.total": 1099.0,
+          "native.total": 962.0,
+          "repeat.total": 789.0,
+          "capture.direct_bytes.total": 22507520.0,
+          "capture.copy.observations": 1099.0,
+          "capture.copy.mean": 0.0,
+          "capture.copy.max": 0.0,
+          "capture.cpu.observations": 1099.0,
+          "capture.cpu.mean": 649.5559599636033,
+          "capture.cpu.max": 1365.0,
+          "capture.run.observations": 1099.0,
+          "capture.run.mean": 1164.0254777070063,
+          "capture.run.max": 1578.0,
+          "capture.stream_wait.observations": 1099.0,
+          "capture.stream_wait.mean": 0.0,
+          "capture.stream_wait.max": 0.0,
+          "queue_to_setbuf.observations": 1751.0,
+          "queue_to_setbuf.mean": 18959.50713877784,
+          "queue_to_setbuf.max": 34601.0,
+          "recorder.busy.observations": 1099.0,
+          "recorder.busy.mean": 0.0,
+          "recorder.busy.max": 0.0,
+          "fallback.total": 0
+        }
+      }
+    ],
+    "fallback": [
+      {
+        "result": {
+          "run": "20261221-033512-live-fallback",
+          "directory": "local/runs/20261221-033512-live-fallback",
+          "platform": "vita",
+          "ok": true,
+          "scene": "fallback",
+          "build": "9477b67943843ba92ffebc1c5ba33f5035dfa028",
+          "package": "f64d4f7572d808e4ed52fafb62694bdca17b01f18e55c986df9d5b1950d7d62a",
+          "files": {
+            "960x544": "local/runs/20261221-033512-live-fallback/run.tsv"
+          },
+          "env": {
+            "firmware": "3.65",
+            "cpu_mhz": "444",
+            "gpu_mhz": "222",
+            "bus_mhz": "222"
+          },
+          "game_fps": 59.94,
+          "native_fps": 28.051,
+          "repeats": 128,
+          "fallbacks": 896
+        },
+        "meta": {
+          "boundary": "display-setbuf",
+          "build": "9477b67943843ba92ffebc1c5ba33f5035dfa028",
+          "bus_mhz": "222",
+          "clock_policy": "fixed",
+          "cpu_mhz": "444",
+          "firmware": "3.65",
+          "gpu_mhz": "222",
+          "host": "ps-vita;vitacompanion-loaded",
+          "instrumentation": "bench-measure;gpu-drain=off",
+          "package": "f64d4f7572d808e4ed52fafb62694bdca17b01f18e55c986df9d5b1950d7d62a",
+          "patch": "nativeres-measure-v2",
+          "platform": "vita",
+          "resolution": "960x544",
+          "scene": "gebench-fallback-v1",
+          "settings": "nativeres-defaults;psp_cpu=222;psp_bus=111",
+          "source": "nativeres-gb1",
+          "synthetic": "true",
+          "variant": "fork",
+          "warmup_ms": "30000",
+          "window_ms": "30000"
+        },
+        "metrics": {
+          "game.intervals": 1797.0,
+          "game.mean": 16.683335559265405,
+          "game.p50": 16.68300000000454,
+          "game.p95": 16.688999999998487,
+          "game.p99": 16.694000000003143,
+          "game.one_percent_low": 59.893389766212586,
+          "game.interval_fps": 59.94005194270825,
+          "native.intervals": 702.0,
+          "native.mean": 35.64955270655271,
+          "native.p50": 18.343000000000757,
+          "native.p95": 33.36300000000483,
+          "native.p99": 36.61300000000483,
+          "native.one_percent_low": 0.7775270576986305,
+          "native.interval_fps": 28.05084283192678,
+          "fallback.total": 896.0,
+          "game.total": 1798.0,
+          "native.total": 703.0,
+          "repeat.total": 128.0,
+          "capture.direct_bytes.total": 18432000.0,
+          "capture.copy.observations": 1798.0,
+          "capture.copy.mean": 0.0,
+          "capture.copy.max": 0.0,
+          "capture.cpu.observations": 1798.0,
+          "capture.cpu.mean": 350.3309232480534,
+          "capture.cpu.max": 1325.0,
+          "capture.run.observations": 1798.0,
+          "capture.run.mean": 733.4215795328142,
+          "capture.run.max": 1157.0,
+          "capture.stream_wait.observations": 1798.0,
+          "capture.stream_wait.mean": 0.0,
+          "capture.stream_wait.max": 0.0,
+          "queue_to_setbuf.observations": 1727.0,
+          "queue_to_setbuf.mean": 19081.0920671685,
+          "queue_to_setbuf.max": 34606.0,
+          "recorder.busy.observations": 1798.0,
+          "recorder.busy.mean": 0.0,
+          "recorder.busy.max": 0.0
+        }
+      },
+      {
+        "result": {
+          "run": "20261221-033640-live-fallback",
+          "directory": "local/runs/20261221-033640-live-fallback",
+          "platform": "vita",
+          "ok": true,
+          "scene": "fallback",
+          "build": "9477b67943843ba92ffebc1c5ba33f5035dfa028",
+          "package": "f64d4f7572d808e4ed52fafb62694bdca17b01f18e55c986df9d5b1950d7d62a",
+          "files": {
+            "960x544": "local/runs/20261221-033640-live-fallback/run.tsv"
+          },
+          "env": {
+            "firmware": "3.65",
+            "cpu_mhz": "444",
+            "gpu_mhz": "222",
+            "bus_mhz": "222"
+          },
+          "game_fps": 59.94,
+          "native_fps": 28.765,
+          "repeats": 101,
+          "fallbacks": 893
+        },
+        "meta": {
+          "boundary": "display-setbuf",
+          "build": "9477b67943843ba92ffebc1c5ba33f5035dfa028",
+          "bus_mhz": "222",
+          "clock_policy": "fixed",
+          "cpu_mhz": "444",
+          "firmware": "3.65",
+          "gpu_mhz": "222",
+          "host": "ps-vita;vitacompanion-loaded",
+          "instrumentation": "bench-measure;gpu-drain=off",
+          "package": "f64d4f7572d808e4ed52fafb62694bdca17b01f18e55c986df9d5b1950d7d62a",
+          "patch": "nativeres-measure-v2",
+          "platform": "vita",
+          "resolution": "960x544",
+          "scene": "gebench-fallback-v1",
+          "settings": "nativeres-defaults;psp_cpu=222;psp_bus=111",
+          "source": "nativeres-gb1",
+          "synthetic": "true",
+          "variant": "fork",
+          "warmup_ms": "30000",
+          "window_ms": "30000"
+        },
+        "metrics": {
+          "game.intervals": 1797.0,
+          "game.mean": 16.68333166388419,
+          "game.p50": 16.68300000000454,
+          "game.p95": 16.69000000000233,
+          "game.p99": 16.697000000000116,
+          "game.one_percent_low": 59.88581770756944,
+          "game.interval_fps": 59.94006593807543,
+          "native.intervals": 720.0,
+          "native.mean": 34.764097222222205,
+          "native.p50": 18.24199999999837,
+          "native.p95": 33.06999999999971,
+          "native.p99": 35.862999999997555,
+          "native.one_percent_low": 0.7784376658741208,
+          "native.interval_fps": 28.76530903730103,
+          "fallback.total": 893.0,
+          "game.total": 1798.0,
+          "native.total": 721.0,
+          "repeat.total": 101.0,
+          "capture.direct_bytes.total": 18432000.0,
+          "capture.copy.observations": 1798.0,
+          "capture.copy.mean": 0.0,
+          "capture.copy.max": 0.0,
+          "capture.cpu.observations": 1798.0,
+          "capture.cpu.mean": 350.9026696329255,
+          "capture.cpu.max": 1341.0,
+          "capture.run.observations": 1798.0,
+          "capture.run.mean": 733.9210233592881,
+          "capture.run.max": 1150.0,
+          "capture.stream_wait.observations": 1798.0,
+          "capture.stream_wait.mean": 0.0,
+          "capture.stream_wait.max": 0.0,
+          "queue_to_setbuf.observations": 1715.0,
+          "queue_to_setbuf.mean": 19254.18833819242,
+          "queue_to_setbuf.max": 34599.0,
+          "recorder.busy.observations": 1798.0,
+          "recorder.busy.mean": 0.0,
+          "recorder.busy.max": 0.0
+        }
+      }
+    ]
+  },
+  "status": "measured",
+  "environment": {
+    "firmware": "3.65",
+    "cpu_mhz": "333",
+    "gpu_mhz": "111",
+    "bus_mhz": "222",
+    "xbar_mhz": "111",
+    "clocks_stable": "1",
+    "gpu_busy": "1",
+    "reported_firmware": "3.74"
+  }
+}

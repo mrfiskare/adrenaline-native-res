@@ -49,18 +49,22 @@ license and third-party notices when distributing the linked experimental build.
 | ge-capture | Implemented in `core/src/ge_capture.rs` (host-testable) and driven by `vita/src/ge_gxm.rs`'s capture thread (`CAPTURE_PRIORITY = 0x70`). Walks display lists via `nativeres_core::display_list::walk`, harvests immutable 1 KiB pages into a triple-buffered `SealedFrame` (`MAX_PAGES = 2048`), coalesces `EVENT_STALL_UPDATE` into the active step to avoid redundant `ge_gxm_run_memory` passes, synthesizes persistent GE state-restore lists when resetting/resyncing, and classifies CPU-drawn frames as fallback. External extensions may still override the producer via `vita::ge_gxm::register`. |
 | ge-gxm | Authoritative single implementation of GE interpretation, texture/VRAM semantics, GXM drawing, and readback, linked strictly via `include/ge.h`, `include/ge_gxm.h`, and `vita/ge-gxm/frame.h`. All renderer bugfixes MUST land in the `ge-gxm` repository and be picked up by updating `ge-gxm.lock` (`scripts/ge-gxm-dependency.py update FULL_SHA`) rather than patched around in this fork. Because `ge-gxm`'s `ge_create` (~94 KiB), `ge_reset` (~84 KiB), and `ge_run_buffers` (~75 KiB nested) exceed `AdrenalineDraw`'s 64 KiB stack, all `ge-gxm` initialization and submission run synchronously on the dedicated `NativeResGeWork` thread (256 KiB stack, `WORK_PRIORITY = 0xA0`, lower than `CAPTURE_PRIORITY = 0x70`) while `AdrenalineDraw` blocks on lock-step semaphores outside Adrenaline's scene. |
 | ge-cache and ge-fast | Work at `ge-gxm`'s resource and execution boundaries, upstream. Preserve GE memory visibility, invalidation, ordering, and results. Upgrade the single dependency pin instead of implementing another renderer in NativeRes. |
-| ge-present | Implemented in `vita/src/targets.rs` (`stage_ge_readback`, double-buffered `1024×544×4` `USER_RW_UNCACHE` texture with `sceDmacMemcpy` when `pitch == 1024` and `X8U8U8U8_1BGR` format so GE alpha/stencil bits are ignored). Future nonblocking delivery can replace the copy and wait only with explicit ownership and completion guarantees. |
+| ge-present | Implemented in `ge-present` (`core/src/ge_present.rs`, zero-dependency `#![no_std]` policy: `BufferPool`, `Presenter`, `PresentCounters`, bounded `max_in_flight=2`) and `vita/src/targets.rs` (`present_ge_surface`: zero-copy linear-strided `X8U8U8U8_1BGR` view directly over the `ge-gxm` GPU color surface, eliminating the 67.85 ms readback wait and 2.36 ms DMAC staging copy; `stage_ge_readback` is retained for external `register()` providers). `vita/src/ge_gxm.rs` runs on Adrenaline's `shared_ctx` (+2 MiB `free_user`, +2 MiB `free_phycont`) with async fence slot `497` and restores vita2d's default state in `vita/src/display_hooks.rs`. Warmup frame #1 logs canonical SHA-256 `evidence-in` / `evidence-out` digests (`core/src/sha256.rs`). |
 
 The default product still uses the upstream NativeRes reference path. The
 opt-in `GE_GXM=1` build replaces the reference capture/draw path with the live
 `ge-capture` → `ge-gxm` (`NativeResGeWork`) → `ge-present` pipeline.
 Keep the upstream reference path intact until promotion gates pass.
 
-The December 2026 sprite-feedback and masked-feedback updates were integrated through `ge-gxm.lock`.
-The standalone corpus and device results are in ge-gxm's `docs/validation.md`.
-The fork's host bridge checks passed and the opt-in target plugin linked;
-this dependency update was not a new live NativeRes milestone. The final
-opt-in SUPRX SHA-256 is `29431a01432957ef0e5f24868ea9a6f0f61319fb328486f82e9378e75ff2c74c`.
+The M2 optimization milestone updated `ge-gxm.lock` to
+`8b519242b07e857184a1a7b8c37dd8d99f52cd84`, adding async scene fencing
+(`ge_gxm_set_notification`, `ge_gxm_end_async`, `ge_gxm_fence_done`,
+`ge_gxm_wait_fence`, `ge_gxm_present_surface`), a `scene_start`-safe circular
+arena with atomic vertex+texture reservation and mid-frame `end(g)` drains,
+fast-path opaque shaders (`pixel_fast_f`, `pixel_fast_depth_f`,
+`pixel_fast_lin_depth_f`), `TriSetup`, and `i64` plane setup paths.
+Physical-Vita and Vita3K 4691 results are recorded in
+[ge-milestones.md](ge-milestones.md).
 
 ## Collect comparable milestones
 

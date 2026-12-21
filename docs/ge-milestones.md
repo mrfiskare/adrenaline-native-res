@@ -146,10 +146,129 @@ upstream frame builder on the capture thread.
   input-to-photon latency), and no live command-trace or pixel oracle
   comparison against PSP hardware yet.
 
+## M2 — `ge-present`, direct presentation, async fencing, and shader fast paths
+
+**Promotion status (`optimization_accepted: false`):** M2 delivers a **3.6×–8.5×**
+live native FPS speedup over M1 on physical PS Vita hardware (locking `fps30` and
+`fps20` at full cadence, reaching **19.98 FPS** on `heavy` and **47.12 FPS** on
+`fps60`), frees **+2 MiB `free_user` and +2 MiB `free_phycont`** via
+`shared_ctx`, achieves **1,166/1,166** framedump baseline parity on official
+Vita3K 4691 (`8041ef142`) with zero crashes and zero regressions, and proves
+bit-for-bit live physical-Vita `command_trace`, `color`, and `depth` parity
+against standalone `ge-gxm` (`8b51924`). `optimization_accepted` remains `false`
+for three strictly documented reasons: (1) M0 throughput target is not yet fully
+recovered on `heavy`/`fps60`/`mixed`/`fallback` due to CPU-bound per-triangle
+setup in `ge-gxm`, (2) `ge-milestone.py compare` flags `fallback.total`
+`881.5 → 894.5` (actually fixing M1's undercounting relative to M0's `898`),
+and (3) cross-launch `canonical_input_sha256` varies because unrelated EBOOT
+`.bss` bytes share the 1 KiB snapshot pages (`same-launch` `input` parity was
+verified verbatim on `heavy-frame1.bin` and `fps60-frame1.bin`).
+
+- **Revision:** `9477b67943843ba92ffebc1c5ba33f5035dfa028` (implementation
+  `6a416db8274a2d67a3933982e13996195e0c0fa7`, lock bump `9477b67`).
+- **Pinned `ge-gxm`:** `8b519242b07e857184a1a7b8c37dd8d99f52cd84`
+  (tree `6d54708272a953d136ba28068f551abd2e2994da`, transitive NativeRes pin
+  `8140645230b629130330e36bafb4a6d48edeffd0`). Local `ge-gxm` commits ahead of
+  `fbf80a4`: `a03b6a0` (async fencing & circular arena), `7548259`
+  (`pixel_fast*` + `TriSetup` + `i64` planes), `6764564`
+  (`pixel_fast_lin_depth_f` + CPU polish), `8b51924` (atomic vertex+texture
+  arena reservation, `scene_start` tracking, mid-frame `end(g)` drains).
+- **Artifacts (SHA-256):** `off-adrenaline-native-res.suprx`
+  `a60dc9a4c8601775b33f4b62bcca672425912a69da9167f91cf90248ea866a88`,
+  `on-adrenaline-native-res.suprx`
+  `f64d4f7572d808e4ed52fafb62694bdca17b01f18e55c986df9d5b1950d7d62a`,
+  `nativeres.prx`
+  `3f22f5dc15e5a0ff9ac7b74d58a6a0bfa43c9605ebb4efcffe6f75504f6d87ba` (matches M0/M1),
+  `libgegxm-deterministic.a`
+  `91be3229271e50f0d974089d55670f70e354ef2cca6fe638750f084c2c7af723`,
+  `libgefront.a`
+  `3e5d59969d9ae7dc64d3dc72f3a69ee387c7a9903152ae709d29c8534b386f09`,
+  `gecheck.vpk` `480c2b472dd99acd63a1f76c3e3a8dab4d1d43617671d5997baf7b8ae1a993c2`
+  (`eboot.bin` `324ec71866de9eb6911a8c8308e9efc97a57237811da81398faa1a9a6fc539a5`).
+- **Machine-readable record:** [m2-ge-present.json](milestones/m2-ge-present.json)
+
+### Host results
+
+- `ge-present`: `cargo +nightly-2026-10-01 fmt --all -- --check` passed,
+  `clippy --workspace --all-targets -- -D warnings` passed, **12/12 tests passed**.
+- `nativeres-core`: **894 passed, 0 failed, 1 ignored** (including synced
+  `ge_present`, `#![no_std]` `sha256` FIPS 180-4 vectors, and `ge_capture`
+  canonical hash tests).
+- `ge-gxm` (`scripts/ge-gxm-dependency.py host`): **73 passed, 0 failed** (0
+  warnings), plus `frame_test` and `front_integration_test` (`draws=3 verts=9`).
+- `ge-gxm` Python tooling (`python -m unittest discover -s tools`): **6/6 passed**.
+- `scripts/test-ge-milestone.py`: **5/5 passed**.
+- Default (`sh scripts/build-plugin.sh`, 836,651 B) and opt-in
+  (`GE_GXM=1 sh scripts/build-plugin.sh`, 438,779 B) builds passed cleanly.
+
+### Vita3K build 4691 (`8041ef142`) results
+
+- Standalone `ge-gxm` conformance (`8b51924`, cold run):
+  **`SUITE cases=298 failed=0`** (`INIT rc=0`, `PASS`).
+- 107 exact-colour probes (`8b51924`, isolated profile):
+  **105/107 exact CRC matches** (only known `pixel-14.gep` and `pixel-15.gep`
+  cross-job state-leakage probes).
+- Full 1,166 PPSSPP framedump corpus (`8b51924`, `e94a1c21`):
+  **`294 exact`, `768 close` (1,062 pass), `71 wrong`, `5 refused`, `0 crashed`,
+  `28 no reference`**; depth **`1,002 exact`, `9 within one` (1,011 pass),
+  `98 different`, `57 not compared`**; **`954` both pass**; **`0` batch
+  failures**. Zero colour and zero depth regressions vs baseline. Summed guest
+  render time (descriptive): **2,232.7 s** vs 3,086 s previously.
+  *(Note: the earlier run on `6764564` caught 260 new `rc=-6` arena-overflow
+  refusals and 3 Hammerin Hero crashes; both were fixed in `8b51924`.)*
+- Standalone `oracle.vpk` (`8b51924`) replay of captured `heavy-frame1.bin` and
+  `fps60-frame1.bin`: exact `input` and `color` match with live plugin
+  (`heavy`: `color=c27e1ca0…`, `fps60`: `color=8807ce7e…`); Vita3K Vulkan
+  `depth` hashes differ from physical Vita SGX543 (`e49e567b…` / `7248c725…`).
+
+### Physical PS Vita results (Adrenaline 8.0.2, firmware 3.65 / reported 3.74)
+
+- Standalone `ge-gxm` conformance (`8b51924`):
+  **`SUITE cases=298 failed=0`** (`INIT rc=0`, `DONE rc=0 cleanup=0`).
+  146-common-case `render-readback` medians improved from **97.59 ms → 57.91 ms**
+  (480×272) and **308.08 ms → 171.81 ms** (960×544).
+- Standalone `oracle-vita.vpk` (`8b51924`) vs live `m2-final` plugin:
+  **100% bit-for-bit match on `command_trace`, `color`, and `depth`**:
+  - `heavy-frame1`: `trace=e638cc62…`, `color=c27e1ca0…`, `depth=763bc54a…`,
+    `fnv1a=0x84eeebc06d9c072c`.
+  - `fps60-frame1`: `trace=538be08b…`, `color=8807ce7e…`, `depth=25e80e1f…`,
+    `fnv1a=0x36369ae0df9f7b8e`.
+- Live Adrenaline plugin (`m2-ge-present`): **24/24** launches initialized cleanly
+  with **0 errors/warnings**:
+  `context=shared, arena=4M, buffers=12M, free_user=18432K..19456K, free_phycont=7168K`
+  (**+2 MiB `free_user`, +2 MiB `free_phycont`** vs M1).
+
+#### M2 ABCCBA overhead (compared against stock, M0, and M1)
+
+| Scene | Stock fps / draw ms | M2 NativeRes fps / draw ms | vs stock | vs M0 draw ms | vs M1 draw ms |
+| --- | --- | --- | ---: | ---: | ---: |
+| `heavy` | 33.17, 33.14 / 30.153, 30.156 | 32.37, 32.37 / 30.864, 30.865 | +2.355% | -0.808% | +0.477% |
+| `fps60` | 59.94, 59.94 / 10.690, 10.689 | 59.94, 59.94 / 10.940, 10.942 | +2.353% | -1.486% | +0.427% |
+| `fallback` | 59.94, 59.94 / 7.174, 7.173 | 59.94, 59.94 / 7.298, 7.302 | +1.763% | -1.124% | +0.323% |
+
+#### M2 live recordings (same matrix and conditions as M0/M1)
+
+| Scene | Game fps (frames) | Native fps (distinct) | Fallbacks | Repeats | Native p50 / p95 / p99 ms | 1% low fps | Capture CPU mean us |
+| --- | --- | --- | ---: | ---: | --- | ---: | ---: |
+| `heavy` | 32.354 (971) / 32.354 (971) | 19.980 (599) / 19.981 (599) | 0 / 0 | 0 / 0 | 50.01, 50.03 / 51.37, 51.38 / 52.11, 51.96 | 19.13 / 19.20 | 1592.4 / 1594.4 |
+| `fps60` | 59.940 (1798) / 59.940 (1798) | 47.321 (1419) / 46.926 (1407) | 0 / 0 | 227 / 259 | 18.22, 18.25 / 33.08, 33.06 / 43.13, 43.04 | 22.59 / 22.85 | 645.0 / 641.3 |
+| `fps30` | 29.970 (899) / 29.970 (899) | 29.972 (899) / 29.971 (899) | 0 / 0 | 899 / 899 | 33.35, 33.39 / 34.73, 34.77 / 35.42, 35.35 | 28.16 / 28.04 | 667.0 / 671.9 |
+| `fps20` | 19.980 (599) / 19.980 (599) | 19.981 (600) / 19.981 (600) | 0 / 0 | 1199 / 1199 | 50.04, 50.02 / 51.67, 51.71 / 52.42, 52.28 | 19.00 / 19.07 | 657.7 / 653.3 |
+| `mixed` | 36.686 (1099) / 36.686 (1099) | 32.754 (983) / 32.054 (962) | 0 / 0 | 766 / 789 | 32.34, 32.63 / 50.64, 50.68 / 51.39, 51.56 | 19.37 / 19.29 | 650.3 / 649.6 |
+| `fallback` | 59.940 (1798) / 59.940 (1798) | 28.051 (703) / 28.765 (721) | 896 / 893 | 128 / 101 | 18.34, 18.24 / 33.36, 33.07 / 36.61, 35.86 | 0.78 / 0.78 | 350.3 / 350.9 |
+
+#### Remaining bottleneck
+
+Post-optimization exclusive stage profiling shows `render_total_us` is **99%+
+CPU-bound `worker_submit_excl_us`** (`39.91 ms` on `heavy`, `10.97 ms` on
+`fps60`), with GPU fence waits at `0–32 µs` and zero-copy presentation bind at
+`3–4 µs`. Next milestone (`ge-fast`) should batch per-primitive setup/draws and
+reduce CPU triangle plane setup overhead inside `ge-gxm`.
+
 ## Later comparisons
 
 | Milestone | Required comparison |
 | --- | --- |
-| `ge-cache`, `ge-fast`, `ge-present` | Each candidate vs the preceding milestone and paired stock; must meet cadence, fallback, distinct-frame, and correctness gates |
+| `ge-cache`, `ge-fast` | Each candidate vs M2 and paired stock; must meet cadence, fallback, distinct-frame, and correctness gates |
 
 Use the [collection and gate protocol](ge-integration.md) for all future runs.
