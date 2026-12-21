@@ -448,6 +448,11 @@ costs are currently unranked; there is no evidence to prioritize ge-cache.
 
 ## Later comparisons
 
+The follow-up [commercial-game physical-Vita report](https://github.com/mrfiskare/ge-bench/blob/f90059232be94bcec811a25f2626ddeadbeda417/docs/commercial-game-benchmarks.md)
+records assisted stock gameplay for both games and the M0 launch-path and recovery findings.
+It does not establish native resolution or comparable frame measurements. M2 remains pinned and
+the M3 fallback gate is unchanged.
+
 | Milestone | Required comparison |
 | --- | --- |
 | `ge-cache`, `ge-fast` | Each candidate vs M2 and paired stock; must meet cadence, fallback, distinct-frame, and correctness gates |
