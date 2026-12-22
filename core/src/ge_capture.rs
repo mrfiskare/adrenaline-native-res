@@ -60,6 +60,8 @@ const STATE_WAIT_FRAMES: u32 = 120;
 /// Frames after which it is asked for without a reason: a wrong register that
 /// the game sets once would otherwise stay wrong for good.
 const STATE_CHECK_FRAMES: u32 = 600;
+/// Most vertex bytes of one draw that are captured.
+const MAX_DRAW_BYTES: u32 = 1024 * 1024;
 /// What a page is copied again by (a cache line).
 const LINE_SIZE: usize = 64;
 
@@ -1227,6 +1229,21 @@ impl<S: HarvestSource> PspMemory for HarvestMemory<'_, S> {
             let page = at & !(PAGE_SIZE as u32 - 1);
             let (from, to) = ((at - page) as usize / LINE_SIZE, ((end - page) as usize).div_ceil(LINE_SIZE).min(PAGE_SIZE / LINE_SIZE));
             let lines = (((1u32 << to) - 1) & !((1u32 << from) - 1)) as u16;
+            // The pages not held yet, side by side: a large copy is faster.
+            let pages = ((end - page) as usize).div_ceil(PAGE_SIZE);
+            let first = normalize_phys(page);
+            if pages > 1 && self.snapshot.index_of(first).is_none() {
+                let is_missing = |index: &usize| {
+                    let address = page.saturating_add((index * PAGE_SIZE) as u32);
+                    normalize_phys(address) == first + (index * PAGE_SIZE) as u32 && self.snapshot.index_of(normalize_phys(address)).is_none()
+                };
+                let missing = 1 + (1..pages).take_while(is_missing).count();
+                if self.copy_pages(first, missing) < missing {
+                    return;
+                }
+                at = page.saturating_add((missing * PAGE_SIZE) as u32);
+                continue;
+            }
             if self.ensure_lines(page, lines).is_none() {
                 return;
             }
@@ -1293,26 +1310,88 @@ fn touch_lines<M: PspMemory>(memory: &mut M, addr: u32, bytes: u32) {
 
 /// The largest of `count` indices of `bytes` each. None if one can't be read.
 fn largest_index<M: PspMemory>(memory: &mut M, address: u32, count: u32, bytes: u32) -> Option<u32> {
-    let mut words = [0u32; 16];
+    let mut words = [0u32; 64];
     let (mut most, mut done) = (0, 0);
     while done < count {
         let at = address.wrapping_add(done * bytes);
         let skipped = (at & 3) / bytes;
         let here = (count - done).min(words.len() as u32 * 4 / bytes - skipped);
         let used = ((skipped + here) * bytes).div_ceil(4) as usize;
-        memory.read_words(at & !3, &mut words[..used])?;
-        for i in skipped..skipped + here {
-            let at = i * bytes;
-            let value = words[at as usize / 4] >> (at % 4 * 8);
-            most = most.max(match bytes {
-                1 => value & 0xFF,
-                2 => value & 0xFFFF,
-                _ => value,
-            });
+        let words = &mut words[..used];
+        memory.read_words(at & !3, words)?;
+        // What isn't asked for reads as 0, the smallest index.
+        words[0] &= u32::MAX << (8 * skipped * bytes);
+        let after = 8 * ((skipped + here) * bytes % 4);
+        if after != 0 {
+            words[used - 1] &= !(u32::MAX << after);
         }
+        most = match bytes {
+            1 => words.iter().fold(most, |most, &word| most.max(word & 0xFF).max(word >> 8 & 0xFF).max(word >> 16 & 0xFF).max(word >> 24)),
+            2 => words.iter().fold(most, |most, &word| most.max(word & 0xFFFF).max(word >> 16)),
+            _ => words.iter().fold(most, |most, &word| most.max(word)),
+        };
         done += here;
     }
     Some(most)
+}
+
+/// Whether the `bytes` bytes from `address` are all in one piece of memory:
+/// then parts of them one after the other are the same bytes as the whole.
+fn is_one_piece(address: u32, bytes: u32) -> bool {
+    let start = normalize_phys(address);
+    let last = address.wrapping_add(bytes.max(1) - 1);
+    bytes <= MAX_DRAW_BYTES && is_readable_phys(start) && start.checked_add(bytes.max(1) - 1) == Some(normalize_phys(last)) && is_readable_phys(normalize_phys(last))
+}
+
+/// Holds the vertices, and indices, of the `count` elements that come after
+/// the first `before` of the current draw. False: not all could be read.
+fn harvest_vertices<M: PspMemory>(ge: &GeState, before: u32, count: u32, memory: &mut M) -> bool {
+    if count == 0 {
+        return true;
+    }
+    let v_size = ge.vertex_layout().size;
+    let index_format = ge.vertex_format().index_format();
+    if let IndexFormat::None = index_format {
+        let address = ge.vertex_address.wrapping_add(before.wrapping_mul(v_size));
+        touch_lines(memory, address, count.saturating_mul(v_size).min(MAX_DRAW_BYTES));
+        return true;
+    }
+    let size = index_format.size();
+    let address = ge.index_address.wrapping_add(before.wrapping_mul(size));
+    touch_lines(memory, address, count.saturating_mul(size));
+    let vertices = largest_index(memory, address, count, size).and_then(|index| index.checked_add(1)).and_then(|n| n.checked_mul(v_size));
+    if let Some(bytes) = vertices {
+        touch_lines(memory, ge.vertex_address, bytes.min(MAX_DRAW_BYTES));
+    }
+    vertices.is_some()
+}
+
+/// Holds the levels of the current texture.
+fn harvest_textures<M: PspMemory>(ge: &GeState, memory: &mut M) {
+    if ge.is_texture_enabled() {
+        let base = texture::describe_current_texture(ge);
+        let max_level = ((ge.register(op::TEXTURE_MODE) >> 16) & 7).min(7);
+        for level in 0..=max_level {
+            let addr_lo = ge.register(op::TEXTURE_ADDRESS_0 + level as u8);
+            let addr_hi = ge.register(op::TEXTURE_BUFFER_WIDTH_0 + level as u8);
+            let size_reg = ge.register(op::TEXTURE_SIZE_0 + level as u8);
+            let addr = physical((addr_lo & 0x00FF_FFF0) | ((addr_hi & 0x000F_0000) << 8));
+            if addr != 0 {
+                let desc = TextureDescriptor {
+                    address: addr,
+                    buffer_width: addr_hi & 0x07FF,
+                    width: 1 << (size_reg & 0xF).min(9),
+                    height: 1 << ((size_reg >> 8) & 0xF).min(9),
+                    ..base
+                };
+                let bytes = texture_bytes_for_level(&desc).min(1024 * 1024);
+                touch_range(memory, addr, bytes);
+            }
+            if level == 0 && max_level == 0 {
+                break;
+            }
+        }
+    }
 }
 
 struct SyncVisitor<'a> {
@@ -1320,71 +1399,25 @@ struct SyncVisitor<'a> {
     targets: &'a mut Targets,
     draw_count: &'a mut u32,
     first_draw_fb: &'a mut u32,
-    command_count: &'a mut u32,
     clut_blocks: &'a mut u32,
     clut_words: &'a mut [u32; MAX_SYNC_CLUT_WORDS],
 }
 
 impl SyncVisitor<'_> {
-    fn harvest_draw<M: PspMemory>(&mut self, ge: &GeState, count: u32, memory: &mut M) {
-        *self.draw_count += 1;
+    /// `draws` draws one after the other, of `count` vertices or indices in all.
+    fn harvest_draws<M: PspMemory>(&mut self, ge: &GeState, draws: u32, count: u32, memory: &mut M) {
+        self.note_draws(ge, draws);
+        harvest_vertices(ge, 0, count, memory);
+        harvest_textures(ge, memory);
+    }
+
+    fn note_draws(&mut self, ge: &GeState, draws: u32) {
+        *self.draw_count += draws;
         self.targets.note(physical(ge.framebuffer_address()));
         if *self.first_draw_fb == 0 {
             let fb = physical(ge.framebuffer_address());
             if fb != 0 {
                 *self.first_draw_fb = fb;
-            }
-        }
-        if count > 0 {
-            let fmt = ge.vertex_format();
-            let v_size = ge.vertex_layout().size;
-            match fmt.index_format() {
-                IndexFormat::None => {
-                    if let Some(bytes) = count.checked_mul(v_size) {
-                        touch_lines(memory, ge.vertex_address, bytes.min(1024 * 1024));
-                    }
-                }
-                index_fmt => {
-                    let elem_bytes = match index_fmt {
-                        IndexFormat::U8 => 1u32,
-                        IndexFormat::U16 => 2u32,
-                        IndexFormat::U32 => 4u32,
-                        IndexFormat::None => 0,
-                    };
-                    if let Some(idx_bytes) = count.checked_mul(elem_bytes) {
-                        touch_lines(memory, ge.index_address, idx_bytes);
-                    }
-                    let max_idx = largest_index(memory, ge.index_address, count, elem_bytes);
-                    if v_size > 0 {
-                        if let Some(v_bytes) = max_idx.and_then(|index| index.checked_add(1)).and_then(|n| n.checked_mul(v_size)) {
-                            touch_lines(memory, ge.vertex_address, v_bytes.min(1024 * 1024));
-                        }
-                    }
-                }
-            }
-        }
-        if ge.is_texture_enabled() {
-            let base = texture::describe_current_texture(ge);
-            let max_level = ((ge.register(op::TEXTURE_MODE) >> 16) & 7).min(7);
-            for level in 0..=max_level {
-                let addr_lo = ge.register(op::TEXTURE_ADDRESS_0 + level as u8);
-                let addr_hi = ge.register(op::TEXTURE_BUFFER_WIDTH_0 + level as u8);
-                let size_reg = ge.register(op::TEXTURE_SIZE_0 + level as u8);
-                let addr = physical((addr_lo & 0x00FF_FFF0) | ((addr_hi & 0x000F_0000) << 8));
-                if addr != 0 {
-                    let desc = TextureDescriptor {
-                        address: addr,
-                        buffer_width: addr_hi & 0x07FF,
-                        width: 1 << (size_reg & 0xF).min(9),
-                        height: 1 << ((size_reg >> 8) & 0xF).min(9),
-                        ..base
-                    };
-                    let bytes = texture_bytes_for_level(&desc).min(1024 * 1024);
-                    touch_range(memory, addr, bytes);
-                }
-                if level == 0 && max_level == 0 {
-                    break;
-                }
             }
         }
     }
@@ -1444,14 +1477,43 @@ impl SyncVisitor<'_> {
 }
 
 impl CommandVisitor for SyncVisitor<'_> {
+    /// All others only set registers, which the walk does faster by itself.
+    #[inline]
+    fn wants(&self, opcode: u8) -> bool {
+        matches!(opcode, op::PRIM | op::BEZIER | op::SPLINE | op::BOUNDING_BOX | op::CLUT_LOAD | op::TRANSFER_START)
+    }
+
+    #[inline]
+    fn batches_prims(&self) -> bool {
+        true
+    }
+
+    /// PRIMs in a row share texture and target, and their vertices or indices
+    /// follow each other: held at once, as long as nothing is odd about them.
+    fn visit_prims<M: PspMemory>(&mut self, prims: &[Command], ge: &GeState, memory: &mut M) {
+        let count = prims.iter().map(|prim| prim.data() & 0xFFFF).sum::<u32>();
+        self.note_draws(ge, prims.len() as u32);
+        let (address, size) = match ge.vertex_format().index_format() {
+            IndexFormat::None => (ge.vertex_address, ge.vertex_layout().size),
+            index => (ge.index_address, index.size()),
+        };
+        if !is_one_piece(address, count.saturating_mul(size)) || !harvest_vertices(ge, 0, count, memory) {
+            let mut before = 0;
+            for prim in prims {
+                harvest_vertices(ge, before, prim.data() & 0xFFFF, memory);
+                before += prim.data() & 0xFFFF;
+            }
+        }
+        harvest_textures(ge, memory);
+    }
+
     fn visit<M: PspMemory>(&mut self, command: Command, ge: &GeState, memory: &mut M) {
-        *self.command_count = self.command_count.wrapping_add(1);
         match command.opcode() {
-            op::PRIM => self.harvest_draw(ge, command.data() & 0xFFFF, memory),
+            op::PRIM => self.harvest_draws(ge, 1, command.data() & 0xFFFF, memory),
             op::BEZIER | op::SPLINE => {
                 let u = command.data() & 0xFF;
                 let v = (command.data() >> 8) & 0xFF;
-                self.harvest_draw(ge, u.saturating_mul(v), memory);
+                self.harvest_draws(ge, 1, u.saturating_mul(v), memory);
             }
             op::BOUNDING_BOX => {
                 let count = command.data() & 0xFFFF;
@@ -1909,7 +1971,6 @@ impl GeCapture {
                 transfers: &mut self.transfers,
                 targets: &mut self.targets,
                 first_draw_fb: &mut self.first_draw_fb,
-                command_count: &mut self.command_count,
                 clut_blocks: &mut self.clut_blocks,
                 clut_words: &mut self.clut_words,
             };
@@ -1917,6 +1978,7 @@ impl GeCapture {
             let mut view = Overlaid { writes: &mut self.writes, inner: &mut memory };
             let result = walk(&mut self.queue[0], &mut self.ge, &mut view, &mut visitor, MAX_COMMANDS_PER_WALK, &mut executed);
             let read_failed = memory.read_failed;
+            self.command_count = self.command_count.wrapping_add(executed);
             match result {
                 WalkResult::Stalled => break,
                 WalkResult::Finished => {
