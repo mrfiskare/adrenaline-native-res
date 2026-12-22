@@ -124,6 +124,20 @@ fn load() {
     keep_arm_clock(options.arm_clock);
 }
 
+/// No "NativeRes Options" entry in Adrenaline's Settings (`missing`: what
+/// wasn't found): keeps the filter without it, and says so.
+fn without_entry(missing: &str) {
+    crate::user_log::report(format_args!(
+        "WARNING: no \"NativeRes Options\" in Adrenaline's Settings, not found: {} (Adrenaline version?)",
+        missing
+    ));
+    if !menu::keep_without_entry() {
+        crate::user_log::report(format_args!(
+            "WARNING: NativeRes can't draw while Adrenaline's Graphics Filtering is Original: choose Bilinear"
+        ));
+    }
+}
+
 /// Our settings thread: applies the file, puts "NativeRes Options" into
 /// Adrenaline's menu and keeps Graphics Filtering in line (menu.rs, every
 /// 50 ms), and keeps the ARM clock, also every 50 ms: the system lowers it
@@ -132,31 +146,36 @@ fn load() {
 /// 333 MHz for up to 10 s).
 unsafe extern "C" fn options_thread(_args: u32, _argp: *mut core::ffi::c_void) -> i32 {
     load();
-    let mut menu_installed = false;
+    // Our Settings entry is in, or given up.
+    let mut menu_settled = false;
     // The 2D graphics look last put into the core (none yet).
     let mut applied_look: Option<u8> = None;
-    // Menu tries left before the user log says the entry wasn't found.
+    // Menu tries left before the entry is given up (10 s).
     let mut menu_tries_left = 200;
     loop {
         if skipped(start_skip::MENU) {
             // Left out (`startskip=`).
-        } else if menu_installed {
+        } else if menu_settled {
             menu::sync();
             menu::hand_back_display();
         } else {
-            menu_installed = menu::try_install();
-            if menu_installed {
-                if menu::installed() {
-                    crate::user_log::line(format_args!("OK: \"NativeRes Options\" added to Adrenaline's Settings"));
-                } else {
-                    crate::user_log::line(format_args!("WARNING: no room for \"NativeRes Options\" in Adrenaline's Settings"));
+            match menu::try_install() {
+                Ok(true) => {
+                    menu_settled = true;
+                    crate::user_log::report(format_args!("OK: \"NativeRes Options\" added to Adrenaline's Settings"));
                 }
-            } else if menu_tries_left > 0 {
-                menu_tries_left -= 1;
-                if menu_tries_left == 0 {
-                    crate::user_log::line(format_args!(
-                        "WARNING: Adrenaline's Settings menu not found after 10 s: no \"NativeRes Options\" entry (Adrenaline version?)"
-                    ));
+                Ok(false) => {
+                    menu_settled = true;
+                    without_entry("a place for it");
+                }
+                Err(missing) => {
+                    menu_tries_left -= 1;
+                    if menu_tries_left == 0 {
+                        // Not tried forever: each try reads all of
+                        // Adrenaline's code and data.
+                        menu_settled = true;
+                        without_entry(missing.what());
+                    }
                 }
             }
         }

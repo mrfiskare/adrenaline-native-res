@@ -9,12 +9,14 @@ use core::ffi::c_void;
 use core::ptr::{addr_of, addr_of_mut, null, null_mut, read_volatile, write_volatile};
 use core::sync::atomic::{AtomicBool, AtomicPtr, AtomicU32, AtomicU64, Ordering};
 
+use nativeres_core::command::op;
 use nativeres_core::event_ring::{self, Next, RawEvent, Ring, RingHeader, RingReader, RingSource};
+use nativeres_core::fallback_reasons::{FallbackTally, Reason};
 use nativeres_core::ge_capture::{
     self, FrameDisposition, GeCapture, HarvestSource, SealedFrame as CapturedFrame, PAGE_SIZE, SYNC_LIST_PC,
 };
 use nativeres_core::ge_present::{Acquire, Mode as PresentMode, PacingConfig, Presenter};
-use nativeres_core::memory::physical;
+use nativeres_core::memory::{physical, RAM_START};
 use nativeres_core::psp_link::{VramRequestTable, VRAM_REQUESTS_ADDRESS};
 use nativeres_core::triple_buffer::{Consumer, Producer, TripleBuffer, SLOTS};
 use nativeres_core::vram_requests::{VramRange, VramRequests, MAX_RANGES, VRAM_SIZE, VRAM_START};
@@ -57,6 +59,11 @@ struct GeGxmMemory {
     buffers: *mut c_void,
     buffer_bytes: u32,
     readback: *mut c_void,
+    textures: *mut c_void,
+    texture_bytes: u32,
+    /// The context's ring buffers, 0 for GXM's default sizes.
+    fragment_ring: u32,
+    vdm_ring: u32,
 }
 
 #[repr(C)]
@@ -66,9 +73,37 @@ struct SubmitStep {
     stall: u32,
 }
 
+/// `GeGxmWork` (ge_gxm.h): draws, loads, scenes, copies, readbacks, waits,
+/// microseconds waited, bytes of vertices and of textures, draws sent to the
+/// GPU, textures decoded to be kept, pixels read back, buffers that made room,
+/// readbacks of depth, microseconds in the backend's draws (with their waits).
+type GeWork = [u32; GE_WORK];
+const GE_WORK: usize = 15;
+
+/// `NativeresGeFailure` (vita/ge-gxm/frame.h).
+#[repr(C)]
+struct GeFailure {
+    /// 1 begin, 2 state sync, 3 a step, 4 end, 5 no surface to show.
+    at: u32,
+    step: u32,
+    fault: u32,
+    stage: u32,
+}
+
+/// The GE's REGION2: the last column and row drawn in.
+const REGION_2: u8 = 0x16;
+
 const GE_GXM_READBACK_BYTES: u32 = 1024 * 544 * 4;
 const GE_ARENA_BYTES: u32 = 4 * 1024 * 1024;
-const GE_BUFFERS_BYTES: u32 = 12 * 1024 * 1024;
+/// ge-gxm's buffers: two screens with their depth take 7 of it at twice the
+/// PSP's size, and what a game draws besides needs room too. The smaller size
+/// is what it did with until then, for a Vita that has no more to give.
+const GE_BUFFERS_BYTES: u32 = 16 * 1024 * 1024;
+const GE_BUFFERS_LEAST_BYTES: u32 = 12 * 1024 * 1024;
+/// Where ge-gxm keeps decoded textures from frame to frame, or the smaller
+/// size, or nothing: it then decodes one each time a draw changes to it.
+const GE_TEXTURES_BYTES: u32 = 6 * 1024 * 1024;
+const GE_TEXTURES_LEAST_BYTES: u32 = 3 * 1024 * 1024;
 const GE_VRAM_BYTES: usize = VRAM_SIZE as usize;
 const GE_STAGING_BYTES: usize = 1024 * 1024;
 const GE_VDM_RING_BYTES: u32 = 256 * 1024;
@@ -81,7 +116,7 @@ const GE_NOTIFICATION_SLOT: usize = 497;
 const CAPTURE_POLL_US: u32 = 1000;
 const CAPTURE_IDLE_US: u32 = 200 * 1000;
 const CAPTURE_PRIORITY: i32 = 0x70;
-const CAPTURE_STACK_SIZE: u32 = 0x10000;
+const CAPTURE_STACK_SIZE: u32 = if cfg!(feature = "ge-oracle") { 0x40000 } else { 0x10000 };
 const WORK_PRIORITY: i32 = 0xA0;
 const WORK_STACK_SIZE: u32 = 256 * 1024;
 const VRAM_WAIT_LIMIT_US: u64 = 30_000;
@@ -113,12 +148,18 @@ pub static nativeres_plan_fixed_ge_readback: u32 = sys::pages(GE_GXM_READBACK_BY
 
 extern "C" {
     fn ge_create() -> *mut c_void;
+    /// Whole meshes, sampled at the target's own resolution (ge.h). Not exact.
+    fn ge_quick(ge: *mut c_void, quick: i32);
+    fn ge_gxm_set_quick(backend: *mut c_void, quick: i32);
+    fn ge_gxm_quick_error(backend: *const c_void) -> i32;
     fn ge_gxm_create(
         out: *mut *mut c_void,
         context: *mut gxm::Context,
         patcher: *mut gxm::ShaderPatcher,
         memory: *const GeGxmMemory,
     ) -> i32;
+    fn ge_gxm_set_clock(backend: *mut c_void, now: unsafe extern "C" fn() -> u32);
+    fn ge_gxm_work(backend: *const c_void, out: *mut GeWork);
     fn ge_gxm_set_notification(backend: *mut c_void, slot: *mut u32);
     fn ge_gxm_fence_done(backend: *const c_void) -> u32;
     fn ge_gxm_wait_fence(backend: *mut c_void, fence: u32) -> i32;
@@ -131,8 +172,8 @@ extern "C" {
         width: *mut u32,
         height: *mut u32,
     ) -> i32;
-    fn ge_fault(ge: *const c_void) -> u32;
-    fn ge_stage(ge: *const c_void) -> u32;
+    fn nativeres_ge_failure() -> *const GeFailure;
+    fn nativeres_ge_memory_version() -> u32;
     fn sceGxmUnmapFragmentUsseMemory(base: *mut c_void) -> i32;
     fn nativeres_ge_submit_present(
         backend: *mut c_void,
@@ -142,6 +183,8 @@ extern "C" {
         reset_first: i32,
         sync_pc: u32,
         display_address: u32,
+        display_stride: u32,
+        display_format: u32,
         read: Read,
         write: Write,
         memory: *mut c_void,
@@ -173,6 +216,97 @@ static PRODUCER: SingleThreaded<Producer> = SingleThreaded::new(TripleBuffer::si
 static CONSUMER: SingleThreaded<Consumer> = SingleThreaded::new(TripleBuffer::sides().1);
 static SESSION_GENERATION: AtomicU32 = AtomicU32::new(0);
 
+/// What became of the session's accepted frames, for the capture thread's
+/// report: the user log takes no ERROR line once a first frame was drawn.
+struct SubmitCounts {
+    /// Times the display loop asked for a picture. 0: it draws nothing
+    /// (Graphics Filtering Original), so neither can we.
+    asked: AtomicU32,
+    drawn: AtomicU32,
+    failed: AtomicU32,
+    not_shown: AtomicU32,
+    /// The last failure: `ge_gxm`'s code, the GE fault, the address missed.
+    last_rc: AtomicU32,
+    last_fault: AtomicU32,
+    last_miss: AtomicU32,
+    /// `GeFailure::at`.
+    last_at: AtomicU32,
+}
+
+static SUBMITS: SubmitCounts = SubmitCounts {
+    asked: AtomicU32::new(0),
+    drawn: AtomicU32::new(0),
+    failed: AtomicU32::new(0),
+    not_shown: AtomicU32::new(0),
+    last_rc: AtomicU32::new(0),
+    last_fault: AtomicU32::new(0),
+    last_miss: AtomicU32::new(0),
+    last_at: AtomicU32::new(0),
+};
+
+/// What `read_live` read since the last report, and where last.
+struct LiveReads {
+    count: AtomicU32,
+    bytes: AtomicU32,
+    last: AtomicU32,
+}
+
+static LIVE_READS: LiveReads = LiveReads { count: AtomicU32::new(0), bytes: AtomicU32::new(0), last: AtomicU32::new(0) };
+
+/// Times of one kind since the last report.
+struct Times {
+    count: AtomicU32,
+    total_us: AtomicU32,
+    most_us: AtomicU32,
+}
+
+impl Times {
+    const fn new() -> Self {
+        Times { count: AtomicU32::new(0), total_us: AtomicU32::new(0), most_us: AtomicU32::new(0) }
+    }
+
+    fn note(&self, us: u64) {
+        self.count.fetch_add(1, Ordering::Relaxed);
+        self.total_us.fetch_add(us as u32, Ordering::Relaxed);
+        self.most_us.fetch_max(us as u32, Ordering::Relaxed);
+    }
+
+    /// (how many, average, longest), and starts anew.
+    fn take(&self) -> (u32, u32, u32) {
+        let count = self.count.swap(0, Ordering::Relaxed);
+        let total = self.total_us.swap(0, Ordering::Relaxed);
+        (count, total.checked_div(count).unwrap_or(0), self.most_us.swap(0, Ordering::Relaxed))
+    }
+}
+
+/// What GXM said to a quick program it could not make, 0 for none.
+static QUICK_ERROR: AtomicU32 = AtomicU32::new(0);
+/// What ge-gxm did for the frames since the last report, summed.
+static WORK: [AtomicU32; GE_WORK] = [const { AtomicU32::new(0) }; GE_WORK];
+
+unsafe extern "C" fn clock_us() -> u32 {
+    sys::now_us() as u32
+}
+
+/// ge-gxm's work for a frame (the display thread waits for it).
+static SUBMIT_TIMES: Times = Times::new();
+/// How long the thread that does it has run since it started, in microseconds:
+/// what is missing to `SUBMIT_TIMES` it spent waiting, or another thread had
+/// its core.
+static SUBMIT_RUN: AtomicU32 = AtomicU32::new(0);
+/// The display thread's waits for the GPU.
+static GPU_WAITS: Times = Times::new();
+/// The capture thread's work for a frame.
+static CAPTURE_TIMES: Times = Times::new();
+
+impl SubmitCounts {
+    fn reset(&self) {
+        for count in [&self.asked, &self.drawn, &self.failed, &self.not_shown, &self.last_rc, &self.last_fault, &self.last_miss, &self.last_at] {
+            count.store(0, Ordering::Relaxed);
+        }
+    }
+}
+
 // ------------------------------------------------------------ display-thread runtime
 
 struct GeRuntime {
@@ -193,6 +327,7 @@ struct GeRuntime {
     needs_resync: bool,
     diag_frames_seen: u32,
     error_logs: u32,
+    error_kind: (i32, u32, u32, u32),
 }
 
 static RUNTIME: SingleThreaded<GeRuntime> = SingleThreaded::new(GeRuntime {
@@ -213,6 +348,7 @@ static RUNTIME: SingleThreaded<GeRuntime> = SingleThreaded::new(GeRuntime {
     needs_resync: true,
     diag_frames_seen: 0,
     error_logs: 0,
+    error_kind: (0, 0, 0, 0),
 });
 
 struct FrameView {
@@ -280,15 +416,51 @@ unsafe extern "C" fn mem_read(user: *mut c_void, addr: u32, bytes: u32) -> *cons
         return view.vram_shadow.add(off);
     }
     let staging = core::slice::from_raw_parts_mut(view.staging, GE_STAGING_BYTES);
-    match frame.read_sync_or_snapshot(phys, len, staging) {
-        Some(ptr) => ptr,
-        None => {
-            view.miss_addr = addr;
-            view.miss_bytes = bytes;
-            view.miss_write = false;
-            null()
-        }
+    let version = nativeres_ge_memory_version();
+    let held = frame.read_sync_or_snapshot(version, phys, len, staging).unwrap_or_else(|| read_live(frame, version, phys, len, staging));
+    if held.is_null() {
+        view.miss_addr = addr;
+        view.miss_bytes = bytes;
+        view.miss_write = false;
+    } else if view.miss_addr != 0 && !view.miss_write {
+        // The one before was tried again with fewer bytes, or done without.
+        view.miss_addr = 0;
+        view.miss_bytes = 0;
     }
+    held
+}
+
+/// Reads PSP RAM the capture doesn't hold all of: the pages it holds from
+/// there, the rest as the game has them now. That may be newer than the frame,
+/// but a frame that fails shows nothing native at all. Null: not PSP RAM, or
+/// the capture's own lists, which lie at addresses no game uses.
+unsafe fn read_live(frame: &CapturedFrame, version: u32, phys: u32, len: usize, staging: &mut [u8]) -> *const u8 {
+    let Some(end) = phys.checked_add(len as u32) else { return null() };
+    if phys < RAM_START || end > SYNC_LIST_PC {
+        return null();
+    }
+    let live = platform::psp_memory(phys, len as u32);
+    if live.is_null() {
+        return null();
+    }
+    LIVE_READS.count.fetch_add(1, Ordering::Relaxed);
+    LIVE_READS.bytes.fetch_add(len as u32, Ordering::Relaxed);
+    LIVE_READS.last.store(phys, Ordering::Relaxed);
+    if len > staging.len() {
+        return live;
+    }
+    platform::psp_copy(staging.as_mut_ptr(), live, len as u32);
+    let mut at = phys;
+    while at < end {
+        let page = at & !(PAGE_SIZE as u32 - 1);
+        let next = (page + PAGE_SIZE as u32).min(end);
+        if let Some(held) = frame.snapshot.find_page_in(page, version) {
+            staging[(at - phys) as usize..(next - phys) as usize]
+                .copy_from_slice(&held[(at - page) as usize..(next - page) as usize]);
+        }
+        at = next;
+    }
+    staging.as_ptr()
 }
 
 unsafe extern "C" fn mem_write(user: *mut c_void, addr: u32, bytes: u32) -> *mut u8 {
@@ -497,7 +669,12 @@ unsafe fn ensure_runtime(rt: &mut GeRuntime, patcher: *mut gxm::ShaderPatcher, s
     }
     let rw = gxm::MEMORY_ATTRIB_READ | gxm::MEMORY_ATTRIB_WRITE;
     let arena = alloc_mapped(b"NativeResGeArena\0", sys::SCE_KERNEL_MEMBLOCK_TYPE_USER_MAIN_PHYCONT_RW, GE_ARENA_BYTES, rw);
-    let buffers = alloc_mapped(b"NativeResGeBufs\0", sys::SCE_KERNEL_MEMBLOCK_TYPE_USER_MAIN_PHYCONT_NC_RW, GE_BUFFERS_BYTES, rw);
+    let mut buffer_bytes = GE_BUFFERS_BYTES;
+    let mut buffers = alloc_mapped(b"NativeResGeBufs\0", sys::SCE_KERNEL_MEMBLOCK_TYPE_USER_MAIN_PHYCONT_NC_RW, buffer_bytes, rw);
+    if buffers.is_null() {
+        buffer_bytes = GE_BUFFERS_LEAST_BYTES;
+        buffers = alloc_mapped(b"NativeResGeBufs\0", sys::SCE_KERNEL_MEMBLOCK_TYPE_USER_MAIN_PHYCONT_NC_RW, buffer_bytes, rw);
+    }
     let readback = alloc_mapped(b"NativeResGeRead\0", sys::SCE_KERNEL_MEMBLOCK_TYPE_USER_RW_UNCACHE, GE_GXM_READBACK_BYTES, rw);
     let vram_shadow = alloc_plain(b"NativeResGeVram\0", sys::SCE_KERNEL_MEMBLOCK_TYPE_USER_RW, GE_VRAM_BYTES as u32);
     let read_staging = alloc_plain(b"NativeResGeStag\0", sys::SCE_KERNEL_MEMBLOCK_TYPE_USER_RW, GE_STAGING_BYTES as u32);
@@ -522,12 +699,27 @@ unsafe fn ensure_runtime(rt: &mut GeRuntime, patcher: *mut gxm::ShaderPatcher, s
         user_log::save();
         return false;
     }
+    let mut texture_bytes = GE_TEXTURES_BYTES;
+    let mut textures = alloc_mapped(b"NativeResGeTex\0", sys::SCE_KERNEL_MEMBLOCK_TYPE_USER_RW_UNCACHE, texture_bytes, gxm::MEMORY_ATTRIB_READ);
+    if textures.is_null() {
+        texture_bytes = GE_TEXTURES_LEAST_BYTES;
+        textures = alloc_mapped(b"NativeResGeTex\0", sys::SCE_KERNEL_MEMBLOCK_TYPE_USER_RW_UNCACHE, texture_bytes, gxm::MEMORY_ATTRIB_READ);
+    }
+    if textures.is_null() {
+        texture_bytes = 0;
+    }
+    // Adrenaline's own context is taken to have GXM's default rings.
+    let (fragment_ring, vdm_ring) = if shared_ctx.is_null() { (GE_FRAGMENT_RING_BYTES, GE_VDM_RING_BYTES) } else { (0, 0) };
     let mem = GeGxmMemory {
         arena,
         arena_bytes: GE_ARENA_BYTES,
         buffers,
-        buffer_bytes: GE_BUFFERS_BYTES,
+        buffer_bytes,
         readback,
+        textures,
+        texture_bytes,
+        fragment_ring,
+        vdm_ring,
     };
     let mut backend: *mut c_void = null_mut();
     let rc = ge_gxm_create(&mut backend, ctx, patcher, &mem);
@@ -539,6 +731,11 @@ unsafe fn ensure_runtime(rt: &mut GeRuntime, patcher: *mut gxm::ShaderPatcher, s
     if !notify.is_null() {
         ge_gxm_set_notification(backend, notify);
     }
+    ge_gxm_set_clock(backend, clock_us);
+    // The exact programs take about 100 ms for one full screen at 960x544 and
+    // repeat each PSP pixel twice inside a surface.
+    ge_quick(ge, 1);
+    ge_gxm_set_quick(backend, 1);
     rt.ge = ge;
     rt.backend = backend;
     rt.notify_slot = notify;
@@ -547,10 +744,11 @@ unsafe fn ensure_runtime(rt: &mut GeRuntime, patcher: *mut gxm::ShaderPatcher, s
     rt.ready = true;
     let (free_user, free_phycont) = free_memory_info();
     user_log::line(format_args!(
-        "OK: ge-gxm backend ready (context={}, arena={}M, buffers={}M, free_user={}K, free_phycont={}K)",
+        "OK: ge-gxm backend ready (context={}, arena={}M, buffers={}M, textures={}M, free_user={}K, free_phycont={}K)",
         ctx_kind,
         GE_ARENA_BYTES / (1024 * 1024),
-        GE_BUFFERS_BYTES / (1024 * 1024),
+        buffer_bytes / (1024 * 1024),
+        texture_bytes / (1024 * 1024),
         free_user.max(0) / 1024,
         free_phycont.max(0) / 1024
     ));
@@ -577,11 +775,16 @@ unsafe fn export_oracle_input(frame: &CapturedFrame, depth_addr: u32, depth_stri
         b"ux0:data/nativeres/ge-oracle-2.bin\0",
         b"ux0:data/nativeres/ge-oracle-3.bin\0",
     ];
+    export_frame(frame, depth_addr, depth_stride, FILES[ordinal as usize - 1])
+}
+
+#[cfg(feature = "ge-oracle")]
+unsafe fn export_frame(frame: &CapturedFrame, depth_addr: u32, depth_stride: u32, path: &[u8]) -> i32 {
     sys::sceIoMkdir(b"ux0:data/nativeres\0".as_ptr(), 0o777);
-    let fd = sys::sceIoOpen(FILES[ordinal as usize - 1].as_ptr(),
+    let fd = sys::sceIoOpen(path.as_ptr(),
         sys::SCE_O_WRONLY | sys::SCE_O_CREAT | sys::SCE_O_TRUNC, 0o777);
     if fd < 0 { return fd; }
-    let write = |mut bytes: &[u8]| {
+    let send = |mut bytes: &[u8]| {
         while !bytes.is_empty() {
             let n = sys::sceIoWrite(fd, bytes.as_ptr().cast(), bytes.len() as u32);
             if n <= 0 || n as usize > bytes.len() { return Err(if n < 0 { n } else { -1 }); }
@@ -589,12 +792,84 @@ unsafe fn export_oracle_input(frame: &CapturedFrame, depth_addr: u32, depth_stri
         }
         Ok(())
     };
+    // A file call costs milliseconds, and most pieces are single words.
+    const BUFFER: usize = 256 * 1024;
+    let mut block = alloc_plain_block(b"NativeResGeRecord\0", sys::SCE_KERNEL_MEMBLOCK_TYPE_USER_RW, BUFFER as u32);
+    let buffer: &mut [u8] =
+        if block.base.is_null() { &mut [] } else { core::slice::from_raw_parts_mut(block.base.cast::<u8>(), BUFFER) };
+    let mut used = 0;
+    let mut write = |bytes: &[u8]| {
+        if used + bytes.len() > buffer.len() {
+            send(&buffer[..used])?;
+            used = 0;
+        }
+        if bytes.len() > buffer.len() {
+            return send(bytes);
+        }
+        buffer[used..used + bytes.len()].copy_from_slice(bytes);
+        used += bytes.len();
+        Ok(())
+    };
     let result = write(b"F1OR")
-        .and_then(|_| frame.write_canonical_input(write))
+        .and_then(|_| frame.write_canonical_input(&mut write))
         .and_then(|_| write(&depth_addr.to_le_bytes()))
-        .and_then(|_| write(&depth_stride.to_le_bytes()));
+        .and_then(|_| write(&depth_stride.to_le_bytes()))
+        .and_then(|_| send(&buffer[..used]));
+    block.release();
     let closed = sys::sceIoClose(fd);
     result.err().unwrap_or(closed.min(0))
+}
+
+/// A number of tenths, as "1.5".
+struct Tenths(u32);
+impl core::fmt::Display for Tenths {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        write!(f, "{}.{}", self.0 / 10, self.0 % 10)
+    }
+}
+
+/// Every `RECORD_EVERY` frames, rendered or not, the whole capture of one goes
+/// to `ux0:data/nativeres/ge-frame-NN.bin` in the same format, for a replay on
+/// a PC. The capture misses what the game does while the file is written.
+#[cfg(feature = "ge-oracle")]
+unsafe fn record_frame(frame: &CapturedFrame) {
+    const RECORD_EVERY: u32 = 400;
+    const RECORDS: u32 = 40;
+    static RECORDED: AtomicU32 = AtomicU32::new(0);
+    if frame.frame_number % RECORD_EVERY != RECORD_EVERY / 2 {
+        return;
+    }
+    let number = RECORDED.fetch_add(1, Ordering::Relaxed);
+    if number >= RECORDS {
+        return;
+    }
+    record_as(frame, number);
+}
+
+/// A frame ge-gxm failed on, as number 90 and up. Called where it failed: the
+/// display waits until it is written.
+#[cfg(feature = "ge-oracle")]
+unsafe fn record_failed_frame(frame: &CapturedFrame) {
+    const FAILURES: u32 = 8;
+    static RECORDED: AtomicU32 = AtomicU32::new(0);
+    let number = RECORDED.fetch_add(1, Ordering::Relaxed);
+    if number < FAILURES {
+        record_as(frame, 90 + number);
+    }
+}
+
+#[cfg(feature = "ge-oracle")]
+unsafe fn record_as(frame: &CapturedFrame, number: u32) {
+    let mut path = *b"ux0:data/nativeres/ge-frame-00.bin\0";
+    path[28] += (number / 10) as u8;
+    path[29] += (number % 10) as u8;
+    let (_, depth_addr, depth_stride) = frame.canonical_trace_sha256();
+    let rc = export_frame(frame, depth_addr, depth_stride, &path);
+    user_log::report(format_args!(
+        "ge oracle recorded {} frame={} rejected={:x} shown={:08x} rc=0x{:08x}",
+        number, frame.frame_number, frame.rejected, frame.display_address, rc
+    ));
+    user_log::save();
 }
 
 #[inline(never)]
@@ -776,6 +1051,14 @@ unsafe fn worker_submit(
         core::ptr::write_bytes(rt.vram_shadow, 0, GE_VRAM_BYTES);
         rt.vram_dirty.fill(0);
     }
+    // What ge-gxm wrote back in an earlier frame may be old by now: the game
+    // may have put something else there since. The pages the capture read are
+    // the newer ones; what this frame draws first is written over them again.
+    for page in 0..GE_VRAM_BYTES / PAGE_SIZE {
+        if vram_is_dirty(&rt.vram_dirty, page) && frame.snapshot.find_page(VRAM_START + (page * PAGE_SIZE) as u32).is_some() {
+            rt.vram_dirty[page >> 3] &= !(1 << (page & 7));
+        }
+    }
     let mut view = FrameView {
         frame,
         vram_shadow: rt.vram_shadow,
@@ -787,6 +1070,9 @@ unsafe fn worker_submit(
         miss_write: false,
     };
     let (mut surface, mut width, mut height, mut stride, mut fence) = (null(), 0u32, 0u32, 0u32, 0u32);
+    // It moves on only when the thread stops, which it does after each frame.
+    SUBMIT_RUN.store(crate::threads::run_us() as u32, Ordering::Relaxed);
+    let started = sys::now_us();
     let rc = nativeres_ge_submit_present(
         rt.backend,
         rt.ge,
@@ -795,6 +1081,8 @@ unsafe fn worker_submit(
         reset_first as i32,
         sync_pc,
         display_address,
+        frame.display_stride,
+        frame.display_format,
         mem_read,
         mem_write,
         (&mut view as *mut FrameView).cast(),
@@ -804,23 +1092,60 @@ unsafe fn worker_submit(
         &mut stride,
         &mut fence,
     );
+    SUBMIT_TIMES.note(sys::now_us().wrapping_sub(started));
+    let mut work: GeWork = [0; GE_WORK];
+    ge_gxm_work(rt.backend, &mut work);
+    QUICK_ERROR.store(ge_gxm_quick_error(rt.backend) as u32, Ordering::Relaxed);
+    for (sum, value) in WORK.iter().zip(work) {
+        sum.fetch_add(value, Ordering::Relaxed);
+    }
     if rc != 0 {
-        if rt.error_logs < 5 {
+        let failure = &*nativeres_ge_failure();
+        SUBMITS.last_rc.store(rc as u32, Ordering::Relaxed);
+        SUBMITS.last_at.store(failure.at, Ordering::Relaxed);
+        SUBMITS.last_fault.store(failure.fault, Ordering::Relaxed);
+        SUBMITS.last_miss.store(view.miss_addr, Ordering::Relaxed);
+        // The first few, then each that differs from the last one logged:
+        // a later part of the game can fail for another reason.
+        let kind = (rc, failure.at, failure.stage, failure.fault >> 24);
+        if rt.error_logs < 5 || (rt.error_logs < 12 && rt.error_kind != kind) {
             rt.error_logs += 1;
-            let (fault, stage) = (ge_fault(rt.ge), ge_stage(rt.ge));
-            user_log::line(format_args!(
-                "ERROR: ge-gxm frame #{} rc={} fault=0x{:08x} stage={} miss=0x{:08x}+{}B(w={}) steps={} sync={}",
+            rt.error_kind = kind;
+            user_log::report(format_args!(
+                "ERROR: ge-gxm frame #{} rc={} at={} step={} fault=0x{:08x} stage={} miss=0x{:08x}+{}B(w={}) steps={} sync={}",
                 frame.frame_number,
                 rc,
-                fault,
-                stage,
+                failure.at,
+                failure.step,
+                failure.fault,
+                failure.stage,
                 view.miss_addr,
                 view.miss_bytes,
                 view.miss_write as u32,
                 frame.step_count,
                 sync_pc != 0
             ));
+            // The buffers the frame started with, as the GE's registers:
+            // colour, width, format, depth, width, region, scissor.
+            let register = |opcode| frame.register_before(opcode).unwrap_or(u32::MAX);
+            user_log::report(format_args!(
+                "ERROR: ge-gxm frame #{} shown={:08x} first_drawn={:08x} draws={} fbp={:x} fbw={:x} psm={:x} zbp={:x} zbw={:x} region={:x} scissor={:x}-{:x}",
+                frame.frame_number,
+                display_address,
+                frame.first_draw_fb,
+                frame.draw_count,
+                register(op::FRAMEBUFFER_POINTER),
+                register(op::FRAMEBUFFER_WIDTH),
+                register(op::FRAMEBUFFER_PIXEL_FORMAT),
+                register(op::DEPTH_BUFFER_POINTER),
+                register(op::DEPTH_BUFFER_WIDTH),
+                register(REGION_2),
+                register(op::SCISSOR_1),
+                register(op::SCISSOR_2)
+            ));
             user_log::save();
+            #[cfg(feature = "ge-oracle")]
+            record_failed_frame(frame);
         }
         return WorkResponse { ready: true, rc, surface: null(), width: 0, height: 0, pitch: 0, fence: 0 };
     }
@@ -982,6 +1307,7 @@ fn wait_for_new_frame(limit_us: u32) {
 
 #[inline(never)]
 pub(crate) fn render() -> bool {
+    SUBMITS.asked.fetch_add(1, Ordering::Relaxed);
     let rt = unsafe { RUNTIME.get() };
     let done_fence = if !rt.backend.is_null() { unsafe { ge_gxm_fence_done(rt.backend) } } else { 0 };
     if options::renderer_enabled() == 0 {
@@ -1052,7 +1378,9 @@ pub(crate) fn render() -> bool {
     if let Some(wait_fence) = rt.presenter.fence_to_wait(done_fence) {
         let t0 = sys::now_us();
         let _ = unsafe { call_worker(WorkKind::WaitFence { fence: wait_fence }) };
-        rt.presenter.record_gpu_wait(sys::now_us().wrapping_sub(t0));
+        let waited = sys::now_us().wrapping_sub(t0);
+        GPU_WAITS.note(waited);
+        rt.presenter.record_gpu_wait(waited);
         done_fence = unsafe { ge_gxm_fence_done(rt.backend) };
     }
 
@@ -1099,7 +1427,9 @@ pub(crate) fn render() -> bool {
         Some(Acquire::WaitFence(fence)) => {
             let t0 = sys::now_us();
             let _ = unsafe { call_worker(WorkKind::WaitFence { fence }) };
-            rt.presenter.record_gpu_wait(sys::now_us().wrapping_sub(t0));
+            let waited = sys::now_us().wrapping_sub(t0);
+            GPU_WAITS.note(waited);
+            rt.presenter.record_gpu_wait(waited);
             done_fence = unsafe { ge_gxm_fence_done(rt.backend) };
             match rt.presenter.acquire_for_submit(frame.frame_number, done_fence) {
                 Some(Acquire::Slot(s)) => s,
@@ -1147,6 +1477,7 @@ pub(crate) fn render() -> bool {
         return false;
     };
     if resp.rc != 0 {
+        SUBMITS.failed.fetch_add(1, Ordering::Relaxed);
         rt.presenter.abort_submit(present_slot, done_fence);
         rt.last_failed = true;
         rt.needs_resync = true;
@@ -1164,6 +1495,7 @@ pub(crate) fn render() -> bool {
     let now_done = sys::now_us();
     done_fence = unsafe { ge_gxm_fence_done(rt.backend) };
     if shown {
+        SUBMITS.drawn.fetch_add(1, Ordering::Relaxed);
         let cap_age = (now_done as u32).wrapping_sub(FRAME_BUFFER.published_us(slot)) as u64;
         let cap_us = now_done.saturating_sub(cap_age);
         rt.presenter.commit_presented(present_slot, frame.frame_number, resp.fence, now_done, cap_us, done_fence);
@@ -1174,6 +1506,7 @@ pub(crate) fn render() -> bool {
         rt.last_disposition = FrameDisposition::Render;
         frame_loop::RENDER_END_US.store(now_done as u32, Ordering::Relaxed);
     } else {
+        SUBMITS.not_shown.fetch_add(1, Ordering::Relaxed);
         rt.presenter.abort_submit(present_slot, done_fence);
         rt.last_disposition = FrameDisposition::Fallback;
         rt.needs_resync = true;
@@ -1193,6 +1526,10 @@ struct SharedRing(*const Ring);
 impl SharedRing {
     fn sync_timeouts(&self) -> u32 {
         unsafe { read_volatile(addr_of!((*self.0).header.sync_timeouts)) }
+    }
+
+    fn write_count(&self) -> u32 {
+        unsafe { read_volatile(addr_of!((*self.0).header.write_count)) }
     }
 
     fn set_handled(&self, count: u32) {
@@ -1258,45 +1595,78 @@ unsafe fn publish_vram_requests(vram: &mut VramRequests, mid_frame: bool) -> boo
 struct LiveSource<'a> {
     vram: &'a mut VramRequests,
     ring: &'a SharedRing,
+    /// The event being handled (`RingReader::consumed`).
+    event: u32,
     timeouts: u32,
     sync_wanted: bool,
     first_wait_us: u64,
 }
 
-impl HarvestSource for LiveSource<'_> {
-    fn read_page(&mut self, page_addr: u32, out: &mut [u8; PAGE_SIZE]) -> bool {
-        let in_vram = (VRAM_START..VRAM_START + VRAM_SIZE).contains(&page_addr);
-        if in_vram {
-            if !self.vram.block_ready(page_addr) && self.sync_wanted {
-                let start = sys::now_us();
-                if self.first_wait_us == 0 {
-                    self.first_wait_us = start;
-                }
-                let table = vram_table();
-                unsafe { publish_vram_requests(self.vram, true) };
-                while !self.vram.block_ready(page_addr) {
-                    if self.ring.sync_timeouts() != self.timeouts
-                        || sys::now_us().wrapping_sub(self.first_wait_us) >= VRAM_WAIT_LIMIT_US
-                    {
-                        break;
-                    }
-                    let copied = unsafe { read_volatile(addr_of!((*table).copied_generation)) };
-                    if self.vram.note_copied(copied) {
-                        break;
-                    }
-                    unsafe { sys::sceKernelDelayThread(50) };
-                }
+impl LiveSource<'_> {
+    /// Whether the PSP side's copy of this VRAM page is there, waiting for it
+    /// while the game's frame may wait.
+    fn wait_for_vram(&mut self, page_addr: u32) -> bool {
+        if !self.vram.block_ready(page_addr) && self.sync_wanted {
+            let start = sys::now_us();
+            if self.first_wait_us == 0 {
+                self.first_wait_us = start;
             }
-            if !self.vram.block_ready(page_addr) {
-                return false;
+            let table = vram_table();
+            unsafe { publish_vram_requests(self.vram, true) };
+            while !self.vram.block_ready(page_addr) {
+                if self.ring.sync_timeouts() != self.timeouts
+                    || sys::now_us().wrapping_sub(self.first_wait_us) >= VRAM_WAIT_LIMIT_US
+                {
+                    break;
+                }
+                let copied = unsafe { read_volatile(addr_of!((*table).copied_generation)) };
+                if self.vram.note_copied(copied) {
+                    break;
+                }
+                unsafe { sys::sceKernelDelayThread(50) };
             }
         }
-        let src = platform::psp_memory(page_addr, PAGE_SIZE as u32);
+        self.vram.block_ready(page_addr)
+    }
+}
+
+impl HarvestSource for LiveSource<'_> {
+    fn read_pages(&mut self, page_addr: u32, out: &mut [[u8; PAGE_SIZE]]) -> usize {
+        let in_vram = (VRAM_START..VRAM_START + VRAM_SIZE).contains(&page_addr);
+        let ready = if in_vram {
+            (0..out.len()).take_while(|&page| self.wait_for_vram(page_addr + (page * PAGE_SIZE) as u32)).count()
+        } else {
+            out.len()
+        };
+        let bytes = (ready * PAGE_SIZE) as u32;
+        let src = if ready == 0 { null() } else { platform::psp_memory(page_addr, bytes) };
+        if src.is_null() {
+            return 0;
+        }
+        unsafe { platform::psp_copy(out.as_mut_ptr().cast(), src, bytes) };
+        ready
+    }
+
+    fn read_lines(&mut self, line_addr: u32, out: &mut [u8]) -> bool {
+        // No wait for VRAM here: the page was read before.
+        let in_vram = (VRAM_START..VRAM_START + VRAM_SIZE).contains(&line_addr);
+        if in_vram && !self.vram.block_ready(line_addr) {
+            return false;
+        }
+        let src = platform::psp_memory(line_addr, out.len() as u32);
         if src.is_null() {
             return false;
         }
-        unsafe { platform::psp_copy(out.as_mut_ptr(), src, PAGE_SIZE as u32) };
+        unsafe { platform::psp_copy(out.as_mut_ptr(), src, out.len() as u32) };
         true
+    }
+
+    fn event_number(&self) -> u32 {
+        self.event
+    }
+
+    fn events_written(&self) -> u32 {
+        self.ring.write_count()
     }
 
     fn note_vram_read(&mut self, addr: u32, len: u32) {
@@ -1349,7 +1719,12 @@ unsafe extern "C" fn capture_thread(_args: u32, _argp: *mut c_void) -> i32 {
     let mut capturing = false;
     let mut timeouts_at_start = 0u32;
     let mut dropped_this_frame = 0u32;
+    let mut tally = FallbackTally::new();
     let mut frame_cpu_us = 0u64;
+    let mut most_pages = 0usize;
+    let mut run_before = 0;
+    let mut memory_changes = [0u32; 3];
+    let (mut target_logs, mut target_wait) = (0u32, 0u32);
     let mut last_run_us = crate::threads::run_us();
 
     loop {
@@ -1378,6 +1753,10 @@ unsafe extern "C" fn capture_thread(_args: u32, _argp: *mut c_void) -> i32 {
             user_log::save();
             reader.restart();
             capture.reset_session();
+            tally = FallbackTally::new();
+            memory_changes = [0; 3];
+            (target_logs, target_wait) = (0, 0);
+            SUBMITS.reset();
             vram.reset();
             ring.request_ge_state();
             SESSION_GENERATION.fetch_add(1, Ordering::Release);
@@ -1396,6 +1775,11 @@ unsafe extern "C" fn capture_thread(_args: u32, _argp: *mut c_void) -> i32 {
         if lost > 0 {
             capture.note_dropped_events(lost);
             dropped_this_frame = dropped_this_frame.saturating_add(lost);
+            // The answer comes after all that waits in the ring: ask now, not
+            // at the next flip read.
+            if capture.take_state_request() {
+                ring.request_ge_state();
+            }
         }
 
         loop {
@@ -1414,6 +1798,7 @@ unsafe extern "C" fn capture_thread(_args: u32, _argp: *mut c_void) -> i32 {
             let mut source = LiveSource {
                 vram,
                 ring: &ring,
+                event: reader.consumed(),
                 timeouts: timeouts_at_start,
                 sync_wanted,
                 first_wait_us: 0,
@@ -1425,7 +1810,107 @@ unsafe extern "C" fn capture_thread(_args: u32, _argp: *mut c_void) -> i32 {
                 continue;
             }
             if ring.sync_timeouts() != timeouts_at_start {
-                frame.disposition = FrameDisposition::Fallback;
+                frame.reject(Reason::SyncTimeout);
+                capture.note_sync_timeout();
+            }
+            CAPTURE_TIMES.note(frame_cpu_us);
+            most_pages = most_pages.max(frame.snapshot.page_count());
+            let (versions, overwritten) = frame.snapshot.versions();
+            if versions | overwritten != 0 {
+                for (sum, more) in memory_changes.iter_mut().zip([1, versions, overwritten]) {
+                    *sum = sum.saturating_add(more);
+                }
+            }
+            crate::capture::COMPLETED_FRAME_COUNT.fetch_add(1, Ordering::Relaxed);
+            if tally.note(frame.rejected) {
+                user_log::report(format_args!("OK: ge-gxm capture {}", tally));
+                user_log::report(format_args!(
+                    "OK: ge-gxm renderer asked={} drawn={} failed={} not_shown={} last_failure: rc={} at={} fault=0x{:08x} miss=0x{:08x} filter={}",
+                    SUBMITS.asked.load(Ordering::Relaxed),
+                    SUBMITS.drawn.load(Ordering::Relaxed),
+                    SUBMITS.failed.load(Ordering::Relaxed),
+                    SUBMITS.not_shown.load(Ordering::Relaxed),
+                    SUBMITS.last_rc.load(Ordering::Relaxed) as i32,
+                    SUBMITS.last_at.load(Ordering::Relaxed),
+                    SUBMITS.last_fault.load(Ordering::Relaxed),
+                    SUBMITS.last_miss.load(Ordering::Relaxed),
+                    crate::adrenaline::graphics_filtering().map_or(-1, i32::from)
+                ));
+                let (submits, submit_us, submit_most) = SUBMIT_TIMES.take();
+                let (waits, wait_us, wait_most) = GPU_WAITS.take();
+                let (_, capture_us, capture_most) = CAPTURE_TIMES.take();
+                user_log::report(format_args!(
+                    "OK: ge-gxm times since the last report, average/longest us: submit {}/{} ({}), GPU wait {}/{} ({}), capture {}/{}, most pages {}",
+                    submit_us, submit_most, submits, wait_us, wait_most, waits, capture_us, capture_most, most_pages
+                ));
+                let live = LIVE_READS.count.swap(0, Ordering::Relaxed);
+                if live != 0 {
+                    user_log::report(format_args!(
+                        "OK: ge-gxm read what the capture lacked {} times, {} KB in all, last at {:08x}",
+                        live,
+                        LIVE_READS.bytes.swap(0, Ordering::Relaxed) / 1024,
+                        LIVE_READS.last.load(Ordering::Relaxed)
+                    ));
+                }
+                let run = SUBMIT_RUN.load(Ordering::Relaxed);
+                let ran = run.wrapping_sub(core::mem::replace(&mut run_before, run));
+                let sums = WORK.each_ref().map(|sum| sum.swap(0, Ordering::Relaxed));
+                let work = sums.map(|sum| sum / submits.max(1));
+                // What happens in some frames only needs its tenths.
+                let few = |i: usize| Tenths((sums[i] as u64 * 10 / submits.max(1) as u64) as u32);
+                user_log::report(format_args!(
+                    "OK: ge-gxm work per frame: {} draws ({} loads) in {} submissions, {} scenes, {} copies, {} readbacks ({} of depth) of {} pixels, {} waits of {} us in all, {} KB vertices, {} KB textures ({} decoded), {} buffers made room",
+                    work[0], few(1), work[9], few(2), few(3), few(4), few(13), work[11], few(5), work[6], work[7] / 1024, work[8] / 1024, few(10), few(12)
+                ));
+                // The rest of a submit is the front end's: mostly vertices.
+                user_log::report(format_args!(
+                    "OK: ge-gxm submit per frame: {} us in the backend's draws, waits included; its thread ran {} us",
+                    work[14], ran / submits.max(1)
+                ));
+                let quick_error = QUICK_ERROR.load(Ordering::Relaxed);
+                if quick_error != 0 {
+                    user_log::report(format_args!(
+                        "WARNING: ge-gxm a quick program could not be made ({:08x}): its draws take the slow one", quick_error
+                    ));
+                }
+                let (lost, answers, wrong) = capture.state_answers();
+                user_log::report(format_args!(
+                    "OK: ge-gxm GE state: {} answers from the PSP, the last corrected {} registers{}",
+                    answers, wrong, if lost { ", asking again" } else { "" }
+                ));
+                if memory_changes[0] != 0 {
+                    user_log::report(format_args!(
+                        "OK: ge-gxm memory rewritten between draws in {} frames: {} times, {} changes left out",
+                        memory_changes[0], memory_changes[1], memory_changes[2]
+                    ));
+                }
+                memory_changes = [0; 3];
+                most_pages = 0;
+                if SUBMITS.asked.load(Ordering::Relaxed) == 0 {
+                    user_log::report(format_args!(
+                        "WARNING: Adrenaline's display loop never asked for a picture: nothing of NativeRes can be shown"
+                    ));
+                }
+            }
+            // The first frames shown from a buffer nobody drew into, and one
+            // of the others now and then: which.
+            let unusual = frame.rejected & (Reason::OtherTarget.bit() | Reason::ShownLate.bit()) != 0 && target_logs < 4 && target_wait == 0;
+            if unusual || frame.rejected == 0 && frame.frame_number % 800 == 0 {
+                if unusual {
+                    target_logs += 1;
+                    target_wait = 600;
+                }
+                let (targets, transfers) = capture.finished_targets();
+                let named = &targets[..targets.len().min(8)];
+                user_log::report(format_args!(
+                    "OK: ge-gxm frame #{} shows {:08x} ({} pixels a row, format {}), drawn into {:08x?} ({} buffers, {} draws, {} transfers)",
+                    frame.frame_number, frame.display_address, frame.display_stride, frame.display_format,
+                    named, targets.len(), frame.draw_count, transfers
+                ));
+            }
+            target_wait = u32::saturating_sub(target_wait, 1);
+            if capture.take_state_request() {
+                ring.request_ge_state();
             }
             let now = sys::now_us();
             let run_now = crate::threads::run_us();
@@ -1449,6 +1934,8 @@ unsafe extern "C" fn capture_thread(_args: u32, _argp: *mut c_void) -> i32 {
                     ],
                 );
             }
+            #[cfg(feature = "ge-oracle")]
+            record_frame(frame);
             publish_vram_requests(vram, false);
             let completed_frame_num = frame.frame_number;
             let next_slot = FRAME_BUFFER.publish(producer, now as u32);
@@ -1489,11 +1976,29 @@ pub(crate) fn start_capture() {
 
 // The plugin has no newlib heap. Only the isolated dependency references
 // these names; use NativeRes' memory accounting and preserve C alignment.
+/// Freed blocks for the next request: ge-gxm asks for one each time it brings
+/// a part of a buffer in from memory, and a kernel block takes long to make.
+static HEAP_FREE: [AtomicPtr<i32>; 3] = [const { AtomicPtr::new(null_mut()) }; 3];
+
 #[no_mangle]
 extern "C" fn nativeres_ge_malloc(size: usize) -> *mut c_void {
     let Some(bytes) = size.max(1).checked_add(16).and_then(|n| n.checked_next_multiple_of(4096)) else {
         return null_mut();
     };
+    // Each needs its own size and block id in front.
+    for slot in &HEAP_FREE {
+        let base = slot.swap(null_mut(), Ordering::Acquire);
+        if base.is_null() {
+            continue;
+        }
+        if unsafe { base.add(1).read() } as usize >= bytes {
+            return unsafe { base.cast::<u8>().add(16).cast() };
+        }
+        // Too small: it stays for a smaller one, unless the slot is taken.
+        if slot.compare_exchange(null_mut(), base, Ordering::Release, Ordering::Relaxed).is_err() {
+            unsafe { sys::free_block(base.read()) };
+        }
+    }
     unsafe {
         let id = sys::alloc_block(b"NativeResGeHeap\0".as_ptr(), sys::SCE_KERNEL_MEMBLOCK_TYPE_USER_RW, bytes as u32, null_mut());
         if id < 0 {
@@ -1504,7 +2009,9 @@ extern "C" fn nativeres_ge_malloc(size: usize) -> *mut c_void {
             sys::free_block(id);
             return null_mut();
         }
-        base.cast::<sys::SceUID>().write(id);
+        let base = base.cast::<i32>();
+        base.write(id);
+        base.add(1).write(bytes as i32);
         base.cast::<u8>().add(16).cast()
     }
 }
@@ -1522,7 +2029,13 @@ extern "C" fn nativeres_ge_calloc(count: usize, size: usize) -> *mut c_void {
 #[no_mangle]
 unsafe extern "C" fn nativeres_ge_free(p: *mut c_void) {
     if !p.is_null() {
-        sys::free_block(p.cast::<u8>().sub(16).cast::<sys::SceUID>().read());
+        let base = p.cast::<u8>().sub(16).cast::<i32>();
+        for slot in &HEAP_FREE {
+            if slot.compare_exchange(null_mut(), base, Ordering::Release, Ordering::Relaxed).is_ok() {
+                return;
+            }
+        }
+        sys::free_block(base.read());
     }
 }
 

@@ -27,15 +27,20 @@ static const uint8_t *read_mem(void *user, uint32_t addr, uint32_t bytes) {
     return ram + (addr - RAM_BASE);
 }
 
+static const uint8_t *read_nothing(void *user, uint32_t addr, uint32_t bytes) {
+    (void)user; (void)addr; (void)bytes;
+    return NULL;
+}
+
 static uint8_t *write_mem(void *user, uint32_t addr, uint32_t bytes) {
     (void)user;
     if (addr < RAM_BASE || addr - RAM_BASE + bytes > RAM_SIZE) return NULL;
     return ram + (addr - RAM_BASE);
 }
 
-static int on_draw(void *user, const GeVertex *v, uint32_t count, const GeRaster *r) {
+static int on_draw(void *user, const GeVertex *v, uint32_t count, const uint16_t *indices, uint32_t index_count, const GeRaster *r) {
     (void)user;
-    (void)v;
+    (void)v; (void)indices; (void)index_count;
     ++draw_calls;
     total_vertices += count;
     memcpy(last_scissor, r->scissor, sizeof(last_scissor));
@@ -115,6 +120,17 @@ int main(void) {
     assert(ge_start(ge, draw_pc) == 0);
     assert(ge_run_memory(ge, 0, 1024, read_mem, write_mem, on_draw, NULL) == 0);
     assert(draw_calls == 3 && total_vertices == 9);
+    assert(last_scissor[2] == 319 && last_scissor[3] == 199);
+
+    /* A list left open keeps the next from starting until a failed run ends it
+     * (frame.c does this when a frame ends inside a list); registers stay. */
+    assert(ge_start(ge, draw_pc) == 0);
+    assert(ge_run_memory(ge, stall_mid, 1024, read_mem, write_mem, on_draw, NULL) == 1);
+    assert(ge_start(ge, stall_mid) < 0);
+    assert(ge_run(ge, 0, 1, read_nothing, on_draw, NULL) < 0);
+    assert(ge_start(ge, stall_mid) == 0);
+    assert(ge_run_memory(ge, 0, 1024, read_mem, write_mem, on_draw, NULL) == 0);
+    assert(draw_calls == 4 && total_vertices == 12);
     assert(last_scissor[2] == 319 && last_scissor[3] == 199);
 
     ge_destroy(ge);

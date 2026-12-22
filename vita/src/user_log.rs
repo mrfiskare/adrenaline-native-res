@@ -20,8 +20,13 @@ use nativeres_core::report::TextBuffer;
 use crate::{render_log, sys};
 
 const PATH: &[u8] = b"ux0:data/nativeres/log.txt\0";
-/// Room for the ~12 lines of a start (lines that don't fit are dropped).
-const BYTES: usize = 2048;
+/// Room for the ~12 lines of a start, a ge-gxm build's frame digests and its
+/// reports during a game (`report`; lines that don't fit are dropped): a
+/// session's sixteen take up to 2 KiB each, and a recorder build adds its own.
+#[cfg(not(feature = "ge-gxm"))]
+const BYTES: usize = 16 * 1024;
+#[cfg(feature = "ge-gxm")]
+const BYTES: usize = 64 * 1024;
 
 struct Buffer(core::cell::UnsafeCell<[u8; BYTES]>);
 
@@ -33,8 +38,8 @@ static LENGTH: AtomicUsize = AtomicUsize::new(0);
 static LOCK: AtomicBool = AtomicBool::new(false);
 /// Lines kept since the last `save`.
 static DIRTY: AtomicBool = AtomicBool::new(false);
-/// The game has started (`finish`): no more lines, and once they are
-/// saved, no more file access.
+/// The game has started (`finish`): no more lines but `report`'s, and once
+/// they are saved, no more file access.
 static FINISHED: AtomicBool = AtomicBool::new(false);
 
 /// Held only for a copy of at most BYTES. Sleeps when spinning doesn't get
@@ -106,20 +111,32 @@ fn stamp(line: &mut TextBuffer) {
     }
 }
 
-/// Keeps one line (at most 255 bytes) for the file, stamped with the date
+/// Keeps one line (at most 511 bytes; the rest is cut) for the file, stamped with the date
 /// and time, and puts it into the renderer's log too. Never touches the
 /// file (`save` does).
 pub fn line(text: fmt::Arguments) {
-    let mut bytes = [0u8; 256];
-    let mut line = TextBuffer::new(&mut bytes);
+    keep(text, false);
+}
+
+/// As `line`, but kept after `finish` too: for the few lines a session that
+/// can only be known while the game runs. The options thread's next `save`
+/// writes the file.
+pub fn report(text: fmt::Arguments) {
+    keep(text, true);
+}
+
+fn keep(text: fmt::Arguments, after_finish: bool) {
+    let mut bytes = [0u8; 512];
+    // The last byte is the line's end, however long the text is.
+    let mut line = TextBuffer::new(&mut bytes[..511]);
     stamp(&mut line);
     // Writing to a TextBuffer can't fail.
     let _ = line.write_fmt(text);
-    let _ = line.write_str("\n");
-    let length = line.len();
+    let length = line.len() + 1;
+    bytes[length - 1] = b'\n';
     let text = &bytes[..length];
     render_log::write(text);
-    if FINISHED.load(Ordering::Acquire) {
+    if FINISHED.load(Ordering::Acquire) && !after_finish {
         return;
     }
     lock();
@@ -137,7 +154,7 @@ pub fn line(text: fmt::Arguments) {
 }
 
 /// The log's last line is in (the game started): later lines are left out,
-/// and after the next `save` the file is never touched again.
+/// and after the next `save` the file is only touched again for a `report`.
 pub fn finish() {
     FINISHED.store(true, Ordering::Release);
 }

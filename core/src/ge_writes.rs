@@ -91,11 +91,24 @@ pub struct GeWrites {
     /// The frame's called lists the plugin sent (`called_lists`).
     called: [CalledList; MAX_CALLED_LISTS],
     called_count: usize,
+    /// Take contiguous uploads from RAM only (`redirects_only`).
+    no_blocks: bool,
 }
 
 impl GeWrites {
+    /// For a capture whose renderer does the transfers itself: only the
+    /// uploads the walk may go on to run (contiguous, from RAM) are followed.
+    /// The others would read the memory they write, video memory the capture
+    /// then has to wait for.
+    pub const fn redirects_only() -> GeWrites {
+        let mut writes = GeWrites::new();
+        writes.no_blocks = true;
+        writes
+    }
+
     pub const fn new() -> GeWrites {
         GeWrites {
+            no_blocks: false,
             addresses: [0; MAX_WRITTEN_BLOCKS],
             blocks: [[0; BLOCK_WORDS]; MAX_WRITTEN_BLOCKS],
             used: 0,
@@ -170,6 +183,28 @@ impl GeWrites {
             .rev()
             .find(|redirect| address >= redirect.start && address < redirect.end)
             .map(|redirect| redirect.source + (address - redirect.start))
+    }
+
+    /// Where the bytes from `address` on come from, and how many of the
+    /// `bytes` wanted come from there: the source of the newest redirect
+    /// covering them, or `None` for memory as it is.
+    fn run_from(&self, address: u32, bytes: u32) -> (Option<u32>, u32) {
+        let live = &self.redirects[..self.redirect_count];
+        let index = live.iter().rposition(|redirect| address >= redirect.start && address < redirect.end);
+        let mut end = address.saturating_add(bytes);
+        let newer = index.map_or(0, |index| index + 1);
+        for redirect in &live[newer..] {
+            if redirect.start > address {
+                end = end.min(redirect.start);
+            }
+        }
+        match index {
+            Some(index) => {
+                let redirect = live[index];
+                (Some(redirect.source + (address - redirect.start)), end.min(redirect.end) - address)
+            }
+            None => (None, end - address),
+        }
     }
 
     /// Whether `bytes` bytes from `address` lie in one redirect, the
@@ -317,6 +352,59 @@ impl<M: PspMemory> PspMemory for Overlaid<'_, M> {
         self.inner.read_u32(address)
     }
 
+    /// Not past an upload: behind it is video memory.
+    fn read_ahead(&self, address: u32, bytes: u32) -> u32 {
+        let address = physical(address);
+        if !self.writes.no_blocks || !self.writes.redirects_overlap(address, bytes) {
+            return bytes;
+        }
+        self.writes.run_from(address, bytes).1
+    }
+
+    /// What a transfer wrote is held where it came from.
+    fn hold(&mut self, address: u32, bytes: u32) {
+        let address = physical(address);
+        if !self.writes.redirects_overlap(address, bytes) {
+            return self.inner.hold(address, bytes);
+        }
+        let mut done = 0;
+        while done < bytes {
+            let (source, run) = self.writes.run_from(address + done, bytes - done);
+            self.inner.hold(source.unwrap_or(address + done), run);
+            done += run;
+        }
+    }
+
+    fn hold_texture(&mut self, address: u32, bytes: u32) {
+        let address = physical(address);
+        if !self.writes.redirects_overlap(address, bytes) {
+            return self.inner.hold_texture(address, bytes);
+        }
+        let mut done = 0;
+        while done < bytes {
+            let (source, run) = self.writes.run_from(address + done, bytes - done);
+            self.inner.hold_texture(source.unwrap_or(address + done), run);
+            done += run;
+        }
+    }
+
+    fn flush_textures(&mut self) {
+        self.inner.flush_textures();
+    }
+
+    fn hold_fresh(&mut self, address: u32, bytes: u32) {
+        let address = physical(address);
+        if !self.writes.redirects_overlap(address, bytes) {
+            return self.inner.hold_fresh(address, bytes);
+        }
+        let mut done = 0;
+        while done < bytes {
+            let (source, run) = self.writes.run_from(address + done, bytes - done);
+            self.inner.hold_fresh(source.unwrap_or(address + done), run);
+            done += run;
+        }
+    }
+
     fn read_words(&mut self, address: u32, out: &mut [u32]) -> Option<()> {
         let bytes = 4 * out.len() as u32;
         if !self.writes.overlaps(physical(address), bytes) {
@@ -410,7 +498,7 @@ impl<M: PspMemory> PspMemory for Overlaid<'_, M> {
 
     fn begin_write(&mut self, address: u32, bytes: u32) -> bool {
         let address = physical(address);
-        let fits = bytes > 0 && {
+        let fits = bytes > 0 && !self.writes.no_blocks && {
             let first = address & !(BLOCK_SIZE - 1);
             let last = address.wrapping_add(bytes - 1) & !(BLOCK_SIZE - 1);
             let blocks = last.wrapping_sub(first) / BLOCK_SIZE + 1;

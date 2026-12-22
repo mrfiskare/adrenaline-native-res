@@ -74,6 +74,9 @@ pub struct DisplayList {
     /// sceGeContinue, and the lists queued after it wait too. The capture
     /// goes on at the next flip (`resume`).
     pub paused: bool,
+    /// The frame it was enqueued in, for a capture that has to tell lists
+    /// whose end it missed (`ge_capture`).
+    pub frame: u32,
     stack: [ReturnPoint; STACK_DEPTH],
     stack_len: usize,
 }
@@ -140,7 +143,7 @@ impl ListWindow {
 
     /// `refill` without the measuring: the window's length, if any.
     fn refill_now(&mut self, memory: &mut impl PspMemory, pc: u32) -> Option<()> {
-        let to_line_end = ((LINE_SIZE - pc % LINE_SIZE) / 4) as usize;
+        let to_line_end = (memory.read_ahead(pc, LINE_SIZE - pc % LINE_SIZE) / 4).max(1) as usize;
         // Ran off the window's end at a line start: read ahead.
         let sequential = self.len > 0 && pc == self.start.wrapping_add(4 * self.len as u32) && pc % LINE_SIZE == 0;
         self.len = 0;
@@ -252,6 +255,14 @@ pub trait CommandVisitor {
         false
     }
 
+    /// What `PlainActions::for_visitor` gives for this visitor, if it kept
+    /// that from an earlier walk: a list sent in many small parts is walked
+    /// as often.
+    #[inline]
+    fn plain_actions(&self) -> Option<PlainActions> {
+        None
+    }
+
     /// PRIM commands that directly follow each other, with nothing between
     /// them. `ge` is as for the first; each PRIM's vertices (or indices)
     /// start where the one before ended (`GeState::advance_after_draw`).
@@ -312,6 +323,7 @@ impl DisplayList {
         context_saved: false,
         pause_signalled: false,
         paused: false,
+        frame: 0,
         stack: [ReturnPoint { address: 0, offset: 0, base: None }; STACK_DEPTH],
         stack_len: 0,
     };
@@ -335,6 +347,12 @@ impl DisplayList {
 
     pub fn set_stall(&mut self, stall: u32) {
         self.stall = if stall == 0 { None } else { Some(physical(stall)) };
+    }
+
+    /// Outside every CALL and with no OFFSET: a new list started at `pc`
+    /// runs on as this one would.
+    pub fn restarts_at_pc(&self) -> bool {
+        self.stack_len == 0 && self.offset == 0
     }
 
     /// sceGeContinue: a paused list runs on (true if it was paused).
@@ -452,7 +470,7 @@ fn walk_list(
 ) -> WalkResult {
     let mut executed = 0;
     let mut windows: [ListWindow; KEPT_WINDOWS] = core::array::from_fn(|_| ListWindow::new());
-    let actions = PlainActions::for_visitor(visitor);
+    let actions = visitor.plain_actions().unwrap_or_else(|| PlainActions::for_visitor(visitor));
     // The memory is asked every STOP_CHECK_ROUNDS rounds of this loop (the
     // first included): an answer costs a call and its own check (~8
     // instructions a round in MHF's ~15,000 a frame otherwise).

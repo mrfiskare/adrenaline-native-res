@@ -66,6 +66,31 @@ pub trait PspMemory {
         Some(())
     }
 
+    /// The `bytes` bytes at `address` are needed by someone who reads them
+    /// later (`ge_capture`'s snapshot), as they were at the first such call
+    /// of the frame. Other memory has nothing to do.
+    fn hold(&mut self, _address: u32, _bytes: u32) {}
+
+    /// As `hold`, for texels. They are looked at again if the game may have
+    /// written them since and the GE dropped its texture cache in between
+    /// (`flush_textures`).
+    fn hold_texture(&mut self, address: u32, bytes: u32) {
+        self.hold(address, bytes);
+    }
+
+    /// The list told the GE to read textures from memory again.
+    fn flush_textures(&mut self) {}
+
+    /// As `hold`, but as they are now.
+    fn hold_fresh(&mut self, _address: u32, _bytes: u32) {}
+
+    /// How many of the `bytes` bytes at `address` a reader that only reads
+    /// ahead should take: past them memory may hold something else, which
+    /// costs a wait (`ge_writes`). Default: all.
+    fn read_ahead(&self, _address: u32, bytes: u32) -> u32 {
+        bytes
+    }
+
     /// The `count` aligned words at `address` without copying them, if this
     /// memory can lend them (the block cache can when they lie in one
     /// block). `None` doesn't mean unreadable: use `read_words` then.

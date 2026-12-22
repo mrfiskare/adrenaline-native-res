@@ -24,10 +24,11 @@
 
 use core::ffi::c_void;
 use core::ptr::null_mut;
-use core::sync::atomic::{AtomicBool, Ordering::Relaxed};
+use core::sync::atomic::{AtomicBool, AtomicU32, Ordering::Relaxed};
 
 use nativeres_core::options_menu::{self, buttons, text, ui_pack, Change, Glyph, Glyphs, Look, Menu, PauseOwner, Request, Row, Screen, Settings, Shelves, Verdict};
 
+use crate::capture::COMPLETED_FRAME_COUNT;
 use crate::basic_programs::{self, ColorVertex, TextureVertex, ORTHO};
 use crate::gpu_memory::{self, GpuBlock};
 use crate::{adrenaline, gxm, menu, options, render_log, sys, user_log, SingleThreaded};
@@ -43,6 +44,8 @@ static CLOSE_REQUESTED: AtomicBool = AtomicBool::new(false);
 static PAUSE: PauseOwner = PauseOwner::new();
 /// Adrenaline's menu holds a pause (its menu is open in a game).
 static ADRENALINE_PAUSED: AtomicBool = AtomicBool::new(false);
+/// The game's frames captured when it did (`filter_keeper::pause_holds`).
+static ADRENALINE_PAUSED_AT: AtomicU32 = AtomicU32::new(0);
 /// A change waits to be saved into Adrenaline's settings file.
 static SAVE_PENDING: AtomicBool = AtomicBool::new(false);
 /// The first-start chooser was considered for this game.
@@ -53,6 +56,20 @@ pub fn is_open() -> bool {
     OPEN.load(Relaxed)
 }
 
+/// Adrenaline's menu is open in a game, as far as its pause tells.
+pub fn adrenaline_menu_paused() -> bool {
+    ADRENALINE_PAUSED.load(Relaxed)
+        && nativeres_core::filter_keeper::pause_holds(ADRENALINE_PAUSED_AT.load(Relaxed), COMPLETED_FRAME_COUNT.load(Relaxed))
+}
+
+/// Notes whether Adrenaline's menu holds a pause; the filter follows at
+/// once, before the menu shows it (menu.rs).
+fn set_adrenaline_paused(paused: bool) {
+    ADRENALINE_PAUSED_AT.store(COMPLETED_FRAME_COUNT.load(Relaxed), Relaxed);
+    ADRENALINE_PAUSED.store(paused, Relaxed);
+    menu::sync();
+}
+
 /// A change to save (options.rs' thread, which writes the file).
 pub fn take_save_request() -> bool {
     SAVE_PENDING.swap(false, Relaxed)
@@ -61,6 +78,7 @@ pub fn take_save_request() -> bool {
 /// The game was left (the XMB runs): the next game may show the chooser.
 pub fn left_game() {
     FIRST_START_DONE.store(false, Relaxed);
+    ADRENALINE_PAUSED.store(false, Relaxed);
 }
 
 /// Adrenaline is about to send `command` (`adrenaline::PSP_CMD_*`) to the
@@ -75,18 +93,18 @@ pub fn adrenaline_request(command: i32) -> bool {
     match PAUSE.adrenaline_request(request) {
         Verdict::PassOn => {
             match request {
-                Request::PauseWorld => ADRENALINE_PAUSED.store(true, Relaxed),
-                Request::ResumeWorld => ADRENALINE_PAUSED.store(false, Relaxed),
+                Request::PauseWorld => set_adrenaline_paused(true),
+                Request::ResumeWorld => set_adrenaline_paused(false),
                 Request::Other => {}
             }
             true
         }
         Verdict::Swallow => {
-            ADRENALINE_PAUSED.store(false, Relaxed);
+            set_adrenaline_paused(false);
             false
         }
         Verdict::SwallowAndClose => {
-            ADRENALINE_PAUSED.store(true, Relaxed);
+            set_adrenaline_paused(true);
             CLOSE_REQUESTED.store(true, Relaxed);
             render_log::line(format_args!("options menu: Adrenaline's menu took the pause\n"));
             false
@@ -590,7 +608,7 @@ pub fn open_from_settings() {
 /// After our frame of a game was shown (display thread, BeginScene): the
 /// chooser, once, while the look was never chosen.
 pub fn first_start(savestate_screen: bool) {
-    if FIRST_START_DONE.load(Relaxed) || is_open() || savestate_screen || ADRENALINE_PAUSED.load(Relaxed) {
+    if FIRST_START_DONE.load(Relaxed) || is_open() || savestate_screen || adrenaline_menu_paused() {
         return;
     }
     let Some(look) = adrenaline::look_byte() else { return };
