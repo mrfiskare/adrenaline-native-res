@@ -26,6 +26,8 @@ def main():
     p = argparse.ArgumentParser(description=__doc__)
     p.add_argument('--revision', default='HEAD')
     p.add_argument('--bench', type=Path, default=ROOT.parent / 'ge-bench')
+    p.add_argument('--bench-revision', default=BENCH_PIN, help='recorder from another exact ge-bench commit, for tests '
+                   'of real games; milestones use the default')
     p.add_argument('--out', type=Path, required=True)
     p.add_argument('--ge-gxm', action='store_true')
     p.add_argument('--ge-gxm-candidate', help='test an exact renderer revision without advancing the lock')
@@ -33,9 +35,9 @@ def main():
     p.add_argument('--working-tree', action='store_true', help='development only; hashes sources and marks build dirty')
     a = p.parse_args()
     bench = a.bench.resolve()
-    if command('git', 'rev-parse', 'HEAD', cwd=bench, capture=True, text=True).strip() != BENCH_PIN or command(
+    if command('git', 'rev-parse', 'HEAD', cwd=bench, capture=True, text=True).strip() != a.bench_revision or command(
             'git', 'status', '--porcelain', cwd=bench, capture=True):
-        p.error(f'use clean ge-bench {BENCH_PIN}')
+        p.error(f'use clean ge-bench {a.bench_revision}')
     revision = command('git', 'rev-parse', '--verify', a.revision + '^{commit}', capture=True, text=True).strip()
     if a.working_tree and a.revision != 'HEAD':
         p.error('--working-tree must be based on HEAD')
@@ -57,7 +59,7 @@ def main():
     out = a.out.resolve()
     out.mkdir(parents=True, exist_ok=False)
     patches = bench / 'patches'
-    manifest = {'revision': revision, 'working_tree': a.working_tree, 'ge_bench': BENCH_PIN,
+    manifest = {'revision': revision, 'working_tree': a.working_tree, 'ge_bench': a.bench_revision,
                 'renderer': 'ge-gxm' if a.ge_gxm else 'nativeres', 'artifacts': {}}
     if a.ge_gxm_candidate:
         manifest['ge_gxm_candidate'] = a.ge_gxm_candidate
