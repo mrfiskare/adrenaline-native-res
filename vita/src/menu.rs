@@ -15,8 +15,8 @@
 //!   blank line below the filter (Adrenaline built from master) the switch
 //!   goes in place: the entries after it move one down and the blank line
 //!   before "Memory Stick Location" goes. Without one (the v8.0.2 release,
-//!   issue #1) the entries are copied into `GROWN`, one longer, and taiHEN
-//!   points the Settings tab there. Adrenaline's own code only uses entry 0
+//!   issue #1) the entries are copied into `GROWN`, one longer, and
+//!   every Settings tab is pointed there (newer builds have two tables). Adrenaline's own code only uses entry 0
 //!   by index (and by name, so `sync` mirrors it into the copy), which
 //!   stays. The switch is a byte of Adrenaline's saved settings
 //!   (`nativeres_renderer_off`, padding; 0 = on), so Adrenaline saves it
@@ -38,13 +38,14 @@ use core::sync::atomic::{AtomicBool, AtomicU8, AtomicUsize, Ordering::{Acquire, 
 
 use nativeres_core::display_loop::SonyHandBack;
 use nativeres_core::filter_keeper::{self, Situation};
-use nativeres_core::menu_layout::{self, Layout, Line};
+use nativeres_core::menu_layout::{self, Layout, Line, Name};
 use nativeres_core::span;
 
 use crate::adrenaline::{self, CONFIG_BYTES, GRAPHICS_FILTERING_OFFSET, NO_SMOOTH_GRAPHICS_OFFSET, RENDERER_OFF_OFFSET};
 use crate::{display_hooks, options_screen, render_log, sys, SingleThreaded};
 
-/// menu.h `MenuEntry` (28 bytes).
+/// menu.h `MenuEntry`: the words every build has. Newer ones have two more
+/// after them (`Entries::bytes`, menu_layout), 0 in all entries seen.
 #[repr(C)]
 #[derive(Clone, Copy)]
 struct MenuEntry {
@@ -137,39 +138,98 @@ fn is_text(ranges: &[(usize, usize); 2], address: usize, text: &[u8]) -> bool {
     text.iter().enumerate().all(|(index, &byte)| unsafe { read_volatile((address + index) as *const u8) } == byte)
 }
 
-/// The name of `entry` (a pointer, maybe to nothing).
-fn name_of(entry: *const MenuEntry) -> usize {
-    // Safe: callers pass entries inside the data segment.
-    unsafe { read_volatile(core::ptr::addr_of!((*entry).name)) as usize }
+/// Menu entries in Adrenaline's data (or our copy of them): `count`
+/// entries, `bytes` apart.
+#[derive(Clone, Copy)]
+struct Entries {
+    first: *mut u8,
+    count: usize,
+    bytes: usize,
 }
 
-/// Adrenaline's Settings tab: its entries (in its data, writable), how many,
-/// and where the tab's `entries` word is (`n_entries` follows it): segment
-/// index and offset in it, for `taiInjectData`. `exit_menu`: the callback
-/// of Main > "Exit Adrenaline Menu" (0 if not found).
+impl Entries {
+    /// The `count` entries at `address` if they lie in `ranges`' data
+    /// segment and one is Graphics Filtering.
+    fn settings(ranges: &[(usize, usize); 2], address: usize, count: usize) -> Option<Entries> {
+        if count == 0 || count > MAX_ENTRIES || address % 4 != 0 {
+            return None;
+        }
+        let bytes = menu_layout::entry_bytes(count, |offset| {
+            let Some(name) = data_word(ranges, address.wrapping_add(offset)) else { return Name::Outside };
+            if is_text(ranges, name, b"Graphics Filtering\0") {
+                Name::Filter
+            } else if ranges.iter().any(|&(start, end)| span::inside(name as u32, 1, start as u32, end as u32)) {
+                Name::Other
+            } else {
+                Name::Outside
+            }
+        })?;
+        span::inside(address as u32, (count * bytes) as u32, ranges[1].0 as u32, ranges[1].1 as u32)
+            .then_some(Entries { first: address as *mut u8, count, bytes })
+    }
+
+    /// Entry `index`; in range up to `count`.
+    fn at(&self, index: usize) -> *mut MenuEntry {
+        self.first.wrapping_add(index * self.bytes).cast()
+    }
+
+    /// Copies entry `from` whole over `into`'s entry `to` (same size).
+    ///
+    /// # Safety
+    /// Both must be in range, and nobody may read `to` meanwhile.
+    unsafe fn copy(&self, from: usize, into: &Entries, to: usize) {
+        for word in 0..self.bytes / 4 {
+            write_volatile(into.at(to).cast::<u32>().add(word), read_volatile(self.at(from).cast::<u32>().add(word)));
+        }
+    }
+
+    /// Writes our entry at `index`, the newer builds' extra words 0.
+    ///
+    /// # Safety
+    /// As `copy`.
+    unsafe fn put(&self, index: usize, entry: MenuEntry) {
+        write_volatile(self.at(index), entry);
+        for word in core::mem::size_of::<MenuEntry>() / 4..self.bytes / 4 {
+            write_volatile(self.at(index).cast::<u32>().add(word), 0);
+        }
+    }
+}
+
+/// The word at `address`, if inside the data segment.
+fn data_word(ranges: &[(usize, usize); 2], address: usize) -> Option<usize> {
+    let (data, data_end) = ranges[1];
+    // Safe: inside AdrenalineUser's mapped data.
+    span::inside(address as u32, 4, data as u32, data_end as u32).then(|| unsafe { read_volatile(address as *const u32) } as usize)
+}
+
+/// Tab tables showing the Settings: one, or two in newer builds (the second
+/// has a "Booter" tab too). More than these: not patched.
+const MAX_TABS: usize = 4;
+
+/// Adrenaline's Settings tab: its entries (in its data, writable), and where
+/// each tab table's `entries` word for them is (`n_entries` follows it):
+/// segment index and offset in it. `exit_menu`: the callback of Main > "Exit
+/// Adrenaline Menu" (0 if not found).
 struct SettingsTab {
-    entries: *mut MenuEntry,
-    count: usize,
-    segment: i32,
-    offset: u32,
+    entries: Entries,
+    tabs: [(usize, u32); MAX_TABS],
+    tab_count: usize,
     exit_menu: usize,
 }
 
 /// The callback of "Exit Adrenaline Menu" among the Main tab's entries
-/// (`entries`, `count` words from the tab table), 0 if not there.
-fn find_exit_menu(ranges: &[(usize, usize); 2], entries: usize, count: usize) -> usize {
+/// (`address`, `count` words from the tab table; `bytes` apart, as the
+/// Settings'), 0 if not there.
+fn find_exit_menu(ranges: &[(usize, usize); 2], address: usize, count: usize, bytes: usize) -> usize {
     let (data, data_end) = ranges[1];
     let (text, text_end) = ranges[0];
-    if count == 0
-        || count > MAX_ENTRIES
-        || !span::inside(entries as u32, (count * core::mem::size_of::<MenuEntry>()) as u32, data as u32, data_end as u32)
-    {
+    if count == 0 || count > MAX_ENTRIES || !span::inside(address as u32, (count * bytes) as u32, data as u32, data_end as u32) {
         return 0;
     }
-    let entries = entries as *const MenuEntry;
+    let entries = Entries { first: address as *mut u8, count, bytes };
     for index in 0..count {
         // Safe: inside the data segment (checked above).
-        let entry = unsafe { read_volatile(entries.add(index)) };
+        let entry = unsafe { read_volatile(entries.at(index)) };
         let callback = entry.callback & !1;
         if entry.kind == MENU_ENTRY_TYPE_CALLBACK
             && is_text(ranges, entry.name as usize, b"Exit Adrenaline Menu\0")
@@ -181,62 +241,78 @@ fn find_exit_menu(ranges: &[(usize, usize); 2], entries: usize, count: usize) ->
     0
 }
 
-/// Adrenaline's Settings tab: from the `TabEntry` named "Settings" right
-/// after "States", in either segment (the compiler put the tab table, never
-/// written, with the constants in the code segment). None unless its
-/// entries hold "Graphics Filtering".
+/// Adrenaline's Settings tab, from every `TabEntry` (name, entries,
+/// n_entries, moveable) named "Settings", in either segment (a compiler may
+/// put the tab tables, never written, with the constants in the code
+/// segment). None unless its entries hold "Graphics Filtering".
 fn find_settings_entries(ranges: &[(usize, usize); 2]) -> Option<SettingsTab> {
-    let (data, data_end) = ranges[1];
+    let mut found: Option<SettingsTab> = None;
     for (segment, &(start, end)) in ranges.iter().enumerate() {
         let words = (end - start) / 4;
         // Safe: words inside the segment.
         let word = |index: usize| unsafe { read_volatile((start as *const u32).add(index)) } as usize;
-        for index in 4..words.saturating_sub(4) {
-            if !is_text(ranges, word(index), b"Settings\0") || !is_text(ranges, word(index - 4), b"States\0") {
+        for index in 0..words.saturating_sub(4) {
+            if !is_text(ranges, word(index), b"Settings\0") {
                 continue;
             }
-            let (entries, count) = (word(index + 1), word(index + 2));
-            if count == 0
-                || count > MAX_ENTRIES
-                || !span::inside(entries as u32, (count * core::mem::size_of::<MenuEntry>()) as u32, data as u32, data_end as u32)
-            {
+            let Some(entries) = Entries::settings(ranges, word(index + 1), word(index + 2)) else { continue };
+            let tab = found.get_or_insert(SettingsTab { entries, tabs: [(0, 0); MAX_TABS], tab_count: 0, exit_menu: 0 });
+            if tab.entries.first != entries.first || tab.entries.count != entries.count || tab.tab_count == MAX_TABS {
                 continue;
             }
-            let entries = entries as *mut MenuEntry;
-            // Safe: inside the data segment (checked above).
-            if (0..count).any(|entry| is_text(ranges, name_of(unsafe { entries.add(entry) }), b"Graphics Filtering\0")) {
-                // The Main tab is the one before States (TabEntry: name,
-                // entries, n_entries, moveable).
-                let exit_menu = if index >= 8 && is_text(ranges, word(index - 8), b"Main\0") {
-                    find_exit_menu(ranges, word(index - 7), word(index - 6))
-                } else {
-                    0
-                };
-                return Some(SettingsTab { entries, count, segment: segment as i32, offset: ((index + 1) * 4) as u32, exit_menu });
+            tab.tabs[tab.tab_count] = (segment, ((index + 1) * 4) as u32);
+            tab.tab_count += 1;
+            // The Main tab is the table's first, a few before Settings.
+            for main in (1..=4).filter_map(|tabs| index.checked_sub(tabs * 4)) {
+                if tab.exit_menu == 0 && is_text(ranges, word(main), b"Main\0") {
+                    tab.exit_menu = find_exit_menu(ranges, word(main + 1), word(main + 2), entries.bytes);
+                }
             }
         }
     }
-    None
+    found
 }
 
+/// Words of the largest entry.
+const MAX_ENTRY_WORDS: usize = menu_layout::ENTRY_BYTES[1] / 4;
 /// Our copy of the Settings entries, one longer, when Adrenaline's have no
-/// blank line to give up (`Layout::Grown`): the Settings tab points here.
-static mut GROWN: [MenuEntry; MAX_ENTRIES + 1] = [MenuEntry {
-    name: core::ptr::null(),
-    kind: MENU_ENTRY_TYPE_TEXT,
-    color: 0,
-    callback: 0,
-    value: core::ptr::null_mut(),
-    options: core::ptr::null(),
-    n_options: 0,
-}; MAX_ENTRIES + 1];
-/// Adrenaline's own Settings entries while the tab points at `GROWN` (0:
-/// in place), and how many: Adrenaline still writes them by name (the CFW
-/// entry's `n_options` at every menu open), `sync` mirrors that.
+/// blank line to give up (`Layout::Grown`): the Settings tabs point here.
+static mut GROWN: [u32; (MAX_ENTRIES + 1) * MAX_ENTRY_WORDS] = [0; (MAX_ENTRIES + 1) * MAX_ENTRY_WORDS];
+/// Adrenaline's own Settings entries while a tab points at `GROWN` (0:
+/// in place), how many and how large: Adrenaline still writes them by name
+/// (the CFW entry's `n_options` at every menu open), `sync` mirrors that.
 static ORIGINAL: AtomicUsize = AtomicUsize::new(0);
 static ORIGINAL_COUNT: AtomicUsize = AtomicUsize::new(0);
+static ORIGINAL_BYTES: AtomicUsize = AtomicUsize::new(0);
 /// Where the switch is in `GROWN` (entries after it are one down).
 static GROWN_SWITCH: AtomicUsize = AtomicUsize::new(0);
+
+/// `GROWN`, for `count` of Adrenaline's entries, `bytes` each.
+fn grown(count: usize, bytes: usize) -> Entries {
+    Entries { first: core::ptr::addr_of_mut!(GROWN).cast(), count: count + 1, bytes }
+}
+
+/// Points the Settings tab at (`segment`, `offset`) to `entries`.
+fn point_tab(ranges: &[(usize, usize); 2], (segment, offset): (usize, u32), entries: &Entries) -> bool {
+    let words = [entries.first as u32, entries.count as u32];
+    // Safe: the tab's two words, found by `find_settings_entries`; the menu
+    // is closed at Adrenaline's start.
+    unsafe {
+        if segment == 1 {
+            let tab = (ranges[1].0 + offset as usize) as *mut u32;
+            write_volatile(tab, words[0]);
+            write_volatile(tab.add(1), words[1]);
+            return true;
+        }
+        // The code segment is read-only: taiHEN patches it.
+        let Some(module) = adrenaline::module_id(b"AdrenalineUser\0") else { return false };
+        let result = tai_inject_data(module, segment as i32, offset, words.as_ptr().cast(), 8);
+        if result < 0 {
+            render_log::line(format_args!("menu: Settings tab not patched ({:08x})\n", result));
+        }
+        result >= 0
+    }
+}
 
 /// tai_offset_args_t (taihen.h).
 #[repr(C)]
@@ -299,13 +375,14 @@ fn install() -> Result<bool, NotFound> {
     let ranges = module_ranges().ok_or(NotFound::Module)?;
     let config = adrenaline::config_address().ok_or(NotFound::Settings)?;
     let tab = find_settings_entries(&ranges).ok_or(NotFound::Entries)?;
-    let (entries, count) = (tab.entries, tab.count);
+    let entries = tab.entries;
+    let count = entries.count;
     let mut lines = [Line::Other; MAX_ENTRIES];
     // Safe: Adrenaline's entries (found above), `count` long. The menu is
     // closed at Adrenaline's start, so nobody reads them meanwhile.
     unsafe {
         for (index, line) in lines[..count].iter_mut().enumerate() {
-            let entry = read_volatile(entries.add(index));
+            let entry = read_volatile(entries.at(index));
             if is_text(&ranges, entry.name as usize, b"Graphics Filtering\0") {
                 *line = Line::Filter;
             } else if entry.kind == MENU_ENTRY_TYPE_TEXT && is_text(&ranges, entry.name as usize, b"\0") {
@@ -352,52 +429,51 @@ fn install() -> Result<bool, NotFound> {
             }
             Some(Layout::InPlace { filter, blank }) => {
                 for index in (filter + 1..blank).rev() {
-                    write_volatile(entries.add(index + 1), read_volatile(entries.add(index)));
+                    entries.copy(index, &entries, index + 1);
                 }
-                write_volatile(core::ptr::addr_of_mut!((*entries.add(filter)).value), USER_FILTER.as_ptr());
-                write_volatile(entries.add(filter + 1), switch);
+                write_volatile(core::ptr::addr_of_mut!((*entries.at(filter)).value), USER_FILTER.as_ptr());
+                entries.put(filter + 1, switch);
                 render_log::line(format_args!(
                     "menu: \"{}\" at entry {} of {} (entries {:08x}, blank line {} gone), filter {}\n",
                     entry_name,
                     filter + 1,
                     count,
-                    entries as usize,
+                    entries.first as usize,
                     blank,
                     USER_FILTER.load(Relaxed)
                 ));
             }
             Some(Layout::Grown { filter }) => {
-                let grown = core::ptr::addr_of_mut!(GROWN) as *mut MenuEntry;
+                let grown = grown(count, entries.bytes);
                 for index in 0..count {
-                    let to = if index > filter { index + 1 } else { index };
-                    write_volatile(grown.add(to), read_volatile(entries.add(index)));
+                    entries.copy(index, &grown, if index > filter { index + 1 } else { index });
                 }
-                write_volatile(core::ptr::addr_of_mut!((*grown.add(filter)).value), USER_FILTER.as_ptr());
-                write_volatile(grown.add(filter + 1), switch);
-                ORIGINAL.store(entries as usize, Relaxed);
+                write_volatile(core::ptr::addr_of_mut!((*grown.at(filter)).value), USER_FILTER.as_ptr());
+                grown.put(filter + 1, switch);
                 ORIGINAL_COUNT.store(count, Relaxed);
+                ORIGINAL_BYTES.store(entries.bytes, Relaxed);
                 GROWN_SWITCH.store(filter + 1, Relaxed);
-                // The tab table may be in the read-only code segment:
-                // taiHEN patches it (its `entries` and `n_entries` words).
-                let words = [grown as u32, (count + 1) as u32];
-                let injected = match adrenaline::module_id(b"AdrenalineUser\0") {
-                    Some(module) => tai_inject_data(module, tab.segment, tab.offset, words.as_ptr().cast(), 8),
-                    None => -1,
-                };
-                if injected < 0 {
-                    ORIGINAL.store(0, Relaxed);
-                    render_log::line(format_args!("menu: Settings tab not patched ({:08x})\n", injected));
+                let tabs = &tab.tabs[..tab.tab_count];
+                let patched = tabs.iter().filter(|&&place| point_tab(&ranges, place, &grown)).count();
+                if patched > 0 {
+                    ORIGINAL.store(entries.first as usize, Relaxed);
+                }
+                if patched < tabs.len() {
+                    // A menu without our entry can come up: as if it had
+                    // none (`keep_without_entry`).
                     return Ok(false);
                 }
                 render_log::line(format_args!(
-                    "menu: \"{}\" at entry {} of {} (copy {:08x} of {:08x}, tab in segment {} +{:x}), filter {}\n",
+                    "menu: \"{}\" at entry {} of {} (copy {:08x} of {:08x}, {} bytes each, {} tabs, first in segment {} +{:x}), filter {}\n",
                     entry_name,
                     filter + 1,
                     count + 1,
-                    grown as usize,
-                    entries as usize,
-                    tab.segment,
-                    tab.offset,
+                    grown.first as usize,
+                    entries.first as usize,
+                    entries.bytes,
+                    tabs.len(),
+                    tabs[0].0,
+                    tabs[0].1,
                     USER_FILTER.load(Relaxed)
                 ));
             }
@@ -407,20 +483,24 @@ fn install() -> Result<bool, NotFound> {
 }
 
 /// Adrenaline's writes to its own Settings entries (the CFW entry's
-/// `n_options`, at every menu open) carried into `GROWN`.
+/// `n_options`, at every menu open; the words after it in newer builds)
+/// carried into `GROWN`.
 fn mirror_original() {
-    let original = ORIGINAL.load(Relaxed) as *const MenuEntry;
-    if original.is_null() {
+    let first = ORIGINAL.load(Relaxed) as *mut u8;
+    if first.is_null() {
         return;
     }
+    let original = Entries { first, count: ORIGINAL_COUNT.load(Relaxed), bytes: ORIGINAL_BYTES.load(Relaxed) };
+    let grown = grown(original.count, original.bytes);
     let switch = GROWN_SWITCH.load(Relaxed);
-    let grown = core::ptr::addr_of_mut!(GROWN) as *mut MenuEntry;
-    for index in 0..ORIGINAL_COUNT.load(Relaxed) {
+    for index in 0..original.count {
         let to = if index >= switch { index + 1 } else { index };
-        // Safe: Adrenaline's entries and our copy, both in range (install).
-        unsafe {
-            let options = read_volatile(core::ptr::addr_of!((*original.add(index)).n_options));
-            write_volatile(core::ptr::addr_of_mut!((*grown.add(to)).n_options), options);
+        for word in core::mem::offset_of!(MenuEntry, n_options) / 4..original.bytes / 4 {
+            // Safe: Adrenaline's entries and our copy, both in range
+            // (install).
+            unsafe {
+                write_volatile(grown.at(to).cast::<u32>().add(word), read_volatile(original.at(index).cast::<u32>().add(word)));
+            }
         }
     }
 }
