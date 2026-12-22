@@ -69,8 +69,8 @@ struct SubmitStep {
 }
 
 /// `GeGxmWork` (ge_gxm.h): draws, loads, scenes, copies, readbacks, waits,
-/// microseconds waited, bytes of vertices and of textures.
-type GeWork = [u32; 9];
+/// microseconds waited, bytes of vertices and of textures, draws sent to the GPU.
+type GeWork = [u32; 10];
 
 /// `NativeresGeFailure` (vita/ge-gxm/frame.h).
 #[repr(C)]
@@ -254,7 +254,7 @@ impl Times {
 }
 
 /// What ge-gxm did for the frames since the last report, summed.
-static WORK: [AtomicU32; 9] = [const { AtomicU32::new(0) }; 9];
+static WORK: [AtomicU32; 10] = [const { AtomicU32::new(0) }; 10];
 
 unsafe extern "C" fn clock_us() -> u32 {
     sys::now_us() as u32
@@ -918,7 +918,7 @@ unsafe fn worker_submit(
         &mut fence,
     );
     SUBMIT_TIMES.note(sys::now_us().wrapping_sub(started));
-    let mut work: GeWork = [0; 9];
+    let mut work: GeWork = [0; 10];
     ge_gxm_work(rt.backend, &mut work);
     for (sum, value) in WORK.iter().zip(work) {
         sum.fetch_add(value, Ordering::Relaxed);
@@ -1652,8 +1652,8 @@ unsafe extern "C" fn capture_thread(_args: u32, _argp: *mut c_void) -> i32 {
                 ));
                 let work = WORK.each_ref().map(|sum| sum.swap(0, Ordering::Relaxed) / submits.max(1));
                 user_log::report(format_args!(
-                    "OK: ge-gxm work per frame: {} draws ({} loads), {} scenes, {} copies, {} readbacks, {} waits of {} us in all, {} KB vertices, {} KB textures",
-                    work[0], work[1], work[2], work[3], work[4], work[5], work[6], work[7] / 1024, work[8] / 1024
+                    "OK: ge-gxm work per frame: {} draws ({} loads) in {} submissions, {} scenes, {} copies, {} readbacks, {} waits of {} us in all, {} KB vertices, {} KB textures",
+                    work[0], work[1], work[9], work[2], work[3], work[4], work[5], work[6], work[7] / 1024, work[8] / 1024
                 ));
                 most_pages = 0;
                 if SUBMITS.asked.load(Ordering::Relaxed) == 0 {
