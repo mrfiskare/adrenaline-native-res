@@ -94,10 +94,14 @@ impl CalledPatch {
 /// is often captured before all of it is written. Each page therefore notes how
 /// many ring events the game had written when it was copied (`written`), and a
 /// line read for a later event is copied again (`fresh_lines`).
+///
+/// The pages come first and start on a cache line: large copies into them are
+/// DMAs, which must not share a line with what the CPU writes meanwhile.
+#[repr(C, align(64))]
 pub struct PageSnapshot {
+    pages: [[u8; PAGE_SIZE]; MAX_PAGES],
     keys: [u32; HASH_SLOTS],
     indices: [u16; HASH_SLOTS],
-    pages: [[u8; PAGE_SIZE]; MAX_PAGES],
     /// Per page: the ring's event count before its `fresh_lines` were copied.
     written: [u32; MAX_PAGES],
     /// Per page: bit i, line i is as of `written`; the others are older.
@@ -2343,6 +2347,12 @@ mod tests {
         // Around the page held before.
         assert_eq!(source.copies, [(0x0890_1400, 1), (0x0890_0000, 5), (0x0890_1800, 10)]);
         assert_eq!(snapshot.page_count(), 16);
+    }
+
+    #[test]
+    fn pages_share_no_cache_line_with_anything_else() {
+        assert_eq!(core::mem::offset_of!(PageSnapshot, pages), 0);
+        assert_eq!(core::mem::align_of::<PageSnapshot>(), 64);
     }
 
     #[test]
