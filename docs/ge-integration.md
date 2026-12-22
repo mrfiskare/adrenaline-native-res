@@ -51,7 +51,7 @@ report before:
 OK: ge-gxm capture frames=1200 accepted=1100 rejected=100: list waiting 90, no draws 10
 OK: ge-gxm renderer asked=1200 drawn=700 failed=0 not_shown=0 last_failure: rc=0 at=0 fault=0x00000000 miss=0x00000000 filter=1
 OK: ge-gxm times since the last report, average/longest us: submit 9000/21000 (560), GPU wait 2000/9000 (300), capture 3000/8000, most pages 700
-OK: ge-gxm work per frame: 900 draws (12.0 loads) in 300 submissions, 9.0 scenes, 0.0 copies, 0.0 readbacks of 0 pixels, 0.0 waits of 0 us in all, 200 KB vertices, 900 KB textures (3.5 decoded), 0.0 buffers made room
+OK: ge-gxm work per frame: 900 draws (12.0 loads) in 300 submissions, 9.0 scenes, 0.0 copies, 0.0 readbacks (0.0 of depth) of 0 pixels, 0.0 waits of 0 us in all, 200 KB vertices, 900 KB textures (3.5 decoded), 0.0 buffers made room
 OK: ge-gxm GE state: 3 answers from the PSP, the last corrected 0 registers
 OK: ge-gxm read what the capture lacked 2 times, 150 KB in all, last at 0893f100
 OK: ge-gxm memory rewritten between draws in 40 frames: 900 times, 0 changes left out
@@ -114,7 +114,7 @@ opt-in `GE_GXM=1` build replaces the reference capture/draw path with the live
 `ge-capture` → `ge-gxm` (`NativeResGeWork`) → `ge-present` pipeline.
 Keep the upstream reference path intact until promotion gates pass.
 
-The pin is now ge-gxm `c397f55`. Since `8b51924` it holds a buffer only as tall as it can be drawn, keeps
+The pin is now ge-gxm `aa4d5d6`. Since `8b51924` it holds a buffer only as tall as it can be drawn, keeps
 decoded textures from frame to frame, keeps a scene within GXM's rings, binds kept textures again after a
 readback, makes room for the copy that a draw into its own buffer takes, reads buffers back
 faster, and keeps a draw's vertices when its texture is read into the same staging memory.
