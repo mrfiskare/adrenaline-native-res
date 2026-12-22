@@ -1693,6 +1693,7 @@ unsafe extern "C" fn capture_thread(_args: u32, _argp: *mut c_void) -> i32 {
             }
             if ring.sync_timeouts() != timeouts_at_start {
                 frame.reject(Reason::SyncTimeout);
+                capture.note_sync_timeout();
             }
             CAPTURE_TIMES.note(frame_cpu_us);
             most_pages = most_pages.max(frame.snapshot.page_count());
@@ -1725,6 +1726,11 @@ unsafe extern "C" fn capture_thread(_args: u32, _argp: *mut c_void) -> i32 {
                 user_log::report(format_args!(
                     "OK: ge-gxm work per frame: {} draws ({} loads) in {} submissions, {} scenes, {} copies, {} readbacks, {} waits of {} us in all, {} KB vertices, {} KB textures ({} decoded)",
                     work[0], few(1), work[9], few(2), few(3), few(4), few(5), work[6], work[7] / 1024, work[8] / 1024, few(10)
+                ));
+                let (lost, answers, wrong) = capture.state_answers();
+                user_log::report(format_args!(
+                    "OK: ge-gxm GE state: {} answers from the PSP, the last corrected {} registers{}",
+                    answers, wrong, if lost { ", asking again" } else { "" }
                 ));
                 most_pages = 0;
                 if SUBMITS.asked.load(Ordering::Relaxed) == 0 {

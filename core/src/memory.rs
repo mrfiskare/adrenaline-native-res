@@ -74,6 +74,13 @@ pub trait PspMemory {
     /// As `hold`, but as they are now.
     fn hold_fresh(&mut self, _address: u32, _bytes: u32) {}
 
+    /// How many of the `bytes` bytes at `address` a reader that only reads
+    /// ahead should take: past them memory may hold something else, which
+    /// costs a wait (`ge_writes`). Default: all.
+    fn read_ahead(&self, _address: u32, bytes: u32) -> u32 {
+        bytes
+    }
+
     /// The `count` aligned words at `address` without copying them, if this
     /// memory can lend them (the block cache can when they lie in one
     /// block). `None` doesn't mean unreadable: use `read_words` then.

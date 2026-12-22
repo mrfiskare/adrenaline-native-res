@@ -19,6 +19,7 @@ use crate::event_ring::{
 use crate::fallback_reasons::Reason;
 use crate::frame::TextureDescriptor;
 use crate::ge_state::GeState;
+use crate::ge_writes::{GeWrites, Overlaid};
 use crate::memory::{physical, PspMemory, RAM_END, RAM_START, VRAM_END, VRAM_START};
 use crate::texture;
 use crate::vertex::IndexFormat;
@@ -48,10 +49,17 @@ pub const SYNC_LIST_PC: u32 = 0x0BFF_E000;
 pub const SYNC_CLUT_ADDR: u32 = 0x0BFF_F000;
 /// Maximum stack-resident called lists captured per frame.
 pub const MAX_CALLED_LISTS: usize = 32;
-/// Buffers drawn into that are remembered per frame.
-const MAX_TARGETS: usize = 32;
+/// Buffers drawn into that are remembered per frame, places uploaded to
+/// among them (God of War: dozens).
+const MAX_TARGETS: usize = 128;
 /// Frames between two requests for the GE's own state.
-const STATE_REQUEST_FRAMES: u32 = 60;
+const STATE_REQUEST_FRAMES: u32 = 10;
+/// Frames left to the PSP while its answer is awaited. A game that never
+/// waits for the GE gets none, and is drawn with what is known.
+const STATE_WAIT_FRAMES: u32 = 120;
+/// Frames after which it is asked for without a reason: a wrong register that
+/// the game sets once would otherwise stay wrong for good.
+const STATE_CHECK_FRAMES: u32 = 600;
 /// What a page is copied again by (a cache line).
 const LINE_SIZE: usize = 64;
 
@@ -60,6 +68,9 @@ pub const STEP_RESUME: u32 = 2;
 /// Puts the GE's state aside, in slot `pc` (`ge_context`), and back.
 pub const STEP_SAVE: u32 = 3;
 pub const STEP_RESTORE: u32 = 4;
+
+/// A transfer of at most this many bytes may upload lists or vertices.
+const SMALL_TRANSFER: u32 = 32 * 1024;
 
 const EMPTY_KEY: u32 = u32::MAX;
 
@@ -1241,15 +1252,6 @@ impl<S: HarvestSource> PspMemory for HarvestMemory<'_, S> {
         }
         Some(())
     }
-
-    fn redirect_write(&mut self, _destination: u32, _source: u32, _bytes: u32) -> bool {
-        // Do not alter snapshot contents during harvesting; ge-gxm executes transfers itself.
-        true
-    }
-
-    fn begin_write(&mut self, _destination: u32, _bytes: u32) -> bool {
-        false
-    }
 }
 
 fn texture_bytes_for_level(desc: &TextureDescriptor) -> u32 {
@@ -1419,7 +1421,10 @@ impl SyncVisitor<'_> {
         let srow_bytes = sstride * bpp;
         let start = sbase.wrapping_add((sy * sstride + sx) * bpp);
         let total = (height - 1).saturating_mul(srow_bytes).saturating_add(width_bytes);
-        if total > 0 && total <= 1024 * 1024 {
+        if total > 0 && total <= SMALL_TRANSFER {
+            // Lists and vertices, which the game writes as it goes.
+            touch_lines(memory, start, total);
+        } else if total > 0 && total <= 1024 * 1024 {
             touch_range(memory, start, total);
         }
         let dw = ge.register(op::TRANSFER_DESTINATION_WIDTH);
@@ -1502,6 +1507,11 @@ pub struct GeCapture {
     pre_frame_clut_words: [u32; MAX_SYNC_CLUT_WORDS],
     called: [CalledPatch; MAX_CALLED_LISTS],
     called_count: usize,
+    /// What the frame's block transfers wrote. God of War uploads its lists
+    /// and vertices into one place in VRAM again and again and calls them
+    /// there: memory holds another upload by the time the walk gets to them.
+    /// The snapshot stays as the frame found it, ge-gxm does the transfers.
+    writes: GeWrites,
     frames_completed: u32,
     session_reset_pending: bool,
     needs_state_sync: bool,
@@ -1511,9 +1521,18 @@ pub struct GeCapture {
     /// counted from 1: the renderer has only those of the same frame.
     contexts: ContextTable,
     context_frames: [u32; CONTEXT_SLOTS],
-    /// Our state may not be the GE's any more (`take_state_request`).
+    /// Our state may not be the GE's any more (`take_state_request`), until
+    /// a good answer.
     state_lost: bool,
+    lost_for: u32,
     state_requested_at: Option<u32>,
+    /// Contexts saved while it was lost.
+    lost_contexts: [bool; CONTEXT_SLOTS],
+    /// The state before the front list: what it is put back to when the list
+    /// ran into something that is no list.
+    before_list: GeState,
+    /// Answers taken, and registers that were not what we had, of the last.
+    answers: (u32, u32),
     /// `Reason` bits found while the frame was walked.
     rejected: u32,
     sync_timed_out: bool,
@@ -1544,6 +1563,7 @@ impl GeCapture {
             pre_frame_clut_words: [0; MAX_SYNC_CLUT_WORDS],
             called: [CalledPatch::EMPTY; MAX_CALLED_LISTS],
             called_count: 0,
+            writes: GeWrites::redirects_only(),
             frames_completed: 0,
             session_reset_pending: true,
             needs_state_sync: false,
@@ -1551,7 +1571,11 @@ impl GeCapture {
             contexts: ContextTable::new(),
             context_frames: [0; CONTEXT_SLOTS],
             state_lost: false,
+            lost_for: 0,
             state_requested_at: None,
+            lost_contexts: [false; CONTEXT_SLOTS],
+            before_list: GeState::new(),
+            answers: (0, 0),
             rejected: 0,
             sync_timed_out: false,
             draw_count: 0,
@@ -1581,7 +1605,9 @@ impl GeCapture {
         self.resync_next = false;
         self.contexts.clear();
         self.state_lost = false;
+        self.lost_for = 0;
         self.state_requested_at = None;
+        self.answers = (0, 0);
         self.reset_frame_counters();
         self.last_targets.clear();
     }
@@ -1600,14 +1626,23 @@ impl GeCapture {
         self.endless_lists = 0;
         self.step_overflow = false;
         self.called_count = 0;
+        self.writes.clear();
     }
 
     pub fn note_dropped_events(&mut self, count: u32) {
         self.dropped_events = self.dropped_events.saturating_add(count);
     }
 
+    /// The game went on before its frame was read: what was read last may
+    /// have been the next frame's.
     pub fn note_sync_timeout(&mut self) {
-        self.sync_timed_out = true;
+        self.state_lost = true;
+    }
+
+    /// Whether the GE's registers are uncertain, the answers taken, and how
+    /// many registers the last one corrected: for the log.
+    pub fn state_answers(&self) -> (bool, u32, u32) {
+        (self.state_lost, self.answers.0, self.answers.1)
     }
 
     pub fn frames_completed(&self) -> u32 {
@@ -1704,7 +1739,12 @@ impl GeCapture {
                 if ok && address != 0 {
                     let mut block = [0u32; GE_STATE_WORDS];
                     if self.read_words_from_source(address, &mut block, source) {
+                        let had = *self.ge.registers();
                         self.ge.take_hardware_state(&block);
+                        let wrong = (0..=255u8).filter(|&opcode| is_sync_register(opcode) || opcode == op::BASE);
+                        let wrong = wrong.filter(|&opcode| had[opcode as usize] != self.ge.registers()[opcode as usize]).count();
+                        self.answers = (self.answers.0.wrapping_add(1), wrong as u32);
+                        self.state_lost = false;
                         self.note_state_replaced(frame);
                     }
                 }
@@ -1769,6 +1809,7 @@ impl GeCapture {
     fn save_context(&mut self, address: u32, frame: &mut SealedFrame) {
         let slot = self.contexts.save(address, &self.ge);
         self.context_frames[slot] = self.frames_completed.wrapping_add(1);
+        self.lost_contexts[slot] = self.state_lost;
         if !frame.push_step(GeStep { kind: STEP_SAVE, pc: slot as u32, stall: 0 }) {
             self.step_overflow = true;
         }
@@ -1785,6 +1826,7 @@ impl GeCapture {
             return;
         };
         self.contexts.restore(address, &mut self.ge);
+        self.state_lost |= self.lost_contexts[slot];
         if self.context_frames[slot] == self.frames_completed.wrapping_add(1) {
             if !frame.push_step(GeStep { kind: STEP_RESTORE, pc: slot as u32, stall: 0 }) {
                 self.step_overflow = true;
@@ -1801,11 +1843,14 @@ impl GeCapture {
     /// (`EVENT_GE_STATE`): commands were missed, or a state put back that was
     /// never seen saved. Reading it takes the game's time, so not every frame.
     pub fn take_state_request(&mut self) -> bool {
-        let due = self.state_requested_at.is_none_or(|at| self.frames_completed.wrapping_sub(at) >= STATE_REQUEST_FRAMES);
-        if !self.state_lost || !due {
+        let since = |at: Option<u32>| self.frames_completed.wrapping_sub(at.unwrap_or(0));
+        let due = match self.state_lost {
+            true => self.state_requested_at.is_none() || since(self.state_requested_at) >= STATE_REQUEST_FRAMES,
+            false => since(self.state_requested_at) >= STATE_CHECK_FRAMES,
+        };
+        if !due {
             return false;
         }
-        self.state_lost = false;
         self.state_requested_at = Some(self.frames_completed);
         true
     }
@@ -1825,11 +1870,20 @@ impl GeCapture {
             self.save_context(context, frame);
             self.queue[0].context_saved = true;
         }
+        self.before_list.clone_from(&self.ge);
         let front = &self.queue[0];
         let step = GeStep { kind: STEP_START, pc: front.pc, stall: front.stall.unwrap_or(0) };
         if !frame.push_step(step) {
             self.step_overflow = true;
         }
+    }
+
+    /// The front list ran into something that is no list: its commands may
+    /// have been anything.
+    fn give_up_list(&mut self) {
+        self.ge.clone_from(&self.before_list);
+        self.state_lost = true;
+        self.resync_next = true;
     }
 
     fn pop_front(&mut self) {
@@ -1860,13 +1914,16 @@ impl GeCapture {
                 clut_words: &mut self.clut_words,
             };
             let mut executed = 0u32;
-            let result = walk(&mut self.queue[0], &mut self.ge, &mut memory, &mut visitor, MAX_COMMANDS_PER_WALK, &mut executed);
+            let mut view = Overlaid { writes: &mut self.writes, inner: &mut memory };
+            let result = walk(&mut self.queue[0], &mut self.ge, &mut view, &mut visitor, MAX_COMMANDS_PER_WALK, &mut executed);
             let read_failed = memory.read_failed;
             match result {
                 WalkResult::Stalled => break,
                 WalkResult::Finished => {
                     if read_failed {
+                        // It may have been commands that were missing.
                         self.rejected |= Reason::ReadFailed.bit();
+                        self.state_lost = true;
                     }
                     frame.finish_last_step();
                     if context != 0 {
@@ -1883,12 +1940,12 @@ impl GeCapture {
                 }
                 WalkResult::TooManyCommands => {
                     self.endless_lists += 1;
-                    self.state_lost = true;
+                    self.give_up_list();
                     self.pop_front();
                 }
                 WalkResult::BadAddress(_) => {
                     self.bad_addresses += 1;
-                    self.state_lost = true;
+                    self.give_up_list();
                     self.pop_front();
                 }
                 WalkResult::GameWentOn => {
@@ -1938,6 +1995,7 @@ impl GeCapture {
             (Reason::OtherTarget, drew && !shown_drawn && !shown_late),
             (Reason::ShownLate, drew && !shown_drawn && shown_late),
             (Reason::NoSteps, drew && frame.step_count == 0),
+            (Reason::StateUnknown, self.state_lost && self.lost_for < STATE_WAIT_FRAMES),
         ] {
             if applies {
                 rejected |= reason.bit();
@@ -1955,6 +2013,7 @@ impl GeCapture {
         }
         self.needs_state_sync |= core::mem::take(&mut self.resync_next);
         self.state_lost |= self.dropped_events != 0;
+        self.lost_for = if self.state_lost { self.lost_for.saturating_add(1) } else { 0 };
         self.last_transfers = self.transfers;
         self.pre_frame_state = self.ge.clone();
         self.pre_frame_clut_blocks = self.clut_blocks;
@@ -2615,5 +2674,198 @@ mod tests {
                 assert_eq!(largest_index(&mut memory, 0x0890_03C0 + 2 * start as u32, count as u32, 2), of_u16);
             }
         }
+    }
+
+    /// As God of War: a list uploads other commands and vertices into one
+    /// place in VRAM again and again, and calls them there.
+    fn upload(source: u32, destination: u32, bytes: u32) -> Vec<u32> {
+        let stride = 512;
+        vec![
+            cmd(op::TRANSFER_SOURCE, source & 0xFF_FFF0),
+            cmd(op::TRANSFER_SOURCE_WIDTH, ((source >> 8) & 0xFF_0000) | stride),
+            cmd(op::TRANSFER_DESTINATION, destination & 0xFF_FFF0),
+            cmd(op::TRANSFER_DESTINATION_WIDTH, ((destination >> 8) & 0xFF_0000) | stride),
+            cmd(op::TRANSFER_SOURCE_POSITION, 0),
+            cmd(op::TRANSFER_DESTINATION_POSITION, 0),
+            cmd(op::TRANSFER_SIZE, bytes / 4 - 1),
+            cmd(op::TRANSFER_START, 1),
+        ]
+    }
+
+    #[test]
+    fn a_called_upload_is_read_where_it_came_from() {
+        let mut src = MemSource::new();
+        let (list, first, second, area, fb) = (0x0880_0000u32, 0x0890_0000u32, 0x08A0_0000u32, 0x0416_0000u32, 0x0400_0000u32);
+        // What VRAM holds by now: vertex data, which reads as registers.
+        src.write_words(area, &[0x5000_0001, 0x5300_0003, 0x1000_1234, 0x5B3A_C60D, cmd(op::RET, 0)]);
+        // Two uploads, each with its vertices behind its commands.
+        for (at, format) in [(first, 1), (second, 2)] {
+            src.write_words(at, &[
+                cmd(op::FRAMEBUFFER_PIXEL_FORMAT, format),
+                cmd(op::VERTEX_TYPE, 0x0080_0180),
+                cmd(op::VERTEX_ADDRESS, (area + 0x40) & 0xFF_FFFF),
+                cmd(op::PRIM, (3 << 16) | 3),
+                cmd(op::RET, 0),
+            ]);
+            src.write_words(at + 0x40, &[0; 9]);
+        }
+        let mut words = vec![cmd(op::FRAMEBUFFER_POINTER, 0), cmd(op::FRAMEBUFFER_WIDTH, ((fb >> 8) & 0xF_0000) | 512)];
+        for at in [first, second] {
+            words.extend(upload(at, area, 128));
+            words.extend([cmd(op::BASE, 0x04_0000), cmd(op::CALL, area & 0xFF_FFFF)]);
+        }
+        words.extend([cmd(op::BASE, 0x08_0000), cmd(op::FINISH, 0), cmd(op::END, 0)]);
+        src.write_words(list, &words);
+
+        let (mut cap, mut frame) = (Box::new(GeCapture::new()), Box::new(SealedFrame::new()));
+        cap.handle_ring_event(EVENT_LIST_ENQUEUE, [list, 0, 1, 0], &mut frame, &mut src);
+        assert!(cap.handle_ring_event(EVENT_FRAMEBUFFER_FLIP, [fb, 512, 0, 1], &mut frame, &mut src));
+        assert_eq!(frame.rejected, 0);
+        // Two draws and two uploads; no word of what VRAM held was run.
+        assert_eq!(frame.draw_count, 4);
+        assert_eq!(cap.ge.register(op::FRAMEBUFFER_PIXEL_FORMAT), 2);
+        assert_eq!(cap.ge.register(op::BASE), 0x08_0000);
+        for untouched in [0x50, 0x53, 0x5B] {
+            assert_eq!(cap.ge.register(untouched), GeState::new().register(untouched));
+        }
+        // The renderer uploads them itself, from RAM, and needs no page of
+        // the area, which nothing asked the PSP side to copy either.
+        assert!(frame.snapshot.find_page(first).is_some() && frame.snapshot.find_page(second).is_some());
+        assert!(frame.snapshot.find_page(area).is_none());
+        assert!(src.vram_notes.is_empty());
+
+        // The next frame reads VRAM itself again.
+        frame.clear();
+        src.write_words(area, &[cmd(op::FRAMEBUFFER_PIXEL_FORMAT, 3), cmd(op::RET, 0)]);
+        src.write_words(list, &[cmd(op::BASE, 0x04_0000), cmd(op::CALL, area & 0xFF_FFFF), cmd(op::FINISH, 0), cmd(op::END, 0)]);
+        cap.handle_ring_event(EVENT_LIST_ENQUEUE, [list, 0, 1, 0], &mut frame, &mut src);
+        assert_eq!(cap.ge.register(op::FRAMEBUFFER_PIXEL_FORMAT), 3);
+    }
+
+    #[test]
+    fn vertices_partly_uploaded_are_held_from_both_places() {
+        let (mut snapshot, mut source) = (Box::new(PageSnapshot::new()), MemSource::new());
+        let mut writes = Box::new(GeWrites::redirects_only());
+        let mut inner = harvest(&mut snapshot, &mut source);
+        let mut memory = Overlaid { writes: &mut writes, inner: &mut inner };
+        assert!(memory.redirect_write(0x0416_0400, 0x0890_0000, 0x800));
+        assert!(memory.redirect_write(0x0416_0800, 0x08A0_0000, 0x400));
+        assert!(!memory.begin_write(0x0417_0000, 0x400));
+        memory.hold_fresh(0x0416_0000, 0x1000);
+        for (page, held) in [
+            (0x0416_0000, true), (0x0890_0000, true), (0x08A0_0000, true), (0x0416_0C00, true),
+            (0x0416_0400, false), (0x0416_0800, false),
+        ] {
+            assert_eq!(snapshot.find_page(page).is_some(), held, "{page:08x}");
+        }
+    }
+
+    #[test]
+    fn the_state_is_checked_now_and_then() {
+        let (mut cap, mut frame, mut src) = (Box::new(GeCapture::new()), Box::new(SealedFrame::new()), MemSource::new());
+        let mut asked = Vec::new();
+        for number in 1..=2 * STATE_CHECK_FRAMES + 5 {
+            frame.clear();
+            cap.handle_ring_event(EVENT_FRAMEBUFFER_FLIP, [0x0400_0000, 512, 0, 1], &mut frame, &mut src);
+            if cap.take_state_request() {
+                asked.push(number);
+            }
+        }
+        assert_eq!(asked, [STATE_CHECK_FRAMES, 2 * STATE_CHECK_FRAMES]);
+    }
+
+    /// The BASE a frame really starts with: the list's last one.
+    fn last_base(frame: &SealedFrame) -> u32 {
+        frame.sync_list[..frame.sync_words as usize].iter().rev().find(|w| *w >> 24 == op::BASE as u32).unwrap() & 0xFF_FFFF
+    }
+
+    fn state_check_setup() -> (MemSource, GeCapture, SealedFrame) {
+        let mut src = MemSource::new();
+        src.write_words(0x0880_0000, &make_frame_list(0x0400_0000, 0x0880_1000));
+        // No BASE of its own, like God of War's main list.
+        let own: Vec<u32> = make_frame_list(0x0400_0000, 0x0880_1000).into_iter().filter(|w| w >> 24 != op::BASE as u32).map(|w| if w >> 24 == op::VERTEX_ADDRESS as u32 { cmd(op::VERTEX_ADDRESS, 0x4e_0200) } else { w }).collect();
+        src.write_words(0x0880_2000, &own);
+        // Not commands any more: BASE and shade mode garbage, then a jump out of memory.
+        src.write_words(0x0880_3000, &[cmd(op::BASE, 0x04_2cfc), 0x505e_f487, cmd(op::JUMP, 0)]);
+        (src, GeCapture::new(), SealedFrame::new())
+    }
+    fn state_check_frame(cap: &mut GeCapture, src: &mut MemSource, frame: &mut SealedFrame, pc: u32, id: u32) -> (u32, u32) {
+        frame.clear();
+        cap.handle_ring_event(EVENT_LIST_ENQUEUE, [pc, 0, id, 0], frame, src);
+        assert!(cap.handle_ring_event(EVENT_FRAMEBUFFER_FLIP, [0x0400_0000, 512, 3, 1], frame, src));
+        (frame.rejected, last_base(frame))
+    }
+    fn state_check_block(src: &mut MemSource, at: u32) {
+        let mut block = vec![0u32; GE_STATE_WORDS];
+        block[op::BASE as usize] = cmd(op::BASE, 0x08_0000);
+        src.write_words(at, &block);
+    }
+
+    #[test]
+    fn failed_list_must_not_spoil_the_next_frame() {
+        let (mut src, mut cap, mut frame) = state_check_setup();
+        assert_eq!(state_check_frame(&mut cap, &mut src, &mut frame, 0x0880_0000, 1).0, 0);
+        let bad = state_check_frame(&mut cap, &mut src, &mut frame, 0x0880_3000, 2);
+        assert_ne!(bad.0 & (Reason::BadAddress.bit() | Reason::EndlessList.bit()), 0);
+        let next = state_check_frame(&mut cap, &mut src, &mut frame, 0x0880_2000, 3);
+        assert!(next.0 != 0 || next.1 == 0x08_0000, "accepted with BASE {:06x}, rejected bits {:x}", next.1, next.0);
+    }
+
+    #[test]
+    fn a_failed_answer_is_asked_for_again() {
+        let (mut src, mut cap, mut frame) = state_check_setup();
+        state_check_frame(&mut cap, &mut src, &mut frame, 0x0880_0000, 1);
+        state_check_frame(&mut cap, &mut src, &mut frame, 0x0880_3000, 2);
+        assert!(cap.take_state_request());
+        cap.handle_ring_event(EVENT_GE_STATE, [0x0870_0000, 1, 0x8000_0001, 0], &mut frame, &mut src);
+        let mut asked = false;
+        for id in 3..203 { state_check_frame(&mut cap, &mut src, &mut frame, 0x0880_2000, id); asked |= cap.take_state_request(); }
+        assert!(asked, "never asked again in 200 frames, BASE still {:06x}", last_base(&frame));
+    }
+
+    #[test]
+    fn a_good_answer_repairs_the_state() {
+        let (mut src, mut cap, mut frame) = state_check_setup();
+        state_check_frame(&mut cap, &mut src, &mut frame, 0x0880_0000, 1);
+        state_check_frame(&mut cap, &mut src, &mut frame, 0x0880_3000, 2);
+        state_check_block(&mut src, 0x0870_0000);
+        frame.clear();
+        cap.handle_ring_event(EVENT_GE_STATE, [0x0870_0000, 1, 0, 0], &mut frame, &mut src);
+        assert_eq!(state_check_frame(&mut cap, &mut src, &mut frame, 0x0880_2000, 3), (0, 0x08_0000));
+    }
+
+    #[test]
+    fn a_saved_context_must_not_bring_garbage_back() {
+        let (mut src, mut cap, mut frame) = state_check_setup();
+        state_check_frame(&mut cap, &mut src, &mut frame, 0x0880_0000, 1);
+        state_check_frame(&mut cap, &mut src, &mut frame, 0x0880_3000, 2);
+        frame.clear();
+        cap.handle_ring_event(EVENT_GE_SAVE_CONTEXT, [0x0890_0000, 0, 0, 0], &mut frame, &mut src);
+        cap.handle_ring_event(EVENT_FRAMEBUFFER_FLIP, [0x0400_0000, 512, 3, 1], &mut frame, &mut src);
+        assert!(cap.take_state_request());
+        state_check_block(&mut src, 0x0870_0000);
+        frame.clear();
+        cap.handle_ring_event(EVENT_GE_STATE, [0x0870_0000, 1, 0, 0], &mut frame, &mut src);
+        assert_eq!(state_check_frame(&mut cap, &mut src, &mut frame, 0x0880_2000, 3), (0, 0x08_0000));
+        frame.clear();
+        cap.handle_ring_event(EVENT_GE_RESTORE_CONTEXT, [0x0890_0000, 0, 0, 0], &mut frame, &mut src);
+        cap.handle_ring_event(EVENT_LIST_ENQUEUE, [0x0880_2000, 0, 4, 0], &mut frame, &mut src);
+        cap.handle_ring_event(EVENT_FRAMEBUFFER_FLIP, [0x0400_0000, 512, 3, 1], &mut frame, &mut src);
+        let base = last_base(&frame);
+        assert!(frame.rejected != 0 || base == 0x08_0000, "accepted with BASE {base:06x}, asks again: {}", cap.take_state_request());
+    }
+
+    #[test]
+    fn a_sync_timeout_asks_for_the_state() {
+        let (mut src, mut cap, mut frame) = state_check_setup();
+        state_check_frame(&mut cap, &mut src, &mut frame, 0x0880_0000, 1);
+        // Read too late: the list's memory holds something else that still ends properly.
+        src.write_words(0x0880_3000, &[cmd(op::BASE, 0x04_2cfc), 0x505e_f487, cmd(op::FINISH, 0), cmd(op::END, 0)]);
+        cap.note_sync_timeout();
+        let late = state_check_frame(&mut cap, &mut src, &mut frame, 0x0880_3000, 2);
+        assert_ne!(late.0, 0);
+        let asked = cap.take_state_request();
+        let next = state_check_frame(&mut cap, &mut src, &mut frame, 0x0880_2000, 3);
+        assert!(asked, "not asked; next frame rejected bits {:x}, BASE {:06x}", next.0, next.1);
     }
 }

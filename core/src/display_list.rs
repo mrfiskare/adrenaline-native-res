@@ -140,7 +140,7 @@ impl ListWindow {
 
     /// `refill` without the measuring: the window's length, if any.
     fn refill_now(&mut self, memory: &mut impl PspMemory, pc: u32) -> Option<()> {
-        let to_line_end = ((LINE_SIZE - pc % LINE_SIZE) / 4) as usize;
+        let to_line_end = (memory.read_ahead(pc, LINE_SIZE - pc % LINE_SIZE) / 4).max(1) as usize;
         // Ran off the window's end at a line start: read ahead.
         let sequential = self.len > 0 && pc == self.start.wrapping_add(4 * self.len as u32) && pc % LINE_SIZE == 0;
         self.len = 0;

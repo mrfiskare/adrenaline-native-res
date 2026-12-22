@@ -49,9 +49,12 @@ pub enum Reason {
     OpenList,
     /// Draws without a list start in this frame.
     NoSteps,
+    /// The GE's registers are not known for certain: commands were missed and
+    /// the PSP side has not answered yet.
+    StateUnknown,
 }
 
-const REASONS: [(Reason, &str); 17] = [
+const REASONS: [(Reason, &str); 18] = [
     (Reason::ListContext, "list context"),
     (Reason::SavedContext, "saved context"),
     (Reason::CalledList, "called list"),
@@ -69,6 +72,7 @@ const REASONS: [(Reason, &str); 17] = [
     (Reason::ShownLate, "shown a frame late"),
     (Reason::OpenList, "open list"),
     (Reason::NoSteps, "no steps"),
+    (Reason::StateUnknown, "state unknown"),
 ];
 
 /// Reasons a report names at most, the most frequent ones: a log line is
