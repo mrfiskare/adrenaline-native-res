@@ -79,6 +79,11 @@ or for 120 frames (after lost events it asks at once, and a GE state saved while
 comes back); every 600 frames it asks anyway. For `other target` and
 `shown a frame late`, up to four `shows ... drawn into` lines name the buffer shown and those drawn into.
 
+A game may send a frame's lists before it shows the one before. After two such frames in a row the renderer
+shows the buffer the frame drew whole, a frame earlier than the game does; `shown a frame late` counts the rest.
+Textures in RAM leave 1,024 pages of the snapshot to lists and vertices, and those that find no room are read
+when they are drawn. `snapshot full` means that even those 1,024 were too few; the GE's registers stay known.
+
 `asked` counts how often Adrenaline's display loop started a scene to draw into, `filter` is the Graphics
 Filtering it uses (0 Original, 1 Bilinear, -1 settings not found). With Original the loop has no scene,
 so `asked` stays 0 and nothing is drawn whatever is captured. NativeRes therefore gives the loop

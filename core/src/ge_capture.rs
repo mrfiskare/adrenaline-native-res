@@ -33,6 +33,10 @@ pub const PAGE_SIZE: usize = 1024;
 /// Maximum snapshot pages per sealed frame (4 MiB). God of War's first level
 /// touches about 2 MiB a frame.
 pub const MAX_PAGES: usize = 4096;
+/// Pages that textures and transfer sources in RAM leave free for lists and
+/// vertices, which games write again for each frame. A texture that finds no
+/// room is read from the game's memory when it is drawn: it rarely changes.
+const RESERVED_PAGES: usize = 1024;
 /// Power-of-two open-addressed hash table size for [`PageSnapshot`].
 pub const HASH_SLOTS: usize = 8192;
 /// Ranges a snapshot remembers to hold whole (a power of two).
@@ -63,6 +67,8 @@ const STUCK_LIST_FRAMES: u32 = 3;
 /// Frames left to the PSP while its answer is awaited. A game that never
 /// waits for the GE gets none, and is drawn with what is known.
 const STATE_WAIT_FRAMES: u32 = 120;
+/// Buffers shown last that are remembered: a game has two or three.
+const SHOWN_BUFFERS: usize = 4;
 /// Frames after which it is asked for without a reason: a wrong register that
 /// the game sets once would otherwise stay wrong for good.
 const STATE_CHECK_FRAMES: u32 = 600;
@@ -395,10 +401,19 @@ impl PageSnapshot {
     /// Where the next pages go, side by side: `wanted` of them, or as many as
     /// still fit (noted as an overflow).
     fn room(&mut self, wanted: usize) -> &mut [[u8; PAGE_SIZE]] {
-        let first = self.count as usize;
-        let fit = wanted.min(MAX_PAGES - first);
+        let fit = wanted.min(MAX_PAGES - self.count as usize);
         self.overflowed |= fit < wanted;
-        &mut self.pages[first..first + fit]
+        self.free_pages(fit)
+    }
+
+    fn free_pages(&mut self, count: usize) -> &mut [[u8; PAGE_SIZE]] {
+        let first = self.count as usize;
+        &mut self.pages[first..first + count]
+    }
+
+    /// How many more pages textures in RAM may take.
+    fn texture_room(&self) -> usize {
+        (MAX_PAGES - RESERVED_PAGES).saturating_sub(self.count as usize)
     }
 
     /// Holds the `count` pages from `page_addr`, none of them held before,
@@ -1356,6 +1371,9 @@ struct HarvestMemory<'a, S: HarvestSource> {
     called: &'a [CalledPatch],
     called_count: usize,
     read_failed: bool,
+    /// The same for vertices, textures and transfer sources: the picture may
+    /// be wrong, but what the GE's registers are is known.
+    data_failed: bool,
     /// The page read last and where it is: most reads go on in it.
     last_page: (u32, usize),
     checks: &'a mut TextureChecks,
@@ -1388,7 +1406,8 @@ impl<'a, S: HarvestSource> HarvestMemory<'a, S> {
         Some(index)
     }
 
-    /// Copies `count` pages that aren't held yet. Returns how many worked.
+    /// Copies `count` pages that aren't held yet. Returns how many worked:
+    /// fewer if one can't be read or no room is left.
     fn copy_pages(&mut self, page_addr: u32, count: usize) -> usize {
         let readable = (0..count).take_while(|&page| is_readable_phys(page_addr + (page * PAGE_SIZE) as u32)).count();
         if readable > 0 && (VRAM_START..VRAM_END).contains(&page_addr) {
@@ -1396,8 +1415,9 @@ impl<'a, S: HarvestSource> HarvestMemory<'a, S> {
         }
         let written = self.source.events_written();
         let room = self.snapshot.room(readable);
-        let copied = if room.is_empty() { 0 } else { self.source.read_pages(page_addr, room) };
-        self.read_failed |= copied < count;
+        let fit = room.len();
+        let copied = if fit == 0 { 0 } else { self.source.read_pages(page_addr, room) };
+        self.data_failed |= readable < count || copied < fit;
         if copied > 0 {
             let first = self.snapshot.add_keys(page_addr, copied);
             self.snapshot.written[first..first + copied].fill(written);
@@ -1407,6 +1427,19 @@ impl<'a, S: HarvestSource> HarvestMemory<'a, S> {
             }
         }
         copied
+    }
+
+    /// Reads words of a page that couldn't be held. Without room for it the
+    /// frame is lost, but not what its commands do to the GE's registers,
+    /// which the frames after it need.
+    fn read_through(&mut self, phys: u32, out: &mut [u8]) -> Option<()> {
+        let phys = normalize_phys(phys);
+        if !self.snapshot.overflowed() || !is_readable_phys(phys) || !self.source.read_lines(phys, out) {
+            self.read_failed = true;
+            return None;
+        }
+        keep_called_lists(self.called(), phys, out);
+        Some(())
     }
 
     /// Copies lines of a held page again if the game may have written them
@@ -1541,13 +1574,15 @@ impl<'a, S: HarvestSource> HarvestMemory<'a, S> {
             let missing = (page..pages)
                 .take_while(|&at| address_of(at) == from + ((at - page) * PAGE_SIZE) as u32 && self.snapshot.index_of(address_of(at)).is_none())
                 .count();
-            let copied = self.copy_pages(from, missing);
+            // Video memory can't be read later: the GE draws into it.
+            let wanted = if from < RAM_START { missing } else { missing.min(self.snapshot.texture_room()) };
+            let copied = self.copy_pages(from, wanted);
+            if wanted < missing || self.snapshot.overflowed() {
+                return;
+            }
             whole &= copied == missing;
             // Past the one that couldn't be read.
             page += copied + (copied < missing) as usize;
-            if self.snapshot.overflowed() {
-                return;
-            }
         }
         if whole {
             self.snapshot.held[slot] = (start, bytes);
@@ -1614,7 +1649,10 @@ impl<S: HarvestSource> PspMemory for HarvestMemory<'_, S> {
             return None;
         }
         let off = p as usize % PAGE_SIZE;
-        let index = self.ensure_lines(p, 1 << (off / LINE_SIZE))?;
+        let Some(index) = self.ensure_lines(p, 1 << (off / LINE_SIZE)) else {
+            let mut word = [0; 4];
+            return self.read_through(p, &mut word).map(|()| u32::from_le_bytes(word));
+        };
         self.snapshot.note_used(index, off, off + 4);
         let page = &self.snapshot.pages[index];
         Some(u32::from_le_bytes([page[off], page[off + 1], page[off + 2], page[off + 3]]))
@@ -1677,7 +1715,15 @@ impl<S: HarvestSource> PspMemory for HarvestMemory<'_, S> {
             let at = p.wrapping_add(4 * done as u32);
             let off = at as usize % PAGE_SIZE;
             let bytes = (LINE_SIZE - off % LINE_SIZE).min(4 * (out.len() - done));
-            let index = self.ensure_lines(at, 1 << (off / LINE_SIZE))?;
+            let Some(index) = self.ensure_lines(at, 1 << (off / LINE_SIZE)) else {
+                let mut line = [0; LINE_SIZE];
+                self.read_through(at, &mut line[..bytes])?;
+                for (word, from) in out[done..].iter_mut().zip(line[..bytes].chunks_exact(4)) {
+                    *word = u32::from_le_bytes([from[0], from[1], from[2], from[3]]);
+                }
+                done += bytes / 4;
+                continue;
+            };
             // A list's line is read whole; its words from the stall address
             // on come later.
             let used = if self.stall >= p { bytes.min(self.stall.saturating_sub(at) as usize) } else { bytes };
@@ -2050,6 +2096,10 @@ pub struct GeCapture {
     targets: Targets,
     last_targets: Targets,
     last_transfers: u32,
+    /// The buffers shown last, the newest first, and frames in a row whose
+    /// buffer was drawn in the frame before (`next_shown`).
+    shown: [u32; SHOWN_BUFFERS],
+    late_flips: u32,
     command_count: u32,
     dropped_events: u32,
     bad_addresses: u32,
@@ -2095,6 +2145,8 @@ impl GeCapture {
             targets: Targets::new(),
             last_targets: Targets::new(),
             last_transfers: 0,
+            shown: [0; SHOWN_BUFFERS],
+            late_flips: 0,
             command_count: 0,
             dropped_events: 0,
             bad_addresses: 0,
@@ -2124,6 +2176,7 @@ impl GeCapture {
         self.checks = TextureChecks::new();
         self.reset_frame_counters();
         self.last_targets.clear();
+        (self.shown, self.late_flips) = ([0; SHOWN_BUFFERS], 0);
     }
 
     fn reset_frame_counters(&mut self) {
@@ -2288,6 +2341,7 @@ impl GeCapture {
                     called: &self.called,
                     called_count: self.called_count,
                     read_failed: false,
+                    data_failed: false,
                     last_page: (EMPTY_KEY, 0),
                     checks: &mut self.checks,
                     stall: 0,
@@ -2487,6 +2541,7 @@ impl GeCapture {
                 called: &self.called,
                 called_count: self.called_count,
                 read_failed: false,
+                data_failed: false,
                 last_page: (EMPTY_KEY, 0),
                 checks: &mut self.checks,
                 stall: self.queue[0].stall.map_or(0, normalize_phys),
@@ -2507,7 +2562,10 @@ impl GeCapture {
             let mut executed = 0u32;
             let mut view = Overlaid { writes: &mut self.writes, inner: &mut memory };
             let result = walk(&mut self.queue[0], &mut self.ge, &mut view, &mut visitor, MAX_COMMANDS_PER_WALK, &mut executed);
-            let read_failed = memory.read_failed;
+            let (read_failed, data_failed) = (memory.read_failed, memory.data_failed);
+            if data_failed {
+                self.rejected |= Reason::ReadFailed.bit();
+            }
             self.command_count = self.command_count.wrapping_add(executed);
             match result {
                 WalkResult::Stalled => break,
@@ -2548,6 +2606,18 @@ impl GeCapture {
         }
     }
 
+    /// The buffer this frame drew whole and the game shows next, for a game
+    /// that sends a frame's lists before it shows the one before: the frame
+    /// has nothing of the buffer shown now, but all of the next one.
+    fn next_shown(&self, display_addr: u32) -> Option<u32> {
+        if self.late_flips < 2 || self.queue_len > 0 {
+            return None;
+        }
+        let mut drawn = self.shown.iter().copied().filter(|&at| at != 0 && at != display_addr && self.targets.contains(at));
+        let next = drawn.next()?;
+        drawn.next().is_none().then_some(next)
+    }
+
     fn finish_frame(&mut self, display_addr: u32, frame: &mut SealedFrame) {
         let frame_number = self.frames_completed;
         let (sync_words, sync_clut_words) = emit_state_sync_list(
@@ -2572,7 +2642,17 @@ impl GeCapture {
         // Any draw into the buffer shown: many games draw shadows, reflections
         // or bloom into other buffers first.
         let shown_drawn = self.first_draw_fb == display_addr || self.targets.contains(display_addr);
-        let shown_late = self.last_targets.contains(display_addr);
+        let is_late = drew && !shown_drawn && self.last_targets.contains(display_addr);
+        self.late_flips = if is_late { self.late_flips.saturating_add(1) } else { 0 };
+        let next_shown = if is_late { self.next_shown(display_addr) } else { None };
+        if let Some(next) = next_shown {
+            frame.display_address = next;
+        }
+        if self.shown[0] != display_addr {
+            let place = self.shown.iter().position(|&at| at == display_addr).unwrap_or(SHOWN_BUFFERS - 1);
+            self.shown[..=place].rotate_right(1);
+            self.shown[0] = display_addr;
+        }
         let mut rejected = self.rejected;
         for (reason, applies) in [
             (Reason::SyncTimeout, self.sync_timed_out),
@@ -2584,8 +2664,8 @@ impl GeCapture {
             (Reason::ShownOutsideVram, !in_vram),
             (Reason::NoDraws, !drew && self.queue_len == 0),
             (Reason::ListWaiting, !drew && self.queue_len > 0),
-            (Reason::OtherTarget, drew && !shown_drawn && !shown_late),
-            (Reason::ShownLate, drew && !shown_drawn && shown_late),
+            (Reason::OtherTarget, drew && !shown_drawn && !is_late),
+            (Reason::ShownLate, is_late && next_shown.is_none()),
             (Reason::NoSteps, drew && frame.step_count == 0),
             (Reason::StateUnknown, self.state_lost && self.lost_for < STATE_WAIT_FRAMES),
         ] {
@@ -3008,6 +3088,28 @@ mod tests {
     }
 
     #[test]
+    fn a_game_that_always_shows_a_buffer_a_frame_late_gets_the_one_it_drew() {
+        let buffers = [0x0400_0000u32, 0x0408_8000, 0x0411_0000];
+        let pc = 0x0880_0000u32;
+        let (mut src, mut cap, mut frame) = (MemSource::new(), Box::new(GeCapture::new()), Box::new(SealedFrame::new()));
+        let mut draw_and_show = |number: usize, draws: &[u32], shown: u32| {
+            frame.clear();
+            src.write_words(pc, &drawing(draws, 1));
+            cap.handle_ring_event(EVENT_LIST_ENQUEUE, [pc, 0, number as u32, 0], &mut frame, &mut src);
+            assert!(cap.handle_ring_event(EVENT_FRAMEBUFFER_FLIP, [shown, 512, 3, 1], &mut frame, &mut src));
+            (frame.rejected, frame.display_address)
+        };
+        let results: Vec<_> = (1..8).map(|n| draw_and_show(n, &[buffers[n % 3]], buffers[(n - 1) % 3])).collect();
+        // Once it is clear that it does, and which buffers it shows.
+        assert_eq!(results[1].0, Reason::ShownLate.bit());
+        assert_eq!(results[3..], [4, 5, 6, 7].map(|n| (0, buffers[n % 3])));
+        // Not where two of them were drawn into, nor once it stops being late.
+        assert_eq!(draw_and_show(8, &[buffers[2], buffers[0]], buffers[1]).0, Reason::ShownLate.bit());
+        assert_eq!(draw_and_show(9, &[buffers[2]], buffers[2]), (0, buffers[2]));
+        assert_eq!(draw_and_show(10, &[buffers[0]], buffers[2]).0, Reason::ShownLate.bit());
+    }
+
+    #[test]
     fn a_reused_id_drops_the_list_it_named_before() {
         let (stuck, pc, fb) = (0x0880_0000u32, 0x0880_2000u32, 0x0400_0000u32);
         let mut src = MemSource::new();
@@ -3325,7 +3427,7 @@ mod tests {
     }
 
     fn harvest<'a>(snapshot: &'a mut PageSnapshot, source: &'a mut MemSource) -> HarvestMemory<'a, MemSource> {
-        HarvestMemory { snapshot, source, called: &[], called_count: 0, read_failed: false, last_page: (EMPTY_KEY, 0), checks: Box::leak(Box::new(TextureChecks::new())), stall: 0 }
+        HarvestMemory { snapshot, source, called: &[], called_count: 0, read_failed: false, data_failed: false, last_page: (EMPTY_KEY, 0), checks: Box::leak(Box::new(TextureChecks::new())), stall: 0 }
     }
 
     const FONT: u32 = 0x0890_0000;
@@ -3499,7 +3601,8 @@ mod tests {
         source.unreadable = Some(0x0890_0800);
         let mut memory = harvest(&mut snapshot, &mut source);
         memory.hold(0x0890_0000, 0x1400);
-        assert!(memory.read_failed);
+        // No command was missed.
+        assert!(memory.data_failed && !memory.read_failed);
         let held: Vec<bool> = (0..5).map(|page| snapshot.find_page(0x0890_0000 + page * 0x400).is_some()).collect();
         assert_eq!(held, [true, true, false, true, true]);
     }
@@ -3514,15 +3617,42 @@ mod tests {
     }
 
     #[test]
-    fn more_pages_than_fit_are_an_overflow() {
+    fn textures_leave_room_for_lists_and_vertices() {
         let (mut snapshot, mut source) = (Box::new(PageSnapshot::new()), MemSource::new());
         let mut memory = harvest(&mut snapshot, &mut source);
-        memory.hold(0x0890_0000, (MAX_PAGES * PAGE_SIZE) as u32);
-        assert!(!memory.read_failed && !memory.snapshot.overflowed());
-        memory.hold(0x0A00_0000, 1);
-        assert!(memory.read_failed);
-        assert!(snapshot.overflowed());
-        assert_eq!(snapshot.page_count(), MAX_PAGES);
+        memory.hold_texture(0x0890_0000, (MAX_PAGES * PAGE_SIZE) as u32);
+        assert_eq!(memory.snapshot.page_count(), MAX_PAGES - RESERVED_PAGES);
+        memory.hold_texture(0x0A00_0000, 1);
+        assert_eq!(memory.snapshot.page_count(), MAX_PAGES - RESERVED_PAGES);
+        // Read when it is drawn, so nothing failed.
+        assert!(!memory.read_failed && !memory.data_failed && !memory.snapshot.overflowed());
+        memory.hold_fresh(0x0A00_0000, (RESERVED_PAGES * PAGE_SIZE) as u32);
+        assert_eq!(memory.snapshot.page_count(), MAX_PAGES);
+        assert!(!memory.data_failed && !memory.snapshot.overflowed());
+        memory.hold_fresh(0x0B00_0000, 1);
+        assert!(memory.snapshot.overflowed());
+    }
+
+    #[test]
+    fn a_frame_too_big_to_hold_leaves_the_state_known() {
+        let (mut src, mut cap) = (MemSource::new(), Box::new(GeCapture::new()));
+        let mut frame = Box::new(SealedFrame::new());
+        let (pc, fb) = (0x0880_0000u32, 0x0400_0000u32);
+        // More vertices than fit, then a list that goes on in a page not held.
+        let mut words = vec![cmd(op::VERTEX_TYPE, 0x0180_0182)];
+        for piece in 0..5u32 {
+            let at = 0x0900_0000 + piece * 0x10_0000;
+            words.extend([cmd(op::BASE, at >> 8 & 0x0F_0000), cmd(op::VERTEX_ADDRESS, at & 0xFF_FFFF), cmd(op::PRIM, 0x04_0000 | 0xFFFF)]);
+        }
+        let next = 0x0888_0000u32;
+        words.extend([cmd(op::BASE, next >> 8 & 0x0F_0000), cmd(op::JUMP, next & 0xFF_FFFF)]);
+        src.write_words(pc, &words);
+        src.write_words(next, &[cmd(op::TEXTURE_MAP_ENABLE, 1), cmd(op::FINISH, 0), cmd(op::END, 0)]);
+        cap.handle_ring_event(EVENT_LIST_ENQUEUE, [pc, 0, 1, 0], &mut frame, &mut src);
+        cap.handle_ring_event(EVENT_FRAMEBUFFER_FLIP, [fb, 512, 3, 1], &mut frame, &mut src);
+        assert_ne!(frame.rejected & Reason::SnapshotFull.bit(), 0);
+        assert_eq!(frame.rejected & (Reason::BadAddress.bit() | Reason::ReadFailed.bit()), 0);
+        assert!(cap.ge.is_texture_enabled() && !cap.state_lost);
     }
 
     #[test]
