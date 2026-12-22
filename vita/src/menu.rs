@@ -27,17 +27,22 @@
 //!   (Original and the direct sharp scale draw nothing we could draw into:
 //!   Bilinear instead), only in memory; the settings file always gets the
 //!   user's choice (`config_write`, from io_hooks.rs' sceIoWrite hook).
+//! - Where the entry can't be added, the filter is kept all the same
+//!   (`keep_without_entry`), but the user's own is put back whenever
+//!   Adrenaline's menu may be open: there it edits the loop's setting
+//!   (nativeres_core::filter_keeper).
 
 use core::ffi::c_void;
 use core::ptr::{read_volatile, write_volatile};
-use core::sync::atomic::{AtomicBool, AtomicU8, AtomicUsize, Ordering::Relaxed};
+use core::sync::atomic::{AtomicBool, AtomicU8, AtomicUsize, Ordering::{Acquire, Relaxed, Release}};
 
 use nativeres_core::display_loop::SonyHandBack;
+use nativeres_core::filter_keeper::{self, Situation};
 use nativeres_core::menu_layout::{self, Layout, Line};
 use nativeres_core::span;
 
-use crate::adrenaline::{self, CONFIG_BYTES, FILTER_BILINEAR, GRAPHICS_FILTERING_OFFSET, NO_SMOOTH_GRAPHICS_OFFSET, RENDERER_OFF_OFFSET};
-use crate::{display_hooks, render_log, sys, SingleThreaded};
+use crate::adrenaline::{self, CONFIG_BYTES, GRAPHICS_FILTERING_OFFSET, NO_SMOOTH_GRAPHICS_OFFSET, RENDERER_OFF_OFFSET};
+use crate::{display_hooks, options_screen, render_log, sys, SingleThreaded};
 
 /// menu.h `MenuEntry` (28 bytes).
 #[repr(C)]
@@ -81,7 +86,7 @@ static EXIT_MENU: AtomicUsize = AtomicUsize::new(0);
 /// Our entry's callback: Adrenaline's display thread, inside its menu's
 /// button handling.
 unsafe extern "C" fn options_entry() -> i32 {
-    crate::options_screen::open_from_settings();
+    options_screen::open_from_settings();
     0
 }
 
@@ -263,14 +268,37 @@ unsafe fn tai_inject_data(modid: sys::SceUID, segment: i32, offset: u32, data: *
     taiInjectDataForUser(&args)
 }
 
+/// What `install` looked for in vain.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum NotFound {
+    /// AdrenalineUser's code and data.
+    Module,
+    /// Adrenaline's settings in its data (the filter can't be kept either).
+    Settings,
+    /// The Settings tab and its Graphics Filtering entry.
+    Entries,
+}
+
+impl NotFound {
+    /// For the user log.
+    pub fn what(self) -> &'static str {
+        match self {
+            NotFound::Module => "Adrenaline's code and data",
+            NotFound::Settings => "Adrenaline's settings",
+            NotFound::Entries => "the Graphics Filtering entry",
+        }
+    }
+}
+
 /// Puts our switch into Adrenaline's Settings, right below Graphics
 /// Filtering (`menu_layout::plan`): in place over a blank line, or in
-/// `GROWN` with the Settings tab pointed there. None if the entries weren't
-/// found (tried again later); Some(false) if they can't take it (logged).
-fn install() -> Option<bool> {
-    let ranges = module_ranges()?;
-    let config = adrenaline::config_address()?;
-    let tab = find_settings_entries(&ranges)?;
+/// `GROWN` with the Settings tab pointed there. An error if the entries
+/// weren't found (tried again later); Ok(false) if they can't take it
+/// (logged).
+fn install() -> Result<bool, NotFound> {
+    let ranges = module_ranges().ok_or(NotFound::Module)?;
+    let config = adrenaline::config_address().ok_or(NotFound::Settings)?;
+    let tab = find_settings_entries(&ranges).ok_or(NotFound::Entries)?;
     let (entries, count) = (tab.entries, tab.count);
     let mut lines = [Line::Other; MAX_ENTRIES];
     // Safe: Adrenaline's entries (found above), `count` long. The menu is
@@ -320,7 +348,7 @@ fn install() -> Option<bool> {
         match menu_layout::plan(&lines[..count]) {
             None => {
                 render_log::line(format_args!("menu: no Graphics Filtering for \"{}\" ({} entries)\n", entry_name, count));
-                return Some(false);
+                return Ok(false);
             }
             Some(Layout::InPlace { filter, blank }) => {
                 for index in (filter + 1..blank).rev() {
@@ -359,7 +387,7 @@ fn install() -> Option<bool> {
                 if injected < 0 {
                     ORIGINAL.store(0, Relaxed);
                     render_log::line(format_args!("menu: Settings tab not patched ({:08x})\n", injected));
-                    return Some(false);
+                    return Ok(false);
                 }
                 render_log::line(format_args!(
                     "menu: \"{}\" at entry {} of {} (copy {:08x} of {:08x}, tab in segment {} +{:x}), filter {}\n",
@@ -375,7 +403,7 @@ fn install() -> Option<bool> {
             }
         }
     }
-    Some(true)
+    Ok(true)
 }
 
 /// Adrenaline's writes to its own Settings entries (the CFW entry's
@@ -397,57 +425,56 @@ fn mirror_original() {
     }
 }
 
-/// The filter Adrenaline's display loop should use for the user's
-/// `filter`: one that draws with the GPU while our renderer is on for a
-/// PSP game, else the user's.
-fn drawn_filter(config: *const u8, filter: u8) -> u8 {
+/// What decides the filter now (nativeres_core::filter_keeper).
+fn situation(config: *const u8) -> Situation {
     // Safe: Adrenaline's settings and its shared words (menu.c reads both
     // the same way, through CONVERT_ADDRESS).
-    let (renderer_on, no_smooth, pops, native) = unsafe {
-        (
-            read_volatile(config.add(RENDERER_OFF_OFFSET)) == 0,
-            read_volatile(config.add(NO_SMOOTH_GRAPHICS_OFFSET)) != 0,
-            read_volatile(sys::psp_to_vita(adrenaline::POPS_MODE_ADDRESS) as *const i32) != 0,
-            read_volatile(sys::psp_to_vita(adrenaline::DRAW_NATIVE_ADDRESS) as *const u32) != 0,
-        )
-    };
-    let original = filter == 0;
-    // "Sharp bilinear without scanlines" without smoothing: Adrenaline's
-    // direct sharp scale (the display loop draws nothing).
-    let direct_sharp = filter == 5 && no_smooth;
-    // Our options menu is drawn into the loop's scene: the loop must draw,
-    // also with the renderer off.
-    let drawn_by_loop = renderer_on || crate::options_screen::is_open();
-    if drawn_by_loop && !pops && !native && (original || direct_sharp) {
-        FILTER_BILINEAR
-    } else {
-        filter
+    unsafe {
+        Situation {
+            renderer_on: read_volatile(config.add(RENDERER_OFF_OFFSET)) == 0,
+            options_open: options_screen::is_open(),
+            no_smooth: read_volatile(config.add(NO_SMOOTH_GRAPHICS_OFFSET)) != 0,
+            not_psp_picture: adrenaline::pops_mode() || adrenaline::draw_native(),
+            has_entry: INSTALLED.load(Relaxed),
+            menu_paused: options_screen::adrenaline_menu_paused(),
+            xmb_seen: adrenaline::xmb() && display_hooks::saw_xmb(),
+        }
     }
 }
 
+/// Held by `sync` (the settings thread, the display thread and whoever
+/// saves): two at once could take the filter we draw with for the user's.
+static SYNCING: AtomicBool = AtomicBool::new(false);
+
 /// Brings Adrenaline's Graphics Filtering in line with the user's choice
-/// and our renderer (every 50 ms, and before Adrenaline saves).
+/// and our renderer (every 50 ms, when Adrenaline's menu opens or closes,
+/// and before Adrenaline saves).
 pub fn sync() {
-    // Without our entry the menu edits the filter Adrenaline draws with:
-    // leave it alone (issue #1: Original was turned into Bilinear at once).
-    if !INSTALLED.load(Relaxed) {
+    if !KEEPING.load(Relaxed) {
         return;
     }
-    mirror_original();
     let Some(config) = adrenaline::config_address() else { return };
+    while SYNCING.compare_exchange_weak(false, true, Acquire, Relaxed).is_err() {
+        // Safe: just sleeps (the holder may have a lower priority).
+        unsafe { sys::sceKernelDelayThread(10) };
+    }
+    mirror_original();
     // Safe: Adrenaline's settings, bytes; races with the menu thread only
     // delay a change to the next sync.
     unsafe {
         let current = read_volatile(config.add(GRAPHICS_FILTERING_OFFSET));
-        if current != LAST_SET.load(Relaxed) {
-            USER_FILTER.store(current, Relaxed);
+        let last_set = Some(LAST_SET.load(Relaxed)).filter(|&filter| filter != NONE);
+        let user = filter_keeper::user_choice(USER_FILTER.load(Relaxed), current, last_set);
+        if last_set != Some(current) {
+            USER_FILTER.store(user, Relaxed);
         }
-        let wanted = drawn_filter(config, USER_FILTER.load(Relaxed));
+        let wanted = filter_keeper::drawn_filter(user, situation(config));
         if wanted != current {
             write_volatile(config.add(GRAPHICS_FILTERING_OFFSET), wanted);
         }
         LAST_SET.store(wanted, Relaxed);
     }
+    SYNCING.store(false, Release);
 }
 
 /// Our settings thread's `SonyHandBack` (display_loop.rs).
@@ -458,7 +485,7 @@ static HAND_BACK: SingleThreaded<SonyHandBack> = SingleThreaded::new(SonyHandBac
 /// after SELECT the screen kept our last picture, 2026-11-23). Our settings
 /// thread only, after each `sync`.
 pub fn hand_back_display() {
-    if !INSTALLED.load(Relaxed) {
+    if !KEEPING.load(Relaxed) {
         return;
     }
     let Some(config) = adrenaline::config_address() else { return };
@@ -494,15 +521,18 @@ pub fn set_user_filter(filter: u8) {
     }
 }
 
-/// Set once the menu is ours (`try_install`): from then on `USER_FILTER`
-/// holds the user's choice.
+/// Set once the menu is ours (`try_install`): its Graphics Filtering edits
+/// `USER_FILTER`.
 static INSTALLED: AtomicBool = AtomicBool::new(false);
+/// We keep the filter (`sync`), with our entry or without: `USER_FILTER`
+/// holds the user's choice.
+static KEEPING: AtomicBool = AtomicBool::new(false);
 
 /// AdrenalineUser's sceIoWrite (io_hooks.rs): when it writes its settings
 /// (`config` itself, 36 bytes), the copy to write instead, with the user's
 /// Graphics Filtering rather than the one we draw with.
 pub fn config_write(data: *const c_void, size: u32) -> Option<[u8; CONFIG_BYTES]> {
-    if size as usize != CONFIG_BYTES || !INSTALLED.load(Relaxed) {
+    if size as usize != CONFIG_BYTES || !KEEPING.load(Relaxed) {
         return None;
     }
     let config = adrenaline::config_address()?;
@@ -513,15 +543,14 @@ pub fn config_write(data: *const c_void, size: u32) -> Option<[u8; CONFIG_BYTES]
 }
 
 /// Adrenaline's settings as its file should hold them: with the Graphics
-/// Filtering chosen in its menu (once our entry is in), not the one we draw
-/// with.
+/// Filtering chosen in its menu, not the one we draw with.
 pub fn settings_for_file() -> Option<[u8; CONFIG_BYTES]> {
     let config = adrenaline::config_address()?;
     sync();
     let mut copy = [0u8; CONFIG_BYTES];
     // Safe: Adrenaline's settings, CONFIG_BYTES long.
     unsafe { core::ptr::copy_nonoverlapping(config, copy.as_mut_ptr(), CONFIG_BYTES) };
-    if INSTALLED.load(Relaxed) {
+    if KEEPING.load(Relaxed) {
         copy[GRAPHICS_FILTERING_OFFSET] = USER_FILTER.load(Relaxed);
     }
     Some(copy)
@@ -532,16 +561,32 @@ pub fn installed() -> bool {
     INSTALLED.load(Relaxed)
 }
 
-/// Our settings thread: adds the switch to the menu and keeps the filter
-/// in line (`sync`). Returns once the menu is ours.
-pub fn try_install() -> bool {
-    match install() {
-        None => false,
-        Some(false) => true,
-        Some(true) => {
-            INSTALLED.store(true, Relaxed);
-            sync();
-            true
-        }
+/// Whether Sony's picture is drawn by a filter the user didn't choose, over
+/// Original: it must look like Original then.
+pub fn stands_in_for_original() -> bool {
+    KEEPING.load(Relaxed) && user_filter() == filter_keeper::ORIGINAL
+}
+
+/// Keeps the filter without our entry: `install` found no place for it.
+/// Not without the pause hand-over, which is how we know that Adrenaline's
+/// menu is open. False then.
+pub fn keep_without_entry() -> bool {
+    if !display_hooks::pause_hand_over() {
+        return false;
     }
+    KEEPING.store(true, Relaxed);
+    sync();
+    true
+}
+
+/// Our settings thread: adds the switch to the menu and keeps the filter
+/// in line (`sync`). Whether the entry is in; an error: not found (yet).
+pub fn try_install() -> Result<bool, NotFound> {
+    let installed = install()?;
+    if installed {
+        INSTALLED.store(true, Relaxed);
+        KEEPING.store(true, Relaxed);
+        sync();
+    }
+    Ok(installed)
 }

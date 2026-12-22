@@ -87,6 +87,14 @@ static COMPAT_INTERRUPT: Hook = Hook::new();
 /// The sceCompatInterrupt hook is set (options_screen.rs needs it).
 static COMPAT_HOOKED: AtomicBool = AtomicBool::new(false);
 
+/// The display loop's last scene was the XMB's (`leave_game` ran).
+static SAW_XMB: AtomicBool = AtomicBool::new(false);
+
+/// Whether the display loop's last scene was the XMB's.
+pub fn saw_xmb() -> bool {
+    SAW_XMB.load(Relaxed)
+}
+
 /// True if a pause can change hands between Adrenaline's menu and ours
 /// (the sceCompatInterrupt hook is set).
 pub fn pause_hand_over() -> bool {
@@ -305,6 +313,7 @@ unsafe extern "C" fn begin_scene_hooked(
         ext::note_thread(thread);
     }
     let screen = adrenaline_screen();
+    SAW_XMB.store(screen.xmb, Relaxed);
     if screen.xmb {
         // The game was quit: its last frame is never shown again.
         frame_loop::leave_game();
@@ -381,7 +390,7 @@ unsafe extern "C" fn set_fragment_texture_hooked(context: *mut Context, unit: u3
         // yet, HOME popup, movies), must look as with Original
         // (2026-11-23): sampled point-filtered, exactly 2x, every PSP pixel a
         // sharp 2x2 block, not smoothed.
-        if sony && crate::menu::installed() && crate::menu::user_filter() == 0 {
+        if sony && crate::menu::stands_in_for_original() {
             let mut sharp = *texture;
             gxm::sceGxmTextureSetMinFilter(&mut sharp, gxm::TEXTURE_FILTER_POINT);
             gxm::sceGxmTextureSetMagFilter(&mut sharp, gxm::TEXTURE_FILTER_POINT);

@@ -48,13 +48,19 @@ and 7200 frames, with totals since the session started:
 
 ```text
 OK: ge-gxm capture frames=1200 accepted=1100 rejected=100: list context 90, no draws 10
-OK: ge-gxm renderer drawn=700 failed=0 not_shown=0 last_failure: rc=0 fault=0x00000000 miss=0x00000000
+OK: ge-gxm renderer asked=1200 drawn=700 failed=0 not_shown=0 last_failure: rc=0 fault=0x00000000 miss=0x00000000 filter=1
 ```
 
 A frame with several reasons counts for each; the six most frequent are named
 (`core/src/fallback_reasons.rs` lists them all). `no draws` is normal for CPU-drawn pictures such as
 movies. `list waiting` means capture is stuck behind a list whose end it never saw. The renderer draws
 only the newest accepted frame, so `drawn` can stay below `accepted` without a failure.
+
+`asked` counts how often Adrenaline's display loop started a scene to draw into, `filter` is the Graphics
+Filtering it uses (0 Original, 1 Bilinear, -1 settings not found). With Original the loop has no scene,
+so `asked` stays 0 and nothing is drawn whatever is captured. NativeRes therefore gives the loop
+Bilinear in memory while a game runs and keeps the user's choice for the settings file, also where
+its entry couldn't be added to Adrenaline's Settings (`core/src/filter_keeper.rs`).
 
 ## Runtime boundaries
 

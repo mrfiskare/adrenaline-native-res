@@ -177,6 +177,9 @@ static SESSION_GENERATION: AtomicU32 = AtomicU32::new(0);
 /// What became of the session's accepted frames, for the capture thread's
 /// report: the user log takes no ERROR line once a first frame was drawn.
 struct SubmitCounts {
+    /// Times the display loop asked for a picture. 0: it draws nothing
+    /// (Graphics Filtering Original), so neither can we.
+    asked: AtomicU32,
     drawn: AtomicU32,
     failed: AtomicU32,
     not_shown: AtomicU32,
@@ -187,6 +190,7 @@ struct SubmitCounts {
 }
 
 static SUBMITS: SubmitCounts = SubmitCounts {
+    asked: AtomicU32::new(0),
     drawn: AtomicU32::new(0),
     failed: AtomicU32::new(0),
     not_shown: AtomicU32::new(0),
@@ -197,7 +201,7 @@ static SUBMITS: SubmitCounts = SubmitCounts {
 
 impl SubmitCounts {
     fn reset(&self) {
-        for count in [&self.drawn, &self.failed, &self.not_shown, &self.last_rc, &self.last_fault, &self.last_miss] {
+        for count in [&self.asked, &self.drawn, &self.failed, &self.not_shown, &self.last_rc, &self.last_fault, &self.last_miss] {
             count.store(0, Ordering::Relaxed);
         }
     }
@@ -1015,6 +1019,7 @@ fn wait_for_new_frame(limit_us: u32) {
 
 #[inline(never)]
 pub(crate) fn render() -> bool {
+    SUBMITS.asked.fetch_add(1, Ordering::Relaxed);
     let rt = unsafe { RUNTIME.get() };
     let done_fence = if !rt.backend.is_null() { unsafe { ge_gxm_fence_done(rt.backend) } } else { 0 };
     if options::renderer_enabled() == 0 {
@@ -1495,17 +1500,25 @@ unsafe extern "C" fn capture_thread(_args: u32, _argp: *mut c_void) -> i32 {
             if ring.sync_timeouts() != timeouts_at_start {
                 frame.reject(Reason::SyncTimeout);
             }
+            crate::capture::COMPLETED_FRAME_COUNT.fetch_add(1, Ordering::Relaxed);
             if tally.note(frame.rejected) {
                 user_log::report(format_args!("OK: ge-gxm capture {}", tally));
                 user_log::report(format_args!(
-                    "OK: ge-gxm renderer drawn={} failed={} not_shown={} last_failure: rc={} fault=0x{:08x} miss=0x{:08x}",
+                    "OK: ge-gxm renderer asked={} drawn={} failed={} not_shown={} last_failure: rc={} fault=0x{:08x} miss=0x{:08x} filter={}",
+                    SUBMITS.asked.load(Ordering::Relaxed),
                     SUBMITS.drawn.load(Ordering::Relaxed),
                     SUBMITS.failed.load(Ordering::Relaxed),
                     SUBMITS.not_shown.load(Ordering::Relaxed),
                     SUBMITS.last_rc.load(Ordering::Relaxed) as i32,
                     SUBMITS.last_fault.load(Ordering::Relaxed),
-                    SUBMITS.last_miss.load(Ordering::Relaxed)
+                    SUBMITS.last_miss.load(Ordering::Relaxed),
+                    crate::adrenaline::graphics_filtering().map_or(-1, i32::from)
                 ));
+                if SUBMITS.asked.load(Ordering::Relaxed) == 0 {
+                    user_log::report(format_args!(
+                        "WARNING: Adrenaline's display loop never asked for a picture: nothing of NativeRes can be shown"
+                    ));
+                }
             }
             let now = sys::now_us();
             let run_now = crate::threads::run_us();

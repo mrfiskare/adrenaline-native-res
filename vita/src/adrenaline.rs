@@ -44,9 +44,6 @@ pub const NO_SMOOTH_GRAPHICS_OFFSET: usize = 9;
 pub const LOOK_OFFSET: usize = 34;
 pub const RENDERER_OFF_OFFSET: usize = 35;
 
-/// `GraphicFilterMode::FILTER_BILINEAR`: Adrenaline's own smooth picture.
-pub const FILTER_BILINEAR: u8 = 1;
-
 /// ADRENALINE_CFG_MAGIC_1/2: the settings struct's first two words.
 const CONFIG_MAGIC: [u32; 2] = [0x3148_3943, 0x8451_860B];
 
