@@ -46,6 +46,15 @@ int ge_run(Ge *g, uint32_t stall, uint32_t budget, GeRead read, GeDraw draw, voi
     ++dropped;
     return -3;
 }
+static int saves, restores, shows, show_result;
+int ge_save_state(Ge *g, uint32_t slot) { assert(g == &ge && slot == 2 && starts == 1); ++saves; return 0; }
+int ge_restore_state(Ge *g, uint32_t slot) { assert(g == &ge && slot == 2 && starts == 2 && saves == 1); ++restores; return 0; }
+int ge_gxm_show(GeGxm *g, Ge *front, uint32_t address, uint32_t stride, uint32_t format, GeRead read, GeWrite write, void *memory) {
+    assert(g == &backend && front == &ge && address == 0x04000000 && stride == 512 && format == 3);
+    assert(read == read_guest && write == write_guest && memory == pcs && !async_ends && !ends);
+    ++shows;
+    return show_result;
+}
 int ge_gxm_end(GeGxm *g) { assert(g == &backend); ++ends; return end_result; }
 int ge_gxm_end_async(GeGxm *g, uint32_t *fence_out) {
     assert(g == &backend);
@@ -74,6 +83,7 @@ static void reset_counters(void) {
     starts = ends = async_ends = resets = forgets = reads = presents = runs = 0;
     mock_fence = 0;
     run_index = 0;
+    saves = restores = shows = show_result = 0;
     budget_left = pause_left = dropped = 0;
     failed_at = result = end_result = pixel_result = async_end_result = present_result = 0;
 }
@@ -180,7 +190,7 @@ int main(void) {
     NativeresGeStep direct = {NATIVERES_GE_STEP_START, 0x08800400, 0};
     const void *surface = NULL;
     uint32_t w = 0, h = 0, s = 0, fence = 0;
-    assert(!nativeres_ge_submit_present(&backend, &ge, &direct, 1, 0, 0, 0x04000000,
+    assert(!nativeres_ge_submit_present(&backend, &ge, &direct, 1, 0, 0, 0x04000000, 512, 3,
         read_guest, write_guest, (void *)pcs, &surface, &w, &h, &s, &fence));
     assert(surface == image && w == 960 && h == 544 && s == 1024 && fence == 1);
     assert(nativeres_ge_failure()->at == NATIVERES_GE_AT_NOTHING);
@@ -193,7 +203,7 @@ int main(void) {
     result = -7;
     surface = image;
     fence = 99;
-    assert(nativeres_ge_submit_present(&backend, &ge, &direct, 1, 0, 0, 0x04000000,
+    assert(nativeres_ge_submit_present(&backend, &ge, &direct, 1, 0, 0, 0x04000000, 512, 3,
         read_guest, write_guest, (void *)pcs, &surface, &w, &h, &s, &fence) == -7);
     /* What the reset clears is kept for the log */
     assert(nativeres_ge_failure()->at == NATIVERES_GE_AT_STEP && nativeres_ge_failure()->step == 0);
@@ -207,9 +217,34 @@ int main(void) {
     present_result = -25;
     surface = image;
     fence = 99;
-    assert(nativeres_ge_submit_present(&backend, &ge, &direct, 1, 0, 0, 0x04000000,
+    assert(nativeres_ge_submit_present(&backend, &ge, &direct, 1, 0, 0, 0x04000000, 512, 3,
         read_guest, write_guest, (void *)pcs, &surface, &w, &h, &s, &fence) == -25);
     assert(nativeres_ge_failure()->at == NATIVERES_GE_AT_SURFACE && !nativeres_ge_failure()->fault);
     assert(!surface && !fence && async_ends == 1 && presents == 1 && resets == 1 && forgets == 1);
+
+    /* The shown buffer could not be brought up to date */
+    reset_counters();
+    expected_pcs[0] = 0x08800400;
+    expected_stalls[0] = 0;
+    show_result = -25;
+    assert(nativeres_ge_submit_present(&backend, &ge, &direct, 1, 0, 0, 0x04000000, 512, 3,
+        read_guest, write_guest, (void *)pcs, &surface, &w, &h, &s, &fence) == -25);
+    assert(nativeres_ge_failure()->at == NATIVERES_GE_AT_SHOW && shows == 1);
+    assert(!surface && !fence && ends == 1 && async_ends == 0 && presents == 0 && resets == 1 && forgets == 1);
+
+    /* The state put aside between two lists and back after them */
+    reset_counters();
+    expected_pcs[0] = 0x08800400;
+    expected_pcs[1] = 0x08800500;
+    expected_stalls[0] = expected_stalls[1] = 0;
+    NativeresGeStep dialog[4] = {
+        {NATIVERES_GE_STEP_START, 0x08800400, 0},
+        {NATIVERES_GE_STEP_SAVE, 2, 0},
+        {NATIVERES_GE_STEP_START, 0x08800500, 0},
+        {NATIVERES_GE_STEP_RESTORE, 2, 0},
+    };
+    assert(!nativeres_ge_submit_present(&backend, &ge, dialog, 4, 0, 0, 0x04000000, 512, 3,
+        read_guest, write_guest, (void *)pcs, &surface, &w, &h, &s, &fence));
+    assert(starts == 2 && saves == 1 && restores == 1 && shows == 1 && presents == 1);
     return 0;
 }

@@ -7,6 +7,9 @@
 enum {
     NATIVERES_GE_STEP_START = 1,
     NATIVERES_GE_STEP_RESUME = 2,
+    /* The GE state put aside in slot `pc`, and back (ge_save_state). */
+    NATIVERES_GE_STEP_SAVE = 3,
+    NATIVERES_GE_STEP_RESTORE = 4,
 };
 
 typedef struct {
@@ -23,6 +26,7 @@ enum {
     NATIVERES_GE_AT_STEP = 3,
     NATIVERES_GE_AT_END = 4,
     NATIVERES_GE_AT_SURFACE = 5,
+    NATIVERES_GE_AT_SHOW = 6,
 };
 
 /* The last submission's failure, read before the GE state was reset:
@@ -52,14 +56,15 @@ int nativeres_ge_submit(GeGxm *backend, Ge *ge, const NativeresGeStep *steps, ui
  * fragment notification (no readback pass, no TransferCopy, no CPU wait).
  *
  * On return 0, `*surface` points to the GPU-mapped linear A8B8G8R8 surface
- * backing `display_address` (or the first drawn target), with dimensions
+ * backing `display_address`, which holds what the PSP's screen would show
+ * (`display_stride` and `display_format` as in sceDisplaySetFrameBuf), with dimensions
  * `*width` x `*height` and row pitch `*stride` (pixels), and `*fence_out`
  * receives the GXM completion fence sequence. Callers must enforce bounded
  * in-flight depth via ge_gxm_wait_fence/ge_gxm_fence_done on the shared GXM
  * context so scanout and surface memory remain strictly FIFO-ordered. */
 int nativeres_ge_submit_present(GeGxm *backend, Ge *ge, const NativeresGeStep *steps, uint32_t count,
     int reset_first, uint32_t sync_pc, uint32_t display_address,
-    GeRead read, GeWrite write, void *memory,
+    uint32_t display_stride, uint32_t display_format, GeRead read, GeWrite write, void *memory,
     const void **surface, uint32_t *width, uint32_t *height, uint32_t *stride, uint32_t *fence_out);
 
 /* Bounded, self-contained replay from GE reset (stall=0 lists only).

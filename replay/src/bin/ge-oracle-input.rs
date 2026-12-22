@@ -3,7 +3,7 @@
 
 use nativeres_core::ge_capture::{
     GeStep, SealedFrame, MAX_PAGES, MAX_STEPS, MAX_SYNC_CLUT_WORDS, MAX_SYNC_WORDS, PAGE_SIZE,
-    STEP_RESUME, STEP_START,
+    STEP_RESTORE, STEP_RESUME, STEP_SAVE, STEP_START,
 };
 use std::io::{self, Read};
 
@@ -47,7 +47,7 @@ fn decode(mut input: &[u8], frame: &mut SealedFrame) -> io::Result<(u32, u32)> {
             pc: word(&mut input)?,
             stall: word(&mut input)?,
         };
-        if !matches!(step.kind, STEP_START | STEP_RESUME) || !frame.push_step(step) {
+        if !matches!(step.kind, STEP_START | STEP_RESUME | STEP_SAVE | STEP_RESTORE) || !frame.push_step(step) {
             return Err(invalid("unknown step kind"));
         }
     }

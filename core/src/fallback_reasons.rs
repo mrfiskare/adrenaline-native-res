@@ -11,9 +11,11 @@ use core::fmt::{self, Write};
 #[repr(u32)]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Reason {
-    /// A list was enqueued with a context the GE saves its state to.
+    /// A list with a context of its own ended in a later frame than it
+    /// started, after other lists.
     ListContext = 0,
-    /// The game called sceGeSaveContext or sceGeRestoreContext.
+    /// sceGeRestoreContext after other lists of the frame, with a state saved
+    /// in an earlier frame or never seen saved.
     SavedContext,
     /// A list called from the game's stack could not be stored.
     CalledList,

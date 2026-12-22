@@ -76,6 +76,10 @@ static int run_steps(GeGxm *backend, Ge *ge, const NativeresGeStep *steps, uint3
                 continue;
             }
             rc = run_to_target(backend, ge, steps[i].stall, read, write, memory, &list_active);
+        } else if (steps[i].kind == NATIVERES_GE_STEP_SAVE) {
+            rc = ge_save_state(ge, steps[i].pc);
+        } else if (steps[i].kind == NATIVERES_GE_STEP_RESTORE) {
+            rc = ge_restore_state(ge, steps[i].pc);
         } else {
             rc = -1;
         }
@@ -120,7 +124,7 @@ int nativeres_ge_submit(GeGxm *backend, Ge *ge, const NativeresGeStep *steps, ui
 
 int nativeres_ge_submit_present(GeGxm *backend, Ge *ge, const NativeresGeStep *steps, uint32_t count,
     int reset_first, uint32_t sync_pc, uint32_t display_address,
-    GeRead read, GeWrite write, void *memory,
+    uint32_t display_stride, uint32_t display_format, GeRead read, GeWrite write, void *memory,
     const void **surface, uint32_t *width, uint32_t *height, uint32_t *stride, uint32_t *fence_out) {
     if (!surface || !width || !height || !stride || !fence_out) return -1;
     *surface = NULL;
@@ -131,6 +135,10 @@ int nativeres_ge_submit_present(GeGxm *backend, Ge *ge, const NativeresGeStep *s
     if (!backend || !ge || !steps || !count || count > MAX_SUBMIT_STEPS || !read || !write) return -1;
     int rc = run_steps(backend, ge, steps, count, reset_first, sync_pc, read, write, memory);
     uint32_t fence = 0;
+    if (!rc) {
+        failure.at = NATIVERES_GE_AT_SHOW;
+        rc = ge_gxm_show(backend, ge, display_address, display_stride, display_format, read, write, memory);
+    }
     if (!rc) {
         failure.at = NATIVERES_GE_AT_END;
         rc = ge_gxm_end_async(backend, &fence);

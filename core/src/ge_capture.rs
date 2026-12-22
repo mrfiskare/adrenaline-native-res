@@ -11,6 +11,7 @@
 
 use crate::command::{op, Command};
 use crate::display_list::{walk, CommandVisitor, DisplayList, WalkResult};
+use crate::ge_context::{ContextTable, CONTEXT_SLOTS};
 use crate::event_ring::{
     EVENT_CALLED_LIST, EVENT_FRAMEBUFFER_FLIP, EVENT_GE_RESTORE_CONTEXT, EVENT_GE_SAVE_CONTEXT, EVENT_GE_STATE,
     EVENT_LIST_ENQUEUE, EVENT_LIST_ENQUEUE_HEAD, EVENT_STALL_UPDATE, GE_STATE_WORDS,
@@ -49,11 +50,16 @@ pub const SYNC_CLUT_ADDR: u32 = 0x0BFF_F000;
 pub const MAX_CALLED_LISTS: usize = 32;
 /// Buffers drawn into that are remembered per frame.
 const MAX_TARGETS: usize = 32;
+/// Frames between two requests for the GE's own state.
+const STATE_REQUEST_FRAMES: u32 = 60;
 /// What a page is copied again by (a cache line).
 const LINE_SIZE: usize = 64;
 
 pub const STEP_START: u32 = 1;
 pub const STEP_RESUME: u32 = 2;
+/// Puts the GE's state aside, in slot `pc` (`ge_context`), and back.
+pub const STEP_SAVE: u32 = 3;
+pub const STEP_RESTORE: u32 = 4;
 
 const EMPTY_KEY: u32 = u32::MAX;
 
@@ -298,6 +304,10 @@ impl PageSnapshot {
 pub struct SealedFrame {
     pub frame_number: u32,
     pub display_address: u32,
+    /// The shown buffer's row in pixels and pixel format, as the game gave
+    /// them to sceDisplaySetFrameBuf.
+    pub display_stride: u32,
+    pub display_format: u32,
     pub disposition: FrameDisposition,
     /// Why the frame isn't rendered: `fallback_reasons::Reason` bits, 0 if it is.
     pub rejected: u32,
@@ -320,6 +330,8 @@ impl SealedFrame {
         Self {
             frame_number: 0,
             display_address: 0,
+            display_stride: 512,
+            display_format: 3,
             disposition: FrameDisposition::Fallback,
             rejected: 0,
             session_reset: false,
@@ -533,6 +545,7 @@ impl SealedFrame {
         let mut ge = GeState::new();
         let mut vis = HashVisitor { h: crate::sha256::Sha256::new(), zbp: 0, zbw: 0 };
         let mut active: Option<DisplayList> = None;
+        let mut saved = ContextTable::new();
         let mut commands = 0u32;
         let sw = (self.sync_words as usize).min(MAX_SYNC_WORDS);
         if sw > 0 {
@@ -548,7 +561,11 @@ impl SealedFrame {
             vis.h.update(&step.kind.to_le_bytes());
             vis.h.update(&step.pc.to_le_bytes());
             vis.h.update(&step.stall.to_le_bytes());
-            if step.kind == STEP_START && step.pc != 0 {
+            if step.kind == STEP_SAVE {
+                saved.save(step.pc, &ge);
+            } else if step.kind == STEP_RESTORE {
+                saved.restore(step.pc, &mut ge);
+            } else if step.kind == STEP_START && step.pc != 0 {
                 let mut list = DisplayList::new(idx as i32, step.pc, step.stall);
                 let res = walk(&mut list, &mut ge, &mut mem, &mut vis, MAX_COMMANDS_PER_WALK, &mut commands);
                 active = if step.stall != 0 && matches!(res, WalkResult::Stalled) { Some(list) } else { None };
@@ -803,13 +820,18 @@ impl SealedFrame {
         let mut ge = GeState::new();
         let mut vis = RenderVisitor { frame: self, h, tex_seen: [(0, 0); 16], tex_seen_len: 0 };
         let mut active: Option<DisplayList> = None;
+        let mut saved = ContextTable::new();
         let mut commands = 0u32;
         if sw > 0 {
             let mut list = DisplayList::new(0, SYNC_LIST_PC, 0);
             let _ = walk(&mut list, &mut ge, &mut mem, &mut vis, MAX_COMMANDS_PER_WALK, &mut commands);
         }
         for (idx, step) in self.steps[..sc].iter().enumerate() {
-            if step.kind == STEP_START && step.pc != 0 {
+            if step.kind == STEP_SAVE {
+                saved.save(step.pc, &ge);
+            } else if step.kind == STEP_RESTORE {
+                saved.restore(step.pc, &mut ge);
+            } else if step.kind == STEP_START && step.pc != 0 {
                 let mut list = DisplayList::new(idx as i32, step.pc, step.stall);
                 let res = walk(&mut list, &mut ge, &mut mem, &mut vis, MAX_COMMANDS_PER_WALK, &mut commands);
                 active = if step.stall != 0 && matches!(res, WalkResult::Stalled) { Some(list) } else { None };
@@ -1292,6 +1314,7 @@ fn largest_index<M: PspMemory>(memory: &mut M, address: u32, count: u32, bytes: 
 }
 
 struct SyncVisitor<'a> {
+    transfers: &'a mut u32,
     targets: &'a mut Targets,
     draw_count: &'a mut u32,
     first_draw_fb: &'a mut u32,
@@ -1406,6 +1429,8 @@ impl SyncVisitor<'_> {
         }
         if (VRAM_START..VRAM_END).contains(&dbase) {
             *self.draw_count += 1;
+            *self.transfers += 1;
+            self.targets.note(dbase);
             if *self.first_draw_fb == 0 {
                 *self.first_draw_fb = dbase;
             }
@@ -1480,13 +1505,25 @@ pub struct GeCapture {
     frames_completed: u32,
     session_reset_pending: bool,
     needs_state_sync: bool,
+    /// The frame after this one starts from a state no list left.
+    resync_next: bool,
+    /// The GE states saved (`ge_context`), and the frame each was saved in,
+    /// counted from 1: the renderer has only those of the same frame.
+    contexts: ContextTable,
+    context_frames: [u32; CONTEXT_SLOTS],
+    /// Our state may not be the GE's any more (`take_state_request`).
+    state_lost: bool,
+    state_requested_at: Option<u32>,
     /// `Reason` bits found while the frame was walked.
     rejected: u32,
     sync_timed_out: bool,
     draw_count: u32,
+    /// Block transfers into VRAM among `draw_count`.
+    transfers: u32,
     first_draw_fb: u32,
     targets: Targets,
     last_targets: Targets,
+    last_transfers: u32,
     command_count: u32,
     dropped_events: u32,
     bad_addresses: u32,
@@ -1510,12 +1547,19 @@ impl GeCapture {
             frames_completed: 0,
             session_reset_pending: true,
             needs_state_sync: false,
+            resync_next: false,
+            contexts: ContextTable::new(),
+            context_frames: [0; CONTEXT_SLOTS],
+            state_lost: false,
+            state_requested_at: None,
             rejected: 0,
             sync_timed_out: false,
             draw_count: 0,
+            transfers: 0,
             first_draw_fb: 0,
             targets: Targets::new(),
             last_targets: Targets::new(),
+            last_transfers: 0,
             command_count: 0,
             dropped_events: 0,
             bad_addresses: 0,
@@ -1534,6 +1578,10 @@ impl GeCapture {
         self.frames_completed = 0;
         self.session_reset_pending = true;
         self.needs_state_sync = false;
+        self.resync_next = false;
+        self.contexts.clear();
+        self.state_lost = false;
+        self.state_requested_at = None;
         self.reset_frame_counters();
         self.last_targets.clear();
     }
@@ -1542,6 +1590,7 @@ impl GeCapture {
         self.rejected = 0;
         self.sync_timed_out = false;
         self.draw_count = 0;
+        self.transfers = 0;
         self.first_draw_fb = 0;
         core::mem::swap(&mut self.targets, &mut self.last_targets);
         self.targets.clear();
@@ -1579,9 +1628,6 @@ impl GeCapture {
                 let (list_addr, stall, id, context) = (args[0], args[1], args[2] as i32, args[3]);
                 if id < 0 {
                     return false;
-                }
-                if context != 0 {
-                    self.rejected |= Reason::ListContext.bit();
                 }
                 let at_head = event_type == EVENT_LIST_ENQUEUE_HEAD;
                 // The GE reuses a queue id once its list is done. If we still
@@ -1641,8 +1687,16 @@ impl GeCapture {
                 .keep_called_lists_in_held_pages();
                 false
             }
-            EVENT_GE_SAVE_CONTEXT | EVENT_GE_RESTORE_CONTEXT => {
-                self.rejected |= Reason::SavedContext.bit();
+            EVENT_GE_SAVE_CONTEXT => {
+                if args[1] as i32 >= 0 {
+                    self.save_context(args[0], frame);
+                }
+                false
+            }
+            EVENT_GE_RESTORE_CONTEXT => {
+                if args[1] as i32 >= 0 {
+                    self.restore_context(args[0], Reason::SavedContext, frame);
+                }
                 false
             }
             EVENT_GE_STATE => {
@@ -1651,12 +1705,13 @@ impl GeCapture {
                     let mut block = [0u32; GE_STATE_WORDS];
                     if self.read_words_from_source(address, &mut block, source) {
                         self.ge.take_hardware_state(&block);
-                        self.needs_state_sync = true;
+                        self.note_state_replaced(frame);
                     }
                 }
                 false
             }
             EVENT_FRAMEBUFFER_FLIP => {
+                (frame.display_stride, frame.display_format) = (args[1], args[2]);
                 self.finish_frame(physical(args[0]), frame);
                 true
             }
@@ -1700,8 +1755,76 @@ impl GeCapture {
         true
     }
 
+    /// The state changed outside a list. Before the frame's first step it is
+    /// what the frame starts from; later only the next one can start from it.
+    fn note_state_replaced(&mut self, frame: &SealedFrame) {
+        if frame.step_count == 0 {
+            self.pre_frame_state.clone_from(&self.ge);
+            self.needs_state_sync = true;
+        } else {
+            self.resync_next = true;
+        }
+    }
+
+    fn save_context(&mut self, address: u32, frame: &mut SealedFrame) {
+        let slot = self.contexts.save(address, &self.ge);
+        self.context_frames[slot] = self.frames_completed.wrapping_add(1);
+        if !frame.push_step(GeStep { kind: STEP_SAVE, pc: slot as u32, stall: 0 }) {
+            self.step_overflow = true;
+        }
+    }
+
+    /// The PSP put back the state saved at `address`: a system dialog (a
+    /// savegame being loaded) leaves its own registers otherwise, and the
+    /// game doesn't send those again that it sets once.
+    fn restore_context(&mut self, address: u32, reason: Reason, frame: &mut SealedFrame) {
+        let Some(slot) = self.contexts.slot(address) else {
+            // Saved before we listened: the GE itself has to say.
+            self.rejected |= reason.bit();
+            self.state_lost = true;
+            return;
+        };
+        self.contexts.restore(address, &mut self.ge);
+        if self.context_frames[slot] == self.frames_completed.wrapping_add(1) {
+            if !frame.push_step(GeStep { kind: STEP_RESTORE, pc: slot as u32, stall: 0 }) {
+                self.step_overflow = true;
+            }
+        } else {
+            if frame.step_count != 0 {
+                self.rejected |= reason.bit();
+            }
+            self.note_state_replaced(frame);
+        }
+    }
+
+    /// Whether to ask the PSP side for the GE's own state now
+    /// (`EVENT_GE_STATE`): commands were missed, or a state put back that was
+    /// never seen saved. Reading it takes the game's time, so not every frame.
+    pub fn take_state_request(&mut self) -> bool {
+        let due = self.state_requested_at.is_none_or(|at| self.frames_completed.wrapping_sub(at) >= STATE_REQUEST_FRAMES);
+        if !self.state_lost || !due {
+            return false;
+        }
+        self.state_lost = false;
+        self.state_requested_at = Some(self.frames_completed);
+        true
+    }
+
+    /// The buffers the frame just finished drew into, and its transfers into
+    /// VRAM: for the log.
+    pub fn finished_targets(&self) -> (&[u32], u32) {
+        (&self.last_targets.addresses[..self.last_targets.count], self.last_transfers)
+    }
+
     /// The frame's step that starts the front list where it is now.
     fn start_front(&mut self, frame: &mut SealedFrame) {
+        // A list with a context: the GE saves its state when the list starts
+        // and restores it when it finishes.
+        let context = self.queue[0].context;
+        if context != 0 && !self.queue[0].context_saved {
+            self.save_context(context, frame);
+            self.queue[0].context_saved = true;
+        }
         let front = &self.queue[0];
         let step = GeStep { kind: STEP_START, pc: front.pc, stall: front.stall.unwrap_or(0) };
         if !frame.push_step(step) {
@@ -1718,6 +1841,7 @@ impl GeCapture {
 
     fn walk_front<S: HarvestSource>(&mut self, frame: &mut SealedFrame, source: &mut S) {
         while self.queue_len > 0 {
+            let context = self.queue[0].context;
             let mut memory = HarvestMemory {
                 snapshot: &mut frame.snapshot,
                 source,
@@ -1728,6 +1852,7 @@ impl GeCapture {
             };
             let mut visitor = SyncVisitor {
                 draw_count: &mut self.draw_count,
+                transfers: &mut self.transfers,
                 targets: &mut self.targets,
                 first_draw_fb: &mut self.first_draw_fb,
                 command_count: &mut self.command_count,
@@ -1744,6 +1869,9 @@ impl GeCapture {
                         self.rejected |= Reason::ReadFailed.bit();
                     }
                     frame.finish_last_step();
+                    if context != 0 {
+                        self.restore_context(context, Reason::ListContext, frame);
+                    }
                     self.pop_front();
                     if self.queue_len > 0 {
                         self.start_front(frame);
@@ -1755,10 +1883,12 @@ impl GeCapture {
                 }
                 WalkResult::TooManyCommands => {
                     self.endless_lists += 1;
+                    self.state_lost = true;
                     self.pop_front();
                 }
                 WalkResult::BadAddress(_) => {
                     self.bad_addresses += 1;
+                    self.state_lost = true;
                     self.pop_front();
                 }
                 WalkResult::GameWentOn => {
@@ -1823,6 +1953,9 @@ impl GeCapture {
         if renderable {
             self.needs_state_sync = false;
         }
+        self.needs_state_sync |= core::mem::take(&mut self.resync_next);
+        self.state_lost |= self.dropped_events != 0;
+        self.last_transfers = self.transfers;
         self.pre_frame_state = self.ge.clone();
         self.pre_frame_clut_blocks = self.clut_blocks;
         self.pre_frame_clut_words = self.clut_words;
@@ -1992,7 +2125,6 @@ mod tests {
         let patch = [cmd(op::BASE, (verts >> 8) & 0x0F_0000), cmd(op::VERTEX_ADDRESS, verts & 0x00FF_FFFF), cmd(op::RET, 0)];
         cap.handle_ring_event(EVENT_CALLED_LIST, [sub_pc, patch[0], patch[1], patch[2]], &mut frame, &mut src);
 
-        // List with saved context is conservatively declined.
         cap.handle_ring_event(EVENT_LIST_ENQUEUE, [list_pc, 0, 2, 0x0880_3000], &mut frame, &mut src);
         let word = |frame: &SealedFrame, address: u32| {
             let mut bytes = [0u8; 4];
@@ -2002,8 +2134,89 @@ mod tests {
         assert_eq!(word(&frame, sub_pc), patch[0], "the words sent, not the stack's");
         assert_eq!(word(&frame, sub_pc + 0x40), 0x1234_5678, "the rest of the stack's page is kept");
         assert!(cap.handle_ring_event(EVENT_FRAMEBUFFER_FLIP, [fb, 512, 3, 1], &mut frame, &mut src));
-        assert_eq!(frame.disposition, FrameDisposition::Fallback);
-        assert_ne!(frame.rejected & Reason::ListContext.bit(), 0);
+        // Nothing was drawn, and the list's own context is no reason.
+        assert_eq!(frame.rejected, Reason::NoDraws.bit());
+        assert_eq!(frame.steps[..frame.step_count as usize].iter().map(|step| step.kind).collect::<Vec<_>>(), [STEP_SAVE, STEP_START, STEP_RESTORE]);
+    }
+
+    /// What a list leaves for the next one: God of War sets its depth buffer
+    /// once, and loading a savegame shows a system dialog whose lists set it
+    /// to nothing. Before, every later frame was walked with the dialog's.
+    #[test]
+    fn a_saved_state_comes_back_after_a_dialog() {
+        let (pc, dialog, fb, context) = (0x0880_0000u32, 0x0880_2000u32, 0x0400_0000u32, 0x0900_0000u32);
+        let mut src = MemSource::new();
+        let mut cap = GeCapture::new();
+        let mut frame = SealedFrame::new();
+        let mut once = vec![cmd(op::DEPTH_BUFFER_POINTER, 0x11_8000)];
+        once.extend(drawing(&[fb], 1));
+        src.write_words(pc, &once);
+        let mut other = vec![cmd(op::DEPTH_BUFFER_POINTER, 0)];
+        other.extend(drawing(&[fb], 1));
+        src.write_words(dialog, &other);
+        let mut flip = |cap: &mut GeCapture, frame: &mut SealedFrame, src: &mut MemSource| {
+            assert!(cap.handle_ring_event(EVENT_FRAMEBUFFER_FLIP, [fb, 512, 3, 1], frame, src));
+            let got = (frame.rejected, frame.needs_state_sync, frame.register_before(op::DEPTH_BUFFER_POINTER).unwrap(),
+                frame.steps[..frame.step_count as usize].iter().map(|step| (step.kind, step.pc)).collect::<Vec<_>>());
+            frame.clear();
+            got
+        };
+        cap.handle_ring_event(EVENT_LIST_ENQUEUE, [pc, 0, 1, 0], &mut frame, &mut src);
+        flip(&mut cap, &mut frame, &mut src);
+
+        // Saved, drawn over and put back within a frame: the renderer does
+        // the same.
+        cap.handle_ring_event(EVENT_GE_SAVE_CONTEXT, [context, 0, 0, 0], &mut frame, &mut src);
+        cap.handle_ring_event(EVENT_LIST_ENQUEUE, [dialog, 0, 2, 0], &mut frame, &mut src);
+        cap.handle_ring_event(EVENT_GE_RESTORE_CONTEXT, [context, 0, 0, 0], &mut frame, &mut src);
+        assert_eq!(flip(&mut cap, &mut frame, &mut src), (0, false, 0x11_8000, vec![(STEP_SAVE, 0), (STEP_START, dialog), (STEP_RESTORE, 0)]));
+
+        // The same with a flip between: the frame that starts with the state
+        // put back gets it whole.
+        cap.handle_ring_event(EVENT_GE_SAVE_CONTEXT, [context, 0, 0, 0], &mut frame, &mut src);
+        cap.handle_ring_event(EVENT_LIST_ENQUEUE, [dialog, 0, 3, 0], &mut frame, &mut src);
+        assert_eq!(flip(&mut cap, &mut frame, &mut src).0, 0);
+        cap.handle_ring_event(EVENT_GE_RESTORE_CONTEXT, [context, 0, 0, 0], &mut frame, &mut src);
+        cap.handle_ring_event(EVENT_LIST_ENQUEUE, [pc + 4, 0, 4, 0], &mut frame, &mut src);
+        assert_eq!(flip(&mut cap, &mut frame, &mut src), (0, true, 0x11_8000, vec![(STEP_START, pc + 4)]));
+        assert!(!cap.take_state_request());
+
+        // After a list of the frame: this one stays the PSP's, the next is
+        // right again.
+        cap.handle_ring_event(EVENT_LIST_ENQUEUE, [dialog, 0, 5, 0], &mut frame, &mut src);
+        cap.handle_ring_event(EVENT_GE_RESTORE_CONTEXT, [context, 0, 0, 0], &mut frame, &mut src);
+        assert_eq!(flip(&mut cap, &mut frame, &mut src).0, Reason::SavedContext.bit());
+        cap.handle_ring_event(EVENT_LIST_ENQUEUE, [pc + 4, 0, 6, 0], &mut frame, &mut src);
+        assert_eq!(flip(&mut cap, &mut frame, &mut src), (0, true, 0x11_8000, vec![(STEP_START, pc + 4)]));
+
+        // A failed call changes nothing; one never seen saved asks the GE.
+        cap.handle_ring_event(EVENT_GE_RESTORE_CONTEXT, [context, 0x8000_0021, 0, 0], &mut frame, &mut src);
+        assert!(!cap.take_state_request());
+        cap.handle_ring_event(EVENT_GE_RESTORE_CONTEXT, [context + 0x1000, 0, 0, 0], &mut frame, &mut src);
+        assert!(cap.take_state_request());
+        assert_eq!(flip(&mut cap, &mut frame, &mut src).0 & Reason::SavedContext.bit(), Reason::SavedContext.bit());
+        cap.handle_ring_event(EVENT_GE_RESTORE_CONTEXT, [context + 0x1000, 0, 0, 0], &mut frame, &mut src);
+        assert!(!cap.take_state_request(), "asked a frame ago");
+    }
+
+    #[test]
+    fn a_screen_copied_from_another_buffer_is_rendered() {
+        let (pc, fb, drawn) = (0x0880_0000u32, 0x0400_0000u32, 0x0411_0000u32);
+        let mut src = MemSource::new();
+        let mut cap = GeCapture::new();
+        let mut frame = SealedFrame::new();
+        let mut words = drawing(&[drawn], 1);
+        words.truncate(words.len() - 2);
+        words.extend([
+            cmd(op::TRANSFER_SOURCE, drawn & 0xFF_FFFF), cmd(op::TRANSFER_SOURCE_WIDTH, 0x04_0200),
+            cmd(op::TRANSFER_DESTINATION, fb & 0xFF_FFFF), cmd(op::TRANSFER_DESTINATION_WIDTH, 0x04_0200),
+            cmd(op::TRANSFER_SIZE, (271 << 10) | 479), cmd(op::TRANSFER_START, 1), cmd(op::FINISH, 0), cmd(op::END, 0),
+        ]);
+        src.write_words(pc, &words);
+        cap.handle_ring_event(EVENT_LIST_ENQUEUE, [pc, 0, 1, 0], &mut frame, &mut src);
+        assert!(cap.handle_ring_event(EVENT_FRAMEBUFFER_FLIP, [fb, 512, 3, 1], &mut frame, &mut src));
+        assert_eq!(frame.rejected, 0);
+        assert_eq!(cap.finished_targets(), (&[drawn, fb][..], 1));
     }
 
     #[test]

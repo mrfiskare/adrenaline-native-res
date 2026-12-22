@@ -54,8 +54,8 @@ impl ContextTable {
         (0..CONTEXT_SLOTS).find(|&slot| self.used[slot] && self.addresses[slot] == address)
     }
 
-    /// The PSP saved its GE state at `address`.
-    pub fn save(&mut self, address: u32, ge: &GeState) {
+    /// The PSP saved its GE state at `address`. Gives the slot it is in.
+    pub fn save(&mut self, address: u32, ge: &GeState) -> usize {
         let slot = match self.find(address) {
             Some(slot) => slot,
             None => match (0..CONTEXT_SLOTS).find(|&slot| !self.used[slot]) {
@@ -70,6 +70,12 @@ impl ContextTable {
         self.addresses[slot] = physical(address);
         self.used[slot] = true;
         self.states[slot].clone_from(ge);
+        slot
+    }
+
+    /// The slot of the state saved at `address`.
+    pub fn slot(&self, address: u32) -> Option<usize> {
+        self.find(address)
     }
 
     /// The PSP put back the state saved at `address`. False if we never

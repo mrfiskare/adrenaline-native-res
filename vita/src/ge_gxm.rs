@@ -156,6 +156,8 @@ extern "C" {
         reset_first: i32,
         sync_pc: u32,
         display_address: u32,
+        display_stride: u32,
+        display_format: u32,
         read: Read,
         write: Write,
         memory: *mut c_void,
@@ -881,6 +883,8 @@ unsafe fn worker_submit(
         reset_first as i32,
         sync_pc,
         display_address,
+        frame.display_stride,
+        frame.display_format,
         mem_read,
         mem_write,
         (&mut view as *mut FrameView).cast(),
@@ -1512,6 +1516,7 @@ unsafe extern "C" fn capture_thread(_args: u32, _argp: *mut c_void) -> i32 {
     let mut tally = FallbackTally::new();
     let mut frame_cpu_us = 0u64;
     let mut most_pages = 0usize;
+    let (mut target_logs, mut target_wait) = (0u32, 0u32);
     let mut last_run_us = crate::threads::run_us();
 
     loop {
@@ -1541,6 +1546,7 @@ unsafe extern "C" fn capture_thread(_args: u32, _argp: *mut c_void) -> i32 {
             reader.restart();
             capture.reset_session();
             tally = FallbackTally::new();
+            (target_logs, target_wait) = (0, 0);
             SUBMITS.reset();
             vram.reset();
             ring.request_ge_state();
@@ -1622,6 +1628,22 @@ unsafe extern "C" fn capture_thread(_args: u32, _argp: *mut c_void) -> i32 {
                         "WARNING: Adrenaline's display loop never asked for a picture: nothing of NativeRes can be shown"
                     ));
                 }
+            }
+            // The first frames shown from a buffer nobody drew into: which.
+            if frame.rejected & (Reason::OtherTarget.bit() | Reason::ShownLate.bit()) != 0 && target_logs < 4 && target_wait == 0 {
+                target_logs += 1;
+                target_wait = 600;
+                let (targets, transfers) = capture.finished_targets();
+                let named = &targets[..targets.len().min(8)];
+                user_log::report(format_args!(
+                    "OK: ge-gxm frame #{} shows {:08x} ({} pixels a row, format {}), drawn into {:08x?} ({} buffers, {} draws, {} transfers)",
+                    frame.frame_number, frame.display_address, frame.display_stride, frame.display_format,
+                    named, targets.len(), frame.draw_count, transfers
+                ));
+            }
+            target_wait = u32::saturating_sub(target_wait, 1);
+            if capture.take_state_request() {
+                ring.request_ge_state();
             }
             let now = sys::now_us();
             let run_now = crate::threads::run_us();
