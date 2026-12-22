@@ -147,6 +147,10 @@ pub static nativeres_plan_fixed_ge_readback: u32 = sys::pages(GE_GXM_READBACK_BY
 
 extern "C" {
     fn ge_create() -> *mut c_void;
+    /// Whole meshes, sampled at the target's own resolution (ge.h). Not exact.
+    fn ge_quick(ge: *mut c_void, quick: i32);
+    fn ge_gxm_set_quick(backend: *mut c_void, quick: i32);
+    fn ge_gxm_quick_error(backend: *const c_void) -> i32;
     fn ge_gxm_create(
         out: *mut *mut c_void,
         context: *mut gxm::Context,
@@ -274,6 +278,8 @@ impl Times {
     }
 }
 
+/// What GXM said to a quick program it could not make, 0 for none.
+static QUICK_ERROR: AtomicU32 = AtomicU32::new(0);
 /// What ge-gxm did for the frames since the last report, summed.
 static WORK: [AtomicU32; GE_WORK] = [const { AtomicU32::new(0) }; GE_WORK];
 
@@ -721,6 +727,10 @@ unsafe fn ensure_runtime(rt: &mut GeRuntime, patcher: *mut gxm::ShaderPatcher, s
         ge_gxm_set_notification(backend, notify);
     }
     ge_gxm_set_clock(backend, clock_us);
+    // The exact programs take about 100 ms for one full screen at 960x544 and
+    // repeat each PSP pixel twice inside a surface.
+    ge_quick(ge, 1);
+    ge_gxm_set_quick(backend, 1);
     rt.ge = ge;
     rt.backend = backend;
     rt.notify_slot = notify;
@@ -1078,6 +1088,7 @@ unsafe fn worker_submit(
     SUBMIT_TIMES.note(sys::now_us().wrapping_sub(started));
     let mut work: GeWork = [0; GE_WORK];
     ge_gxm_work(rt.backend, &mut work);
+    QUICK_ERROR.store(ge_gxm_quick_error(rt.backend) as u32, Ordering::Relaxed);
     for (sum, value) in WORK.iter().zip(work) {
         sum.fetch_add(value, Ordering::Relaxed);
     }
@@ -1836,6 +1847,12 @@ unsafe extern "C" fn capture_thread(_args: u32, _argp: *mut c_void) -> i32 {
                     "OK: ge-gxm work per frame: {} draws ({} loads) in {} submissions, {} scenes, {} copies, {} readbacks of {} pixels, {} waits of {} us in all, {} KB vertices, {} KB textures ({} decoded), {} buffers made room",
                     work[0], few(1), work[9], few(2), few(3), few(4), work[11], few(5), work[6], work[7] / 1024, work[8] / 1024, few(10), few(12)
                 ));
+                let quick_error = QUICK_ERROR.load(Ordering::Relaxed);
+                if quick_error != 0 {
+                    user_log::report(format_args!(
+                        "WARNING: ge-gxm a quick program could not be made ({:08x}): its draws take the slow one", quick_error
+                    ));
+                }
                 let (lost, answers, wrong) = capture.state_answers();
                 user_log::report(format_args!(
                     "OK: ge-gxm GE state: {} answers from the PSP, the last corrected {} registers{}",
