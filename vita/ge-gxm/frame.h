@@ -15,6 +15,26 @@ typedef struct {
     uint32_t stall;
 } NativeresGeStep;
 
+/* Where a submission failed. */
+enum {
+    NATIVERES_GE_AT_NOTHING = 0,
+    NATIVERES_GE_AT_BEGIN = 1,
+    NATIVERES_GE_AT_STATE_SYNC = 2,
+    NATIVERES_GE_AT_STEP = 3,
+    NATIVERES_GE_AT_END = 4,
+    NATIVERES_GE_AT_SURFACE = 5,
+};
+
+/* The last submission's failure, read before the GE state was reset:
+ * where, the step if AT_STEP, and ge_fault and ge_stage. */
+typedef struct {
+    uint32_t at;
+    uint32_t step;
+    uint32_t fault;
+    uint32_t stage;
+} NativeresGeFailure;
+const NativeresGeFailure *nativeres_ge_failure(void);
+
 /* Submits an ordered sequence of display-list start and stall-resume steps
  * for one sealed frame to ge-gxm (synchronous readback path).
  *

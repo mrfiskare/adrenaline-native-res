@@ -4,6 +4,18 @@
 
 enum { MAX_SUBMIT_STEPS = 128, MAX_RUN_ITERATIONS = 64 };
 
+static NativeresGeFailure failure;
+
+const NativeresGeFailure *nativeres_ge_failure(void) { return &failure; }
+
+/* Leaves nothing of a failed frame; notes first what the reset clears. */
+static void drop_frame(GeGxm *backend, Ge *ge) {
+    failure.fault = ge_fault(ge);
+    failure.stage = ge_stage(ge);
+    ge_gxm_forget(backend);
+    ge_reset(ge);
+}
+
 static int run_to_target(GeGxm *backend, Ge *ge, uint32_t stall,
     GeRead read, GeWrite write, void *memory, int *still_active) {
     int rc = 0;
@@ -42,12 +54,16 @@ static int run_steps(GeGxm *backend, Ge *ge, const NativeresGeStep *steps, uint3
         ge_reset(ge);
     }
     int list_active = 0;
+    failure = (NativeresGeFailure){.at = NATIVERES_GE_AT_BEGIN};
     int rc = ge_gxm_begin(backend, 2);
     if (!rc && sync_pc != 0) {
+        failure.at = NATIVERES_GE_AT_STATE_SYNC;
         rc = ge_start(ge, sync_pc);
         if (!rc) rc = run_to_target(backend, ge, 0, read, write, memory, &list_active);
     }
     for (uint32_t i = 0; !rc && i < count; ++i) {
+        failure.at = NATIVERES_GE_AT_STEP;
+        failure.step = i;
         if (steps[i].kind == NATIVERES_GE_STEP_START) {
             if (!steps[i].pc) {
                 rc = -1;
@@ -82,8 +98,12 @@ int nativeres_ge_submit(GeGxm *backend, Ge *ge, const NativeresGeStep *steps, ui
     if (!backend || !ge || !steps || !count || count > MAX_SUBMIT_STEPS || !read || !write) return -1;
     int rc = run_steps(backend, ge, steps, count, reset_first, sync_pc, read, write, memory);
     int end = ge_gxm_end(backend);
-    if (!rc) rc = end;
     if (!rc) {
+        failure.at = NATIVERES_GE_AT_END;
+        rc = end;
+    }
+    if (!rc) {
+        failure.at = NATIVERES_GE_AT_SURFACE;
         const uint32_t *result = NULL;
         uint32_t stride = 0;
         rc = ge_gxm_pixels(backend, 960, 544, &result, &stride);
@@ -93,10 +113,8 @@ int nativeres_ge_submit(GeGxm *backend, Ge *ge, const NativeresGeStep *steps, ui
             *pitch = stride;
         }
     }
-    if (rc) {
-        ge_gxm_forget(backend);
-        ge_reset(ge);
-    }
+    if (rc) drop_frame(backend, ge);
+    else failure.at = NATIVERES_GE_AT_NOTHING;
     return rc;
 }
 
@@ -114,11 +132,13 @@ int nativeres_ge_submit_present(GeGxm *backend, Ge *ge, const NativeresGeStep *s
     int rc = run_steps(backend, ge, steps, count, reset_first, sync_pc, read, write, memory);
     uint32_t fence = 0;
     if (!rc) {
+        failure.at = NATIVERES_GE_AT_END;
         rc = ge_gxm_end_async(backend, &fence);
     } else {
         (void)ge_gxm_end(backend);
     }
     if (!rc) {
+        failure.at = NATIVERES_GE_AT_SURFACE;
         const void *data = NULL;
         uint32_t w = 0, h = 0, s = 0;
         rc = ge_gxm_present_surface(backend, display_address, &data, &w, &h, &s);
@@ -131,10 +151,8 @@ int nativeres_ge_submit_present(GeGxm *backend, Ge *ge, const NativeresGeStep *s
             *fence_out = fence;
         }
     }
-    if (rc) {
-        ge_gxm_forget(backend);
-        ge_reset(ge);
-    }
+    if (rc) drop_frame(backend, ge);
+    else failure.at = NATIVERES_GE_AT_NOTHING;
     return rc;
 }
 

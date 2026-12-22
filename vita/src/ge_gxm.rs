@@ -9,6 +9,7 @@ use core::ffi::c_void;
 use core::ptr::{addr_of, addr_of_mut, null, null_mut, read_volatile, write_volatile};
 use core::sync::atomic::{AtomicBool, AtomicPtr, AtomicU32, AtomicU64, Ordering};
 
+use nativeres_core::command::op;
 use nativeres_core::event_ring::{self, Next, RawEvent, Ring, RingHeader, RingReader, RingSource};
 use nativeres_core::fallback_reasons::{FallbackTally, Reason};
 use nativeres_core::ge_capture::{
@@ -66,6 +67,19 @@ struct SubmitStep {
     pc: u32,
     stall: u32,
 }
+
+/// `NativeresGeFailure` (vita/ge-gxm/frame.h).
+#[repr(C)]
+struct GeFailure {
+    /// 1 begin, 2 state sync, 3 a step, 4 end, 5 no surface to show.
+    at: u32,
+    step: u32,
+    fault: u32,
+    stage: u32,
+}
+
+/// The GE's REGION2: the last column and row drawn in.
+const REGION_2: u8 = 0x16;
 
 const GE_GXM_READBACK_BYTES: u32 = 1024 * 544 * 4;
 const GE_ARENA_BYTES: u32 = 4 * 1024 * 1024;
@@ -132,8 +146,7 @@ extern "C" {
         width: *mut u32,
         height: *mut u32,
     ) -> i32;
-    fn ge_fault(ge: *const c_void) -> u32;
-    fn ge_stage(ge: *const c_void) -> u32;
+    fn nativeres_ge_failure() -> *const GeFailure;
     fn sceGxmUnmapFragmentUsseMemory(base: *mut c_void) -> i32;
     fn nativeres_ge_submit_present(
         backend: *mut c_void,
@@ -187,6 +200,8 @@ struct SubmitCounts {
     last_rc: AtomicU32,
     last_fault: AtomicU32,
     last_miss: AtomicU32,
+    /// `GeFailure::at`.
+    last_at: AtomicU32,
 }
 
 static SUBMITS: SubmitCounts = SubmitCounts {
@@ -197,11 +212,12 @@ static SUBMITS: SubmitCounts = SubmitCounts {
     last_rc: AtomicU32::new(0),
     last_fault: AtomicU32::new(0),
     last_miss: AtomicU32::new(0),
+    last_at: AtomicU32::new(0),
 };
 
 impl SubmitCounts {
     fn reset(&self) {
-        for count in [&self.asked, &self.drawn, &self.failed, &self.not_shown, &self.last_rc, &self.last_fault, &self.last_miss] {
+        for count in [&self.asked, &self.drawn, &self.failed, &self.not_shown, &self.last_rc, &self.last_fault, &self.last_miss, &self.last_at] {
             count.store(0, Ordering::Relaxed);
         }
     }
@@ -839,23 +855,44 @@ unsafe fn worker_submit(
         &mut fence,
     );
     if rc != 0 {
+        let failure = &*nativeres_ge_failure();
         SUBMITS.last_rc.store(rc as u32, Ordering::Relaxed);
-        SUBMITS.last_fault.store(ge_fault(rt.ge) as u32, Ordering::Relaxed);
+        SUBMITS.last_at.store(failure.at, Ordering::Relaxed);
+        SUBMITS.last_fault.store(failure.fault, Ordering::Relaxed);
         SUBMITS.last_miss.store(view.miss_addr, Ordering::Relaxed);
         if rt.error_logs < 5 {
             rt.error_logs += 1;
-            let (fault, stage) = (ge_fault(rt.ge), ge_stage(rt.ge));
             user_log::line(format_args!(
-                "ERROR: ge-gxm frame #{} rc={} fault=0x{:08x} stage={} miss=0x{:08x}+{}B(w={}) steps={} sync={}",
+                "ERROR: ge-gxm frame #{} rc={} at={} step={} fault=0x{:08x} stage={} miss=0x{:08x}+{}B(w={}) steps={} sync={}",
                 frame.frame_number,
                 rc,
-                fault,
-                stage,
+                failure.at,
+                failure.step,
+                failure.fault,
+                failure.stage,
                 view.miss_addr,
                 view.miss_bytes,
                 view.miss_write as u32,
                 frame.step_count,
                 sync_pc != 0
+            ));
+            // The buffers the frame started with, as the GE's registers:
+            // colour, width, format, depth, width, region, scissor.
+            let register = |opcode| frame.register_before(opcode).unwrap_or(u32::MAX);
+            user_log::line(format_args!(
+                "ERROR: ge-gxm frame #{} shown={:08x} first_drawn={:08x} draws={} fbp={:x} fbw={:x} psm={:x} zbp={:x} zbw={:x} region={:x} scissor={:x}-{:x}",
+                frame.frame_number,
+                display_address,
+                frame.first_draw_fb,
+                frame.draw_count,
+                register(op::FRAMEBUFFER_POINTER),
+                register(op::FRAMEBUFFER_WIDTH),
+                register(op::FRAMEBUFFER_PIXEL_FORMAT),
+                register(op::DEPTH_BUFFER_POINTER),
+                register(op::DEPTH_BUFFER_WIDTH),
+                register(REGION_2),
+                register(op::SCISSOR_1),
+                register(op::SCISSOR_2)
             ));
             user_log::save();
         }
@@ -1504,12 +1541,13 @@ unsafe extern "C" fn capture_thread(_args: u32, _argp: *mut c_void) -> i32 {
             if tally.note(frame.rejected) {
                 user_log::report(format_args!("OK: ge-gxm capture {}", tally));
                 user_log::report(format_args!(
-                    "OK: ge-gxm renderer asked={} drawn={} failed={} not_shown={} last_failure: rc={} fault=0x{:08x} miss=0x{:08x} filter={}",
+                    "OK: ge-gxm renderer asked={} drawn={} failed={} not_shown={} last_failure: rc={} at={} fault=0x{:08x} miss=0x{:08x} filter={}",
                     SUBMITS.asked.load(Ordering::Relaxed),
                     SUBMITS.drawn.load(Ordering::Relaxed),
                     SUBMITS.failed.load(Ordering::Relaxed),
                     SUBMITS.not_shown.load(Ordering::Relaxed),
                     SUBMITS.last_rc.load(Ordering::Relaxed) as i32,
+                    SUBMITS.last_at.load(Ordering::Relaxed),
                     SUBMITS.last_fault.load(Ordering::Relaxed),
                     SUBMITS.last_miss.load(Ordering::Relaxed),
                     crate::adrenaline::graphics_filtering().map_or(-1, i32::from)

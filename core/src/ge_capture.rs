@@ -357,6 +357,13 @@ impl SealedFrame {
         self.snapshot.read_range(phys, len, staging).map(|(p, _)| p)
     }
 
+    /// A register as the frame found it, for the log (None: not restored,
+    /// the renderer keeps its reset value).
+    pub fn register_before(&self, opcode: u8) -> Option<u32> {
+        let words = &self.sync_list[..(self.sync_words as usize).min(MAX_SYNC_WORDS)];
+        words.iter().find(|&&word| (word >> 24) as u8 == opcode).map(|&word| word & 0x00FF_FFFF)
+    }
+
     pub fn push_step(&mut self, step: GeStep) -> bool {
         let idx = self.step_count as usize;
         if idx >= MAX_STEPS {

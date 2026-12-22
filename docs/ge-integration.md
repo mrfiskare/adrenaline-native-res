@@ -48,13 +48,15 @@ and 7200 frames, with totals since the session started:
 
 ```text
 OK: ge-gxm capture frames=1200 accepted=1100 rejected=100: list context 90, no draws 10
-OK: ge-gxm renderer asked=1200 drawn=700 failed=0 not_shown=0 last_failure: rc=0 fault=0x00000000 miss=0x00000000 filter=1
+OK: ge-gxm renderer asked=1200 drawn=700 failed=0 not_shown=0 last_failure: rc=0 at=0 fault=0x00000000 miss=0x00000000 filter=1
 ```
 
 A frame with several reasons counts for each; the six most frequent are named
 (`core/src/fallback_reasons.rs` lists them all). `no draws` is normal for CPU-drawn pictures such as
 movies. `list waiting` means capture is stuck behind a list whose end it never saw. The renderer draws
-only the newest accepted frame, so `drawn` can stay below `accepted` without a failure.
+only the newest accepted frame, so `drawn` can stay below `accepted` without a failure. `at` says where the last failure happened: 1 begin, 2 state sync, 3 a display list,
+4 end of the scene, 5 no surface for the address shown. The first five failures also get two ERROR lines
+with the frame's buffers.
 
 `asked` counts how often Adrenaline's display loop started a scene to draw into, `filter` is the Graphics
 Filtering it uses (0 Original, 1 Bilinear, -1 settings not found). With Original the loop has no scene,
@@ -76,6 +78,9 @@ The default product still uses the upstream NativeRes reference path. The
 opt-in `GE_GXM=1` build replaces the reference capture/draw path with the live
 `ge-capture` → `ge-gxm` (`NativeResGeWork`) → `ge-present` pipeline.
 Keep the upstream reference path intact until promotion gates pass.
+
+The pin is now ge-gxm `f0034fe`: `8b51924` plus one fix. A buffer is held only as tall as the scissor
+lets it be drawn, so a game that leaves the GE region at 1024 rows no longer needs 18 MiB per buffer.
 
 The M2 optimization milestone updated `ge-gxm.lock` to
 `8b519242b07e857184a1a7b8c37dd8d99f52cd84`, adding async scene fencing

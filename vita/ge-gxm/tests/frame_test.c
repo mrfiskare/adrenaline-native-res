@@ -7,7 +7,7 @@ static struct GeGxm { int unused; } backend;
 static struct Ge { int unused; } ge;
 static int starts, ends, async_ends, resets, forgets, reads, presents, runs, result, failed_at, end_result, pixel_result;
 static int async_end_result, present_result;
-static uint32_t mock_fence;
+static uint32_t mock_fence, fault;
 static int budget_left, pause_left, dropped;
 static uint32_t expected_pcs[16];
 static uint32_t expected_stalls[16];
@@ -18,7 +18,9 @@ static const uint32_t image[1024 * 544];
 static const uint8_t *read_guest(void *p, uint32_t a, uint32_t n) { (void)p; (void)a; (void)n; return NULL; }
 static uint8_t *write_guest(void *p, uint32_t a, uint32_t n) { (void)p; (void)a; (void)n; return NULL; }
 void ge_gxm_forget(GeGxm *g) { assert(g == &backend); ++forgets; }
-void ge_reset(Ge *g) { assert(g == &ge); ++resets; }
+void ge_reset(Ge *g) { assert(g == &ge); ++resets; fault = 0; }
+uint32_t ge_fault(const Ge *g) { assert(g == &ge); return fault; }
+uint32_t ge_stage(const Ge *g) { assert(g == &ge); return fault ? 7 : 0; }
 int ge_gxm_begin(GeGxm *g, unsigned scale) { assert(g == &backend && scale == 2); return 0; }
 int ge_start(Ge *g, uint32_t pc) {
     assert(g == &ge && starts < 16 && pc == expected_pcs[starts]);
@@ -28,7 +30,7 @@ int ge_start(Ge *g, uint32_t pc) {
 int ge_gxm_run_memory(GeGxm *g, Ge *front, uint32_t stall, uint32_t budget, GeRead read, GeWrite write, void *memory) {
     assert(g == &backend && front == &ge && budget && read == read_guest && write == write_guest && memory == pcs);
     ++runs;
-    if (failed_at && starts == failed_at) return result;
+    if (failed_at && starts == failed_at) { fault = 0x08801234; return result; }
     if (budget_left > 0) { --budget_left; return 2; }
     if (pause_left > 0) { --pause_left; return 3; }
     if (stall != 0 && expected_stalls[run_index] == 0) {
@@ -181,6 +183,7 @@ int main(void) {
     assert(!nativeres_ge_submit_present(&backend, &ge, &direct, 1, 0, 0, 0x04000000,
         read_guest, write_guest, (void *)pcs, &surface, &w, &h, &s, &fence));
     assert(surface == image && w == 960 && h == 544 && s == 1024 && fence == 1);
+    assert(nativeres_ge_failure()->at == NATIVERES_GE_AT_NOTHING);
     assert(starts == 1 && async_ends == 1 && ends == 0 && presents == 1 && resets == 0 && forgets == 0);
 
     /* Direct-presentation failure ends synchronously and resets */
@@ -192,6 +195,9 @@ int main(void) {
     fence = 99;
     assert(nativeres_ge_submit_present(&backend, &ge, &direct, 1, 0, 0, 0x04000000,
         read_guest, write_guest, (void *)pcs, &surface, &w, &h, &s, &fence) == -7);
+    /* What the reset clears is kept for the log */
+    assert(nativeres_ge_failure()->at == NATIVERES_GE_AT_STEP && nativeres_ge_failure()->step == 0);
+    assert(nativeres_ge_failure()->fault == 0x08801234 && nativeres_ge_failure()->stage == 7);
     assert(!surface && !fence && ends == 1 && async_ends == 0 && presents == 0 && resets == 1 && forgets == 1);
 
     /* Direct-presentation surface lookup failure resets */
@@ -203,6 +209,7 @@ int main(void) {
     fence = 99;
     assert(nativeres_ge_submit_present(&backend, &ge, &direct, 1, 0, 0, 0x04000000,
         read_guest, write_guest, (void *)pcs, &surface, &w, &h, &s, &fence) == -25);
+    assert(nativeres_ge_failure()->at == NATIVERES_GE_AT_SURFACE && !nativeres_ge_failure()->fault);
     assert(!surface && !fence && async_ends == 1 && presents == 1 && resets == 1 && forgets == 1);
     return 0;
 }
