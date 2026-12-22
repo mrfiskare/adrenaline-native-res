@@ -79,16 +79,6 @@ static int fits(uint32_t more) {
     for (unsigned i = 0; i < DEPTHS; ++i) sum += deep[i].bytes;
     return !room || sum <= room;
 }
-static int drop_depth(const GeSurface *keep) {
-    int oldest = -1;
-    for (int i = 0; i < DEPTHS; ++i)
-        if (deep[i].bytes && !(keep && deep[i].address == keep->depth && deep[i].stride == keep->depth_stride)
-            && (oldest < 0 || deep[i].wanted < deep[oldest].wanted)) oldest = i;
-    if (oldest < 0) return 0;
-    printf("    DEPTH %x GIVEN UP for lack of room\n", deep[oldest].address);
-    deep[oldest].bytes = 0;
-    return 1;
-}
 /* As surfaces_reserve does for depth: 0 there or added, 1 no room. */
 static int add_depth(const GeSurface *s) {
     if (s->depth == GE_NO_DEPTH) return 0;
@@ -136,11 +126,26 @@ static int reserve(void *user, const GeSurface *s) {
         }
         if (b && !add_depth(s)) break;
         if (aside_bytes) { aside_bytes = 0; continue; }
-        if (!drop_depth(NULL)) { printf("    NO ROOM for %08x, %u a row, %u rows\n", s->address, s->stride, s->height); return 1; }
+        printf("    NO ROOM for %08x, %u a row, %u rows\n", s->address, s->stride, s->height);
+        return 1;
     }
     if (verbose) printf("    buffer %08x, %u a row, format %u, %u rows, depth %x\n", s->address, s->stride, s->format, s->height, s->depth);
     b->is = *s;
     return 0;
+}
+/* As surfaces_forget_depth, and gxm.c, which fills a new depth surface with 0. */
+static int forget_depth(void *user, const GeSurface *of) {
+    (void)user;
+    int oldest = -1;
+    for (int i = 0; i < DEPTHS; ++i)
+        if (deep[i].bytes && (!of || (deep[i].address == of->depth && deep[i].stride == of->depth_stride))
+            && (oldest < 0 || deep[i].wanted < deep[oldest].wanted)) oldest = i;
+    if (oldest < 0) return 0;
+    printf("    DEPTH %x GIVEN UP for lack of room\n", deep[oldest].address);
+    GeSurface gone = {.depth = deep[oldest].address};
+    memset(depth_behind(&gone), 0, SIDE*SIDE*sizeof(float));
+    deep[oldest].bytes = 0;
+    return 1;
 }
 static int store(void *user, const GeSurface *s, uint32_t row, uint32_t rows, const uint32_t **pixels, uint32_t *pitch) {
     (void)user;
@@ -168,7 +173,7 @@ static int aside(void *user, const GeSurface *s) {
     ++count.asides;
     if (aside_bytes && aside_of.stride == s->stride && aside_of.height >= s->height) return 0;
     aside_bytes = 0;
-    while (!fits(color_bytes(s))) if (!drop_depth(s)) { printf("    NO ROOM for a copy of %08x\n", s->address); return 1; }
+    if (!fits(color_bytes(s))) { printf("    NO ROOM for a copy of %08x\n", s->address); return 1; }
     aside_of = *s;
     aside_bytes = color_bytes(s);
     return 0;
@@ -271,6 +276,14 @@ static int texel_at(float at, int size, int clamped) {
     if (clamped) return i < 0 ? 0 : i >= size ? size-1 : i;
     return (i%size + size)%size;
 }
+/* Depth from guest memory, for the pixels the triangle covers. */
+static int load_depth(const GeRaster *r, const GeVertex *v, const float w[3], float *depth) {
+    float u = 0, t = 0;
+    for (int i = 0; i < 3; ++i) { u += w[i]*v[i].u; t += w[i]*v[i].v; }
+    int x = texel_at(u*r->texture_width, r->texture_width, 1), y = texel_at(t*r->texture_height, r->texture_height, 1);
+    *depth = (((const uint32_t *)r->texture)[y*r->texture_width + x] & 0xffff)/65536.0f;
+    return 1;
+}
 static int shade(const GeRaster *r, const Buffer *from, const GeVertex *v, const float w[3], float *depth, uint32_t *pixel, uint8_t *fresh) {
     float z = 0, q = 0, tu = 0, tv = 0, color[4] = {0}, out[4], drawn[4];
     for (int i = 0; i < 3; ++i) {
@@ -307,6 +320,7 @@ static int shade(const GeRaster *r, const Buffer *from, const GeVertex *v, const
     uint32_t value = 0;
     /* pixel[7] is the write mask, in the program that has one. */
     for (int k = 0; k < 4; ++k) value |= (uint32_t)(clamp(r->shader == 3 && r->pixel[7][k] >= 255 ? drawn[k] : out[k]) + 0.5f) << 8*k;
+    if (r->clear && !r->color_write) value = *pixel;
     *pixel = value;
     if (r->primitive && (r->clear ? r->color_write : !r->blend) && !(r->shader == 3 && r->pixel[7][0] + r->pixel[7][1] + r->pixel[7][2] > 0)) *fresh = 1;
     return 1;
@@ -341,7 +355,6 @@ static int draw(void *user, const GeVertex *v, uint32_t vertices, const GeRaster
     }
     if (r->primitive && !to->first) to->first = count.primitives;
     if (r->clear && r->color_write && !to->cleared) to->cleared = count.primitives;
-    if (r->shader == 4) return 0;
     float *depth = depth_behind(&r->target);
     struct Cost *kind = costs ? counted(v, vertices, r) : NULL;
     unsigned pixels = 0;
@@ -356,7 +369,7 @@ static int draw(void *user, const GeVertex *v, uint32_t vertices, const GeRaster
             w[0] = ((v[1].x - at[0])*(v[2].y - at[1]) - (v[1].y - at[1])*(v[2].x - at[0]))/area;
             w[1] = ((v[2].x - at[0])*(v[0].y - at[1]) - (v[2].y - at[1])*(v[0].x - at[0]))/area;
             w[2] = 1 - w[0] - w[1];
-            if (w[0] >= 0 && w[1] >= 0 && w[2] >= 0) pixels += shade(r, from, v, w, depth + y*SIDE + x, to->pixels + y*r->target.stride + x, to->fresh + y*r->target.stride + x);
+            if (w[0] >= 0 && w[1] >= 0 && w[2] >= 0) pixels += r->shader == 4 ? load_depth(r, v, w, depth + y*SIDE + x) : shade(r, from, v, w, depth + y*SIDE + x, to->pixels + y*r->target.stride + x, to->fresh + y*r->target.stride + x);
         }
     }
     if (kind) kind->pixels += pixels;
@@ -404,7 +417,7 @@ static uint32_t words(FILE *f, uint32_t *out) {
     return n;
 }
 static void replay(Ge *ge, const char *path, const char *directory, unsigned number) {
-    static const GeBuffers calls = {.reserve = reserve, .store = store, .forget = forget, .depth = store_depth, .aside = aside};
+    static const GeBuffers calls = {.reserve = reserve, .store = store, .forget = forget, .depth = store_depth, .aside = aside, .forget_depth = forget_depth};
     uint32_t steps[MAX_STEPS+1][3] = {{START, SYNC_LIST, 0}};
     FILE *f = fopen(path, "rb");
     if (!f) { perror(path); exit(2); }
