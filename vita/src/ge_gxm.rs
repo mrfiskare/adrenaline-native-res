@@ -61,6 +61,9 @@ struct GeGxmMemory {
     readback: *mut c_void,
     textures: *mut c_void,
     texture_bytes: u32,
+    /// The context's ring buffers, 0 for GXM's default sizes.
+    fragment_ring: u32,
+    vdm_ring: u32,
 }
 
 #[repr(C)]
@@ -648,6 +651,8 @@ unsafe fn ensure_runtime(rt: &mut GeRuntime, patcher: *mut gxm::ShaderPatcher, s
     if textures.is_null() {
         texture_bytes = 0;
     }
+    // Adrenaline's own context is taken to have GXM's default rings.
+    let (fragment_ring, vdm_ring) = if shared_ctx.is_null() { (GE_FRAGMENT_RING_BYTES, GE_VDM_RING_BYTES) } else { (0, 0) };
     let mem = GeGxmMemory {
         arena,
         arena_bytes: GE_ARENA_BYTES,
@@ -656,6 +661,8 @@ unsafe fn ensure_runtime(rt: &mut GeRuntime, patcher: *mut gxm::ShaderPatcher, s
         readback,
         textures,
         texture_bytes,
+        fragment_ring,
+        vdm_ring,
     };
     let mut backend: *mut c_void = null_mut();
     let rc = ge_gxm_create(&mut backend, ctx, patcher, &mem);
