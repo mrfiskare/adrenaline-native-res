@@ -19,7 +19,7 @@ enum {
     /* core/src/ge_capture.rs */
     SYNC_LIST = 0x0bffe000, SYNC_CLUT = 0x0bfff000, SYNC_WORDS = 512, MAX_STEPS = 512,
     START = 1, SAVE = 3, RESTORE = 4, MEMORY = 5, MAX_PAGES = 4096,
-    BUFFERS = 32, SIDE = 1024,
+    BUFFERS = 32, SIDE = 1024, DEPTHS = 16, READBACK = SIDE*544*4,
 };
 /* Pages that hold from a later version of memory on: their address and that. */
 static struct { uint32_t at; uint8_t bytes[PAGE]; } *later;
@@ -27,8 +27,7 @@ static uint8_t *ram, *held, vram[VRAM_BYTES];
 static uint32_t sync_list[SYNC_WORDS], sync_clut[SYNC_WORDS], sync_words, clut_words, missing;
 static int verbose;
 
-static const uint8_t *read_guest(void *user, uint32_t address, uint32_t bytes) {
-    (void)user;
+static const uint8_t *guest(uint32_t address, uint32_t bytes) {
     uint32_t at = address & (VRAM_BYTES-1);
     if (address >= VRAM && address < VRAM + 4*VRAM_BYTES) return at + bytes <= VRAM_BYTES ? vram + at : NULL;
     if (address >= SYNC_LIST && address + bytes <= SYNC_LIST + sync_words*4) return (uint8_t *)sync_list + (address - SYNC_LIST);
@@ -39,6 +38,19 @@ static const uint8_t *read_guest(void *user, uint32_t address, uint32_t bytes) {
         if (!held[page]) { missing = address; return NULL; }
     return ram + at;
 }
+/* As on a console, where what is read together lies in one place until the next
+ * read: anything ge-gxm keeps using past that shows. */
+static const uint8_t *read_guest(void *user, uint32_t address, uint32_t bytes) {
+    static uint8_t *passing;
+    static uint32_t before;
+    (void)user;
+    const uint8_t *from = guest(address, bytes);
+    if (!from || address < RAM || address%PAGE + bytes <= PAGE) return from;
+    if (!passing && !(passing = malloc(RAM_BYTES))) return NULL;
+    memset(passing, 0xee, before);
+    before = bytes;
+    return memcpy(passing, from, bytes);
+}
 static uint8_t *write_guest(void *user, uint32_t address, uint32_t bytes) {
     (void)user;
     uint32_t at = address & (VRAM_BYTES-1);
@@ -48,7 +60,50 @@ static uint8_t *write_guest(void *user, uint32_t address, uint32_t bytes) {
 typedef struct { GeSurface is; uint32_t *pixels; } Buffer;
 static Buffer buffers[BUFFERS];
 static struct { uint32_t address; float *values; } depths[BUFFERS];
-static struct { unsigned draws, loads, stores, primitives; } count;
+static struct { unsigned draws, loads, stores, depths, primitives, asides; } count;
+/* The memory ge-gxm's surfaces.c has for buffers, in bytes, and what is in it at
+ * twice the PSP's resolution: `room` 0 stands for more than enough. */
+static uint32_t room, clock_now;
+static struct { uint32_t address, stride, bytes, wanted; } deep[DEPTHS];
+static GeSurface aside_of;
+static uint32_t aside_bytes;
+static uint32_t color_bytes(const GeSurface *s) { return (s->stride*s->height*16 + 4095) & ~4095u; }
+static uint32_t depth_bytes(const GeSurface *s) {
+    uint32_t width = s->stride > s->depth_stride ? s->stride : s->depth_stride, height = s->height > 272 || s->stride < 480 ? s->height : 272;
+    return (((2*width + 31) & ~31u)*((2*height + 31) & ~31u)*5 + 4095) & ~4095u;
+}
+static int fits(uint32_t more) {
+    uint32_t sum = more + aside_bytes;
+    for (unsigned i = 0; i < BUFFERS; ++i) if (buffers[i].pixels) sum += color_bytes(&buffers[i].is);
+    for (unsigned i = 0; i < DEPTHS; ++i) sum += deep[i].bytes;
+    return !room || sum <= room;
+}
+static int drop_depth(const GeSurface *keep) {
+    int oldest = -1;
+    for (int i = 0; i < DEPTHS; ++i)
+        if (deep[i].bytes && !(keep && deep[i].address == keep->depth && deep[i].stride == keep->depth_stride)
+            && (oldest < 0 || deep[i].wanted < deep[oldest].wanted)) oldest = i;
+    if (oldest < 0) return 0;
+    printf("    DEPTH %x GIVEN UP for lack of room\n", deep[oldest].address);
+    deep[oldest].bytes = 0;
+    return 1;
+}
+/* As surfaces_reserve does for depth: 0 there or added, 1 no room. */
+static int add_depth(const GeSurface *s) {
+    if (s->depth == GE_NO_DEPTH) return 0;
+    int empty = -1;
+    for (int i = 0; i < DEPTHS; ++i) {
+        if (deep[i].bytes && deep[i].address == s->depth && deep[i].stride == s->depth_stride) {
+            if (deep[i].bytes >= depth_bytes(s)) { deep[i].wanted = ++clock_now; return 0; }
+            deep[i].bytes = 0;
+        }
+        if (!deep[i].bytes && empty < 0) empty = i;
+    }
+    if (empty < 0 || !fits(depth_bytes(s))) return 1;
+    deep[empty].address = s->depth; deep[empty].stride = s->depth_stride; deep[empty].bytes = depth_bytes(s);
+    deep[empty].wanted = ++clock_now;
+    return 0;
+}
 
 static Buffer *find(const GeSurface *s) {
     for (unsigned i = 0; i < BUFFERS; ++i) {
@@ -70,11 +125,16 @@ static float *depth_behind(const GeSurface *s) {
 static int reserve(void *user, const GeSurface *s) {
     (void)user;
     Buffer *b = find(s);
-    for (unsigned i = 0; i < BUFFERS && !b; ++i) if (!buffers[i].pixels) {
-        b = &buffers[i];
-        b->pixels = calloc(SIDE*SIDE, 4);
+    for (;;) {
+        for (unsigned i = 0; i < BUFFERS && !b && fits(color_bytes(s)); ++i) if (!buffers[i].pixels) {
+            b = &buffers[i];
+            b->pixels = calloc(SIDE*SIDE, 4);
+            b->is = *s;
+        }
+        if (b && !add_depth(s)) break;
+        if (aside_bytes) { aside_bytes = 0; continue; }
+        if (!drop_depth(NULL)) { printf("    NO ROOM for %08x, %u a row, %u rows\n", s->address, s->stride, s->height); return 1; }
     }
-    if (!b) return 1;
     if (verbose) printf("    buffer %08x, %u a row, format %u, %u rows, depth %x\n", s->address, s->stride, s->format, s->height, s->depth);
     b->is = *s;
     return 0;
@@ -87,6 +147,27 @@ static int store(void *user, const GeSurface *s, uint32_t row, uint32_t rows, co
     printf("    WRITTEN BACK %08x, rows %u to %u\n", s->address, row, row + rows);
     *pixels = b->pixels + row*s->stride;
     *pitch = s->stride;
+    return 0;
+}
+static int store_depth(void *user, const GeSurface *s, uint32_t rows, const uint32_t **values, uint32_t *pitch) {
+    static uint32_t out[SIDE*SIDE];
+    (void)user;
+    ++count.depths;
+    printf("    DEPTH WRITTEN BACK %x, %u rows\n", s->depth, rows);
+    const float *from = depth_behind(s);
+    for (uint32_t i = 0; i < SIDE*rows && i < SIDE*SIDE; ++i) out[i] = (uint32_t)(from[i]*65536);
+    *values = out;
+    *pitch = SIDE;
+    return rows < SIDE ? rows : SIDE;
+}
+static int aside(void *user, const GeSurface *s) {
+    (void)user;
+    ++count.asides;
+    if (aside_bytes && aside_of.stride == s->stride && aside_of.height >= s->height) return 0;
+    aside_bytes = 0;
+    while (!fits(color_bytes(s))) if (!drop_depth(s)) { printf("    NO ROOM for a copy of %08x\n", s->address); return 1; }
+    aside_of = *s;
+    aside_bytes = color_bytes(s);
     return 0;
 }
 static void forget(void *user, const GeSurface *s) {
@@ -233,7 +314,7 @@ static uint32_t words(FILE *f, uint32_t *out) {
     return n;
 }
 static void replay(Ge *ge, const char *path, const char *directory, unsigned number) {
-    static const GeBuffers calls = {.reserve = reserve, .store = store, .forget = forget};
+    static const GeBuffers calls = {.reserve = reserve, .store = store, .forget = forget, .depth = store_depth, .aside = aside};
     uint32_t steps[MAX_STEPS+1][3] = {{START, SYNC_LIST, 0}};
     FILE *f = fopen(path, "rb");
     if (!f) { perror(path); exit(2); }
@@ -281,7 +362,8 @@ static void replay(Ge *ge, const char *path, const char *directory, unsigned num
     }
     if (rc < 0) printf("  FAILED: rc %d, fault %08x, stage %u, not captured %08x\n", rc, ge_fault(ge), ge_stage(ge), missing);
     if (open) (void)ge_run(ge, 0, 1, read_guest, draw, NULL);
-    printf("  %u primitives, %u draws (%u from memory), written back %u times\n", count.primitives, count.draws, count.loads, count.stores);
+    printf("  %u primitives, %u draws (%u from memory), written back %u times, depth %u times, %u into their own source\n",
+        count.primitives, count.draws, count.loads, count.stores, count.depths, count.asides);
     if (rc >= 0 && shown) {
         printf("  shown:\n");
         rc = ge_show(ge, shown, 512, 3, read_guest, write_guest, &calls, draw, NULL);
@@ -296,13 +378,16 @@ static void replay(Ge *ge, const char *path, const char *directory, unsigned num
 
 int main(int argc, char **argv) {
     const char *directory = NULL;
+    uint32_t mib = 16;
     int at = 1;
     for (; at < argc && argv[at][0] == '-'; ++at) {
         if (!strcmp(argv[at], "-v")) verbose = 1;
         else if (!strcmp(argv[at], "-p") && at + 1 < argc) directory = argv[++at];
+        else if (!strcmp(argv[at], "-m") && at + 1 < argc) mib = strtoul(argv[++at], NULL, 10);
         else at = argc;
     }
-    if (at >= argc) { fprintf(stderr, "usage: frame_replay [-v] [-p DIR] FRAME.bin...\n"); return 2; }
+    room = mib > 2 ? (mib << 20) - READBACK : 0;
+    if (at >= argc) { fprintf(stderr, "usage: frame_replay [-v] [-p DIR] [-m MIB] FRAME.bin...\n"); return 2; }
     ram = calloc(1, RAM_BYTES);
     held = calloc(1, RAM_BYTES/PAGE);
     later = calloc(MAX_PAGES, sizeof *later);

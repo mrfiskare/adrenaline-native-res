@@ -21,8 +21,12 @@ use crate::{render_log, sys};
 
 const PATH: &[u8] = b"ux0:data/nativeres/log.txt\0";
 /// Room for the ~12 lines of a start, a ge-gxm build's frame digests and its
-/// few reports during a game (`report`; lines that don't fit are dropped).
+/// reports during a game (`report`; lines that don't fit are dropped): a
+/// session's sixteen take up to 2 KiB each, and a recorder build adds its own.
+#[cfg(not(feature = "ge-gxm"))]
 const BYTES: usize = 16 * 1024;
+#[cfg(feature = "ge-gxm")]
+const BYTES: usize = 64 * 1024;
 
 struct Buffer(core::cell::UnsafeCell<[u8; BYTES]>);
 
