@@ -38,9 +38,9 @@ static uint8_t *write_mem(void *user, uint32_t addr, uint32_t bytes) {
     return ram + (addr - RAM_BASE);
 }
 
-static int on_draw(void *user, const GeVertex *v, uint32_t count, const GeRaster *r) {
+static int on_draw(void *user, const GeVertex *v, uint32_t count, const uint16_t *indices, uint32_t index_count, const GeRaster *r) {
     (void)user;
-    (void)v;
+    (void)v; (void)indices; (void)index_count;
     ++draw_calls;
     total_vertices += count;
     memcpy(last_scissor, r->scissor, sizeof(last_scissor));

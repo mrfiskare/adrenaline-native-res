@@ -46,8 +46,9 @@ static const uint8_t *read_nothing(void *memory, uint32_t address, uint32_t byte
     return NULL;
 }
 
-static int draw_nothing(void *memory, const GeVertex *vertices, uint32_t count, const GeRaster *raster) {
-    (void)memory; (void)vertices; (void)count; (void)raster;
+static int draw_nothing(void *memory, const GeVertex *vertices, uint32_t count,
+    const uint16_t *indices, uint32_t index_count, const GeRaster *raster) {
+    (void)memory; (void)vertices; (void)count; (void)indices; (void)index_count; (void)raster;
     return 0;
 }
 

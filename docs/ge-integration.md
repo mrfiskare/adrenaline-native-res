@@ -52,6 +52,7 @@ OK: ge-gxm capture frames=1200 accepted=1100 rejected=100: list waiting 90, no d
 OK: ge-gxm renderer asked=1200 drawn=700 failed=0 not_shown=0 last_failure: rc=0 at=0 fault=0x00000000 miss=0x00000000 filter=1
 OK: ge-gxm times since the last report, average/longest us: submit 9000/21000 (560), GPU wait 2000/9000 (300), capture 3000/8000, most pages 700
 OK: ge-gxm work per frame: 900 draws (12.0 loads) in 300 submissions, 9.0 scenes, 0.0 copies, 0.0 readbacks (0.0 of depth) of 0 pixels, 0.0 waits of 0 us in all, 200 KB vertices, 900 KB textures (3.5 decoded), 0.0 buffers made room
+OK: ge-gxm submit per frame: 9000 us in the backend's draws, waits included; its thread ran 41000 us
 OK: ge-gxm GE state: 3 answers from the PSP, the last corrected 0 registers
 OK: ge-gxm read what the capture lacked 2 times, 150 KB in all, last at 0893f100
 OK: ge-gxm memory rewritten between draws in 40 frames: 900 times, 0 changes left out
@@ -66,7 +67,7 @@ others for 3 frames makes the capture ask for that state. The renderer draws
 only the newest accepted frame, so `drawn` can stay below `accepted` without a failure. `at` says where the last failure happened: 1 begin, 2 state sync, 3 a display list,
 4 end of the scene, 5 no surface for the address shown, 6 bringing that surface up to date. The first five failures, and later ones of
 another kind, also get two ERROR lines with the frame's buffers. `submit` is ge-gxm's CPU work for a
-frame, which the display loop waits for; a snapshot holds 4096 pages of 1 KiB. The last line splits
+frame, which the display loop waits for; a snapshot holds 4096 pages of 1 KiB. `work per frame` splits
 `submit` up: `loads` bring pixels in from PSP memory, `copies` are for draws that sample the buffer they
 draw into, and each `readback` makes ge-gxm wait for the GPU. Buffers that `made room` went back to PSP
 memory because the memory for them was full. When ge-gxm asks for PSP RAM the capture
@@ -119,12 +120,13 @@ opt-in `GE_GXM=1` build replaces the reference capture/draw path with the live
 `ge-capture` → `ge-gxm` (`NativeResGeWork`) → `ge-present` pipeline.
 Keep the upstream reference path intact until promotion gates pass.
 
-The pin is now ge-gxm `8ae09a7`. Since `8b51924` it holds a buffer only as tall as it can be drawn, keeps
+The pin is now ge-gxm `d71583c`. Since `8b51924` it holds a buffer only as tall as it can be drawn, keeps
 decoded textures from frame to frame, keeps a scene within GXM's rings, binds kept textures again after a
 readback, makes room for the copy that a draw into its own buffer takes, reads buffers back
 faster, and keeps a draw's vertices when its texture is read into the same staging memory.
 A buffer that memory needs a part of is written back whole, not strip by strip, and depth that makes room for
-another buffer is written back too, because the next frame may test against it.
+another buffer is written back too, because the next frame may test against it. In quick mode it transforms a
+mesh's vertices four at a time and hands each one to GXM once, with indices.
 
 This fork draws with its quick mode (`ge_quick`, `ge_gxm_set_quick`): whole meshes, sampled and blended by the
 GPU at the target's own resolution. It is several times faster and shows native detail inside surfaces, but

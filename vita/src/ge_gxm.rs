@@ -76,9 +76,9 @@ struct SubmitStep {
 /// `GeGxmWork` (ge_gxm.h): draws, loads, scenes, copies, readbacks, waits,
 /// microseconds waited, bytes of vertices and of textures, draws sent to the
 /// GPU, textures decoded to be kept, pixels read back, buffers that made room,
-/// readbacks of depth.
+/// readbacks of depth, microseconds in the backend's draws (with their waits).
 type GeWork = [u32; GE_WORK];
-const GE_WORK: usize = 14;
+const GE_WORK: usize = 15;
 
 /// `NativeresGeFailure` (vita/ge-gxm/frame.h).
 #[repr(C)]
@@ -290,6 +290,10 @@ unsafe extern "C" fn clock_us() -> u32 {
 
 /// ge-gxm's work for a frame (the display thread waits for it).
 static SUBMIT_TIMES: Times = Times::new();
+/// How long the thread that does it has run since it started, in microseconds:
+/// what is missing to `SUBMIT_TIMES` it spent waiting, or another thread had
+/// its core.
+static SUBMIT_RUN: AtomicU32 = AtomicU32::new(0);
 /// The display thread's waits for the GPU.
 static GPU_WAITS: Times = Times::new();
 /// The capture thread's work for a frame.
@@ -1066,6 +1070,8 @@ unsafe fn worker_submit(
         miss_write: false,
     };
     let (mut surface, mut width, mut height, mut stride, mut fence) = (null(), 0u32, 0u32, 0u32, 0u32);
+    // It moves on only when the thread stops, which it does after each frame.
+    SUBMIT_RUN.store(crate::threads::run_us() as u32, Ordering::Relaxed);
     let started = sys::now_us();
     let rc = nativeres_ge_submit_present(
         rt.backend,
@@ -1716,6 +1722,7 @@ unsafe extern "C" fn capture_thread(_args: u32, _argp: *mut c_void) -> i32 {
     let mut tally = FallbackTally::new();
     let mut frame_cpu_us = 0u64;
     let mut most_pages = 0usize;
+    let mut run_before = 0;
     let mut memory_changes = [0u32; 3];
     let (mut target_logs, mut target_wait) = (0u32, 0u32);
     let mut last_run_us = crate::threads::run_us();
@@ -1845,6 +1852,8 @@ unsafe extern "C" fn capture_thread(_args: u32, _argp: *mut c_void) -> i32 {
                         LIVE_READS.last.load(Ordering::Relaxed)
                     ));
                 }
+                let run = SUBMIT_RUN.load(Ordering::Relaxed);
+                let ran = run.wrapping_sub(core::mem::replace(&mut run_before, run));
                 let sums = WORK.each_ref().map(|sum| sum.swap(0, Ordering::Relaxed));
                 let work = sums.map(|sum| sum / submits.max(1));
                 // What happens in some frames only needs its tenths.
@@ -1852,6 +1861,11 @@ unsafe extern "C" fn capture_thread(_args: u32, _argp: *mut c_void) -> i32 {
                 user_log::report(format_args!(
                     "OK: ge-gxm work per frame: {} draws ({} loads) in {} submissions, {} scenes, {} copies, {} readbacks ({} of depth) of {} pixels, {} waits of {} us in all, {} KB vertices, {} KB textures ({} decoded), {} buffers made room",
                     work[0], few(1), work[9], few(2), few(3), few(4), few(13), work[11], few(5), work[6], work[7] / 1024, work[8] / 1024, few(10), few(12)
+                ));
+                // The rest of a submit is the front end's: mostly vertices.
+                user_log::report(format_args!(
+                    "OK: ge-gxm submit per frame: {} us in the backend's draws, waits included; its thread ran {} us",
+                    work[14], ran / submits.max(1)
                 ));
                 let quick_error = QUICK_ERROR.load(Ordering::Relaxed);
                 if quick_error != 0 {

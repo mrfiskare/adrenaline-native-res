@@ -111,7 +111,7 @@ fn stamp(line: &mut TextBuffer) {
     }
 }
 
-/// Keeps one line (at most 255 bytes) for the file, stamped with the date
+/// Keeps one line (at most 511 bytes; the rest is cut) for the file, stamped with the date
 /// and time, and puts it into the renderer's log too. Never touches the
 /// file (`save` does).
 pub fn line(text: fmt::Arguments) {
@@ -126,13 +126,14 @@ pub fn report(text: fmt::Arguments) {
 }
 
 fn keep(text: fmt::Arguments, after_finish: bool) {
-    let mut bytes = [0u8; 256];
-    let mut line = TextBuffer::new(&mut bytes);
+    let mut bytes = [0u8; 512];
+    // The last byte is the line's end, however long the text is.
+    let mut line = TextBuffer::new(&mut bytes[..511]);
     stamp(&mut line);
     // Writing to a TextBuffer can't fail.
     let _ = line.write_fmt(text);
-    let _ = line.write_str("\n");
-    let length = line.len();
+    let length = line.len() + 1;
+    bytes[length - 1] = b'\n';
     let text = &bytes[..length];
     render_log::write(text);
     if FINISHED.load(Ordering::Acquire) && !after_finish {

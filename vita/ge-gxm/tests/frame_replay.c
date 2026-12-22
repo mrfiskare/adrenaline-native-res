@@ -264,6 +264,25 @@ static void print_costs(void) {
 
 static float clamp(float v) { return v < 0 ? 0 : v > 255 ? 255 : v; }
 static int channel(uint32_t v, int i) { return v >> 8*i & 255; }
+/* A stencil operation on the value a pixel has: keep, zero, replace, invert,
+ * one more or one less. */
+static float stencil_after(int operation, float kept, float reference, float step) {
+    switch (operation) {
+        case 1: return 0;
+        case 2: return reference;
+        case 3: return 255 - kept;
+        case 4: return fminf(255, kept + step);
+        case 5: return fmaxf(0, kept - step);
+        default: return kept;
+    }
+}
+/* Whether a pixel whose centre is on the edge from `a` to `b` is the
+ * triangle's: of two that share an edge, one has it. */
+static int has_edge(const GeVertex *a, const GeVertex *b, float area) {
+    float x = b->x - a->x, y = b->y - a->y;
+    if (area < 0) { x = -x; y = -y; }
+    return y < 0 || (y == 0 && x > 0);
+}
 /* A factor of the GE's blending: 0 and 1 take the other colour. */
 static float factor(unsigned kind, float other, float source, float drawn, float fixed) {
     source /= 255; drawn /= 255;
@@ -297,7 +316,10 @@ static int shade(const GeRaster *r, const Buffer *from, const GeVertex *v, const
     if (r->texture || from) {
         /* Of a texture with smaller levels below it, the first. */
         int width = r->texture_width, height = r->texture_levels > 1 ? 1 << ((int)r->pixel[29][0] >> 4 & 15) : (int)r->texture_height;
-        int x = texel_at(tu/q*width, width, r->texture_wrap & 1), y = texel_at(tv/q*height, height, r->texture_wrap >> 8 & 1);
+        /* Of a buffer, the part of the declared texture that it holds. */
+        int held = from && r->pixel[23][2] <= 0;
+        int x = held ? texel_at(tu/q*width*r->pixel[23][0], width, 1) : texel_at(tu/q*width, width, r->texture_wrap & 1);
+        int y = held ? texel_at(tv/q*height*r->pixel[23][1], height, 1) : texel_at(tv/q*height, height, r->texture_wrap >> 8 & 1);
         uint32_t texel = from ? from->pixels[(y + r->source_row)*r->source.stride + x + r->source_column] : ((const uint32_t *)r->texture)[y*width + x];
         int how = r->texture_func & 7, alpha = texel >> 24;
         for (int k = 0; k < 3; ++k) {
@@ -308,6 +330,25 @@ static int shade(const GeRaster *r, const Buffer *from, const GeVertex *v, const
         if (r->texture_func >> 8 & 1) color[3] = how == 3 ? alpha : color[3]*alpha/255;
     }
     for (int k = 0; k < 4; ++k) { drawn[k] = channel(*pixel, k); out[k] = color[k]; }
+    /* The tests, and the stencil that is the buffer's alpha, as pixel_f.cg
+     * has them. 565 keeps no alpha. */
+    const float (*p)[4] = r->pixel;
+    float kept = r->shader == 3 && r->target.format == 0 ? 0 : drawn[3];
+    if (r->shader == 3) {
+        float a = (int)color[3] & (int)p[13][3];
+        if ((a - p[13][0])*(p[13][1] - a)*p[13][2] < 0) return 0;
+        if (p[16][3]) {
+            int same = 1;
+            for (int k = 0; k < 3; ++k) same &= ((int)color[k] & (int)p[17][k]) == (int)p[16][k];
+            if (p[16][3] == 1 || (p[16][3] == 3 && !same) || (p[16][3] == 4 && same)) return 0;
+        }
+        float t = (int)kept & (int)p[14][3];
+        if ((t - p[14][0])*(p[14][1] - t)*p[14][2] < -.01f) {
+            uint32_t mask = (uint32_t)p[18][2], to = (uint32_t)stencil_after((int)p[18][0], kept, p[18][1], p[18][3]);
+            if (p[18][0] != 0) *pixel = (*pixel & 0xffffff) | ((to & ~mask) | ((uint32_t)drawn[3] & mask)) << 24;
+            return 0;
+        }
+    }
     if (r->blend && !r->clear) for (int k = 0; k < 3; ++k) {
         float a = color[k]*factor(r->equation & 15, drawn[k], color[3], drawn[3], channel(r->fixed_a, k));
         float b = drawn[k]*factor(r->equation >> 4 & 15, color[k], color[3], drawn[3], channel(r->fixed_b, k));
@@ -317,6 +358,10 @@ static int shade(const GeRaster *r, const Buffer *from, const GeVertex *v, const
         out[k] = clamp(mixed[(r->equation >> 8 & 7) % 6]);
     }
     if (r->depth_write) *depth = z;
+    if (r->shader == 3) {
+        if (p[15][0] >= 0) out[3] = stencil_after((int)p[15][0], kept, p[15][1], p[15][2]);
+        if (r->target.format == 0 && p[24][1] > 0) out[3] = 255;
+    } else if (r->shader != 4 && r->primitive && !r->clear && r->stencil[1][1] > 0 && r->write[3] > 0) out[3] = r->stencil[1][0];
     uint32_t value = 0;
     /* pixel[7] is the write mask, in the program that has one. */
     for (int k = 0; k < 4; ++k) value |= (uint32_t)(clamp(r->shader == 3 && r->pixel[7][k] >= 255 ? drawn[k] : out[k]) + 0.5f) << 8*k;
@@ -325,7 +370,7 @@ static int shade(const GeRaster *r, const Buffer *from, const GeVertex *v, const
     if (r->primitive && (r->clear ? r->color_write : !r->blend) && !(r->shader == 3 && r->pixel[7][0] + r->pixel[7][1] + r->pixel[7][2] > 0)) *fresh = 1;
     return 1;
 }
-static int draw(void *user, const GeVertex *v, uint32_t vertices, const GeRaster *r) {
+static int draw(void *user, const GeVertex *v, uint32_t vertices, const uint16_t *order, uint32_t ordered, const GeRaster *r) {
     (void)user;
     static uint32_t primitive;
     Buffer *to = find(&r->target), *from = r->source.address ? find(&r->source) : NULL;
@@ -358,7 +403,10 @@ static int draw(void *user, const GeVertex *v, uint32_t vertices, const GeRaster
     float *depth = depth_behind(&r->target);
     struct Cost *kind = costs ? counted(v, vertices, r) : NULL;
     unsigned pixels = 0;
-    for (; vertices >= 3; vertices -= 3, v += 3) {
+    const GeVertex *all = v;
+    for (uint32_t t = 0; t + 3 <= (order ? ordered : vertices); t += 3) {
+        const GeVertex corners[3] = {all[order ? order[t] : t], all[order ? order[t+1] : t+1], all[order ? order[t+2] : t+2]};
+        v = corners;
         float area = (v[1].x - v[0].x)*(v[2].y - v[0].y) - (v[1].y - v[0].y)*(v[2].x - v[0].x);
         if (area == 0) continue;
         int left = fmaxf(r->scissor[0], floorf(fminf(v[0].x, fminf(v[1].x, v[2].x)))), right = fminf(r->scissor[2], ceilf(fmaxf(v[0].x, fmaxf(v[1].x, v[2].x))));
@@ -369,6 +417,7 @@ static int draw(void *user, const GeVertex *v, uint32_t vertices, const GeRaster
             w[0] = ((v[1].x - at[0])*(v[2].y - at[1]) - (v[1].y - at[1])*(v[2].x - at[0]))/area;
             w[1] = ((v[2].x - at[0])*(v[0].y - at[1]) - (v[2].y - at[1])*(v[0].x - at[0]))/area;
             w[2] = 1 - w[0] - w[1];
+            if ((w[0] == 0 && !has_edge(&v[1], &v[2], area)) || (w[1] == 0 && !has_edge(&v[2], &v[0], area)) || (w[2] == 0 && !has_edge(&v[0], &v[1], area))) continue;
             if (w[0] >= 0 && w[1] >= 0 && w[2] >= 0) pixels += r->shader == 4 ? load_depth(r, v, w, depth + y*SIDE + x) : shade(r, from, v, w, depth + y*SIDE + x, to->pixels + y*r->target.stride + x, to->fresh + y*r->target.stride + x);
         }
     }
