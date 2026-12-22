@@ -2,11 +2,15 @@
 #include "frame.h"
 #include <stddef.h>
 
-enum { MAX_SUBMIT_STEPS = 128, MAX_RUN_ITERATIONS = 64 };
+enum { MAX_SUBMIT_STEPS = 512, MAX_RUN_ITERATIONS = 64 };
 
 static NativeresGeFailure failure;
+/* Which version of the frame's memory the steps are at. */
+static uint32_t memory_version;
 
 const NativeresGeFailure *nativeres_ge_failure(void) { return &failure; }
+
+uint32_t nativeres_ge_memory_version(void) { return memory_version; }
 
 /* Leaves nothing of a failed frame; notes first what the reset clears. */
 static void drop_frame(GeGxm *backend, Ge *ge) {
@@ -57,6 +61,7 @@ static int run_steps(GeGxm *backend, Ge *ge, const NativeresGeStep *steps, uint3
     static uint32_t name;
     if (!++name) name = 1;
     ge_memory(ge, name);
+    memory_version = 0;
     int list_active = 0;
     failure = (NativeresGeFailure){.at = NATIVERES_GE_AT_BEGIN};
     int rc = ge_gxm_begin(backend, 2);
@@ -84,6 +89,13 @@ static int run_steps(GeGxm *backend, Ge *ge, const NativeresGeStep *steps, uint3
             rc = ge_save_state(ge, steps[i].pc);
         } else if (steps[i].kind == NATIVERES_GE_STEP_RESTORE) {
             rc = ge_restore_state(ge, steps[i].pc);
+        } else if (steps[i].kind == NATIVERES_GE_STEP_MEMORY) {
+            memory_version = steps[i].pc;
+            if (steps[i].stall) {
+                /* Textures among it: those kept need another look. */
+                if (!++name) name = 1;
+                ge_memory(ge, name);
+            }
         } else {
             rc = -1;
         }

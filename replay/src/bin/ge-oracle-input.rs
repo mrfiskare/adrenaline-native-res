@@ -3,7 +3,7 @@
 
 use nativeres_core::ge_capture::{
     GeStep, SealedFrame, MAX_PAGES, MAX_STEPS, MAX_SYNC_CLUT_WORDS, MAX_SYNC_WORDS, PAGE_SIZE,
-    STEP_RESTORE, STEP_RESUME, STEP_SAVE, STEP_START,
+    STEP_MEMORY, STEP_RESTORE, STEP_RESUME, STEP_SAVE, STEP_START,
 };
 use std::io::{self, Read};
 
@@ -47,7 +47,7 @@ fn decode(mut input: &[u8], frame: &mut SealedFrame) -> io::Result<(u32, u32)> {
             pc: word(&mut input)?,
             stall: word(&mut input)?,
         };
-        if !matches!(step.kind, STEP_START | STEP_RESUME | STEP_SAVE | STEP_RESTORE) || !frame.push_step(step) {
+        if !matches!(step.kind, STEP_START | STEP_RESUME | STEP_SAVE | STEP_RESTORE | STEP_MEMORY) || !frame.push_step(step) {
             return Err(invalid("unknown step kind"));
         }
     }
@@ -62,10 +62,8 @@ fn decode(mut input: &[u8], frame: &mut SealedFrame) -> io::Result<(u32, u32)> {
         let address = word(&mut input)?;
         let mut bytes = [0; PAGE_SIZE];
         input.read_exact(&mut bytes)?;
-        if address as usize % PAGE_SIZE != 0
-            || last.is_some_and(|prev| prev >= address)
-            || !frame.snapshot.insert_page(address, &bytes)
-        {
+        // The low bits say from which version of memory on the page holds.
+        if last.is_some_and(|prev| prev >= address) || !frame.snapshot.insert_version(address, &bytes) {
             return Err(invalid("invalid or unordered page address"));
         }
         last = Some(address);
