@@ -57,7 +57,8 @@ static uint8_t *write_guest(void *user, uint32_t address, uint32_t bytes) {
     return address >= VRAM && address < VRAM + 4*VRAM_BYTES && at + bytes <= VRAM_BYTES ? vram + at : NULL;
 }
 
-typedef struct { GeSurface is; uint32_t *pixels; } Buffer;
+/* `fresh`: what this frame drew over without looking at what was there. */
+typedef struct { GeSurface is; uint32_t *pixels; uint8_t *fresh; unsigned cleared, first; } Buffer;
 static Buffer buffers[BUFFERS];
 static struct { uint32_t address; float *values; } depths[BUFFERS];
 static struct { unsigned draws, loads, stores, depths, primitives, asides; } count;
@@ -129,6 +130,8 @@ static int reserve(void *user, const GeSurface *s) {
         for (unsigned i = 0; i < BUFFERS && !b && fits(color_bytes(s)); ++i) if (!buffers[i].pixels) {
             b = &buffers[i];
             b->pixels = calloc(SIDE*SIDE, 4);
+            b->fresh = calloc(SIDE, SIDE);
+            b->cleared = b->first = 0;
             b->is = *s;
         }
         if (b && !add_depth(s)) break;
@@ -173,7 +176,7 @@ static int aside(void *user, const GeSurface *s) {
 static void forget(void *user, const GeSurface *s) {
     (void)user;
     Buffer *b = find(s);
-    if (b) { free(b->pixels); b->pixels = NULL; }
+    if (b) { free(b->pixels); free(b->fresh); b->pixels = NULL; }
 }
 
 /* Where a frame's pixels go: the draws of one kind together. `why` is what
@@ -268,7 +271,7 @@ static int texel_at(float at, int size, int clamped) {
     if (clamped) return i < 0 ? 0 : i >= size ? size-1 : i;
     return (i%size + size)%size;
 }
-static int shade(const GeRaster *r, const Buffer *from, const GeVertex *v, const float w[3], float *depth, uint32_t *pixel) {
+static int shade(const GeRaster *r, const Buffer *from, const GeVertex *v, const float w[3], float *depth, uint32_t *pixel, uint8_t *fresh) {
     float z = 0, q = 0, tu = 0, tv = 0, color[4] = {0}, out[4], drawn[4];
     for (int i = 0; i < 3; ++i) {
         z += w[i]*v[i].z; q += w[i]*v[i].q; tu += w[i]*v[i].u; tv += w[i]*v[i].v;
@@ -305,6 +308,7 @@ static int shade(const GeRaster *r, const Buffer *from, const GeVertex *v, const
     /* pixel[7] is the write mask, in the program that has one. */
     for (int k = 0; k < 4; ++k) value |= (uint32_t)(clamp(r->shader == 3 && r->pixel[7][k] >= 255 ? drawn[k] : out[k]) + 0.5f) << 8*k;
     *pixel = value;
+    if (r->primitive && (r->clear ? r->color_write : !r->blend) && !(r->shader == 3 && r->pixel[7][0] + r->pixel[7][1] + r->pixel[7][2] > 0)) *fresh = 1;
     return 1;
 }
 static int draw(void *user, const GeVertex *v, uint32_t vertices, const GeRaster *r) {
@@ -335,6 +339,8 @@ static int draw(void *user, const GeVertex *v, uint32_t vertices, const GeRaster
                 r->scissor[0], r->scissor[1], r->scissor[2], r->scissor[3]);
         }
     }
+    if (r->primitive && !to->first) to->first = count.primitives;
+    if (r->clear && r->color_write && !to->cleared) to->cleared = count.primitives;
     if (r->shader == 4) return 0;
     float *depth = depth_behind(&r->target);
     struct Cost *kind = costs ? counted(v, vertices, r) : NULL;
@@ -350,7 +356,7 @@ static int draw(void *user, const GeVertex *v, uint32_t vertices, const GeRaster
             w[0] = ((v[1].x - at[0])*(v[2].y - at[1]) - (v[1].y - at[1])*(v[2].x - at[0]))/area;
             w[1] = ((v[2].x - at[0])*(v[0].y - at[1]) - (v[2].y - at[1])*(v[0].x - at[0]))/area;
             w[2] = 1 - w[0] - w[1];
-            if (w[0] >= 0 && w[1] >= 0 && w[2] >= 0) pixels += shade(r, from, v, w, depth + y*SIDE + x, to->pixels + y*r->target.stride + x);
+            if (w[0] >= 0 && w[1] >= 0 && w[2] >= 0) pixels += shade(r, from, v, w, depth + y*SIDE + x, to->pixels + y*r->target.stride + x, to->fresh + y*r->target.stride + x);
         }
     }
     if (kind) kind->pixels += pixels;
@@ -425,9 +431,18 @@ static void replay(Ge *ge, const char *path, const char *directory, unsigned num
         last = at + PAGE;
     }
     printf(last ? " %08x-%08x\n" : " none\n", first, last);
+    /* A list the frame before ended in goes on in this one: 1 starts a list,
+     * the others are steps between. */
+    printf("  steps:");
+    for (uint32_t i = 0; i <= n; ++i) if (steps[i][0] != MEMORY) printf(" %u", steps[i][0]);
+    printf("\n");
     fclose(f);
 
     memset(&count, 0, sizeof count);
+    for (unsigned i = 0; i < BUFFERS; ++i) if (buffers[i].pixels) {
+        memset(buffers[i].fresh, 0, SIDE*SIDE);
+        buffers[i].cleared = buffers[i].first = 0;
+    }
     int rc = 0, open = 0;
     for (uint32_t i = 0; i <= n && rc >= 0; ++i) {
         if (steps[i][0] == SAVE) { rc = ge_save_state(ge, steps[i][1]); continue; }
@@ -457,8 +472,11 @@ static void replay(Ge *ge, const char *path, const char *directory, unsigned num
         const Buffer *b = &buffers[i];
         unsigned width = b->is.stride < 480 ? b->is.stride : 480, height = b->is.height < 272 ? b->is.height : 272;
         uint64_t sum = 0;
+        unsigned old = 0;
+        for (unsigned y = 0; y < height; ++y) for (unsigned x = 0; x < width; ++x) old += !b->fresh[y*b->is.stride + x];
         for (unsigned y = 0; y < height; ++y) for (unsigned x = 0; x < width; ++x) for (int k = 0; k < 3; ++k) sum += channel(b->pixels[y*b->is.stride + x], k);
-        printf("  %08x, %u a row, format %u, %u rows: mean %.1f\n", b->is.address, b->is.stride, b->is.format, b->is.height, sum/(3.0*width*height));
+        printf("  %08x, %u a row, format %u, %u rows: mean %.1f, %.1f%% drawn over what was there before, first drawn into by primitive %u, cleared by %u\n",
+            b->is.address, b->is.stride, b->is.format, b->is.height, sum/(3.0*width*height), 100.0*old/(width*height), b->first, b->cleared);
         if (!quiet) sketch(&buffers[i], (buffers[i].is.address ^ shown) & (VRAM_BYTES-1) ? "buffer" : "SCREEN");
         if (directory) picture(&buffers[i], directory, number);
     }
