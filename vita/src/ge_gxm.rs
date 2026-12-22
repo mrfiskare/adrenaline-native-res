@@ -215,6 +215,39 @@ static SUBMITS: SubmitCounts = SubmitCounts {
     last_at: AtomicU32::new(0),
 };
 
+/// Times of one kind since the last report.
+struct Times {
+    count: AtomicU32,
+    total_us: AtomicU32,
+    most_us: AtomicU32,
+}
+
+impl Times {
+    const fn new() -> Self {
+        Times { count: AtomicU32::new(0), total_us: AtomicU32::new(0), most_us: AtomicU32::new(0) }
+    }
+
+    fn note(&self, us: u64) {
+        self.count.fetch_add(1, Ordering::Relaxed);
+        self.total_us.fetch_add(us as u32, Ordering::Relaxed);
+        self.most_us.fetch_max(us as u32, Ordering::Relaxed);
+    }
+
+    /// (how many, average, longest), and starts anew.
+    fn take(&self) -> (u32, u32, u32) {
+        let count = self.count.swap(0, Ordering::Relaxed);
+        let total = self.total_us.swap(0, Ordering::Relaxed);
+        (count, total.checked_div(count).unwrap_or(0), self.most_us.swap(0, Ordering::Relaxed))
+    }
+}
+
+/// ge-gxm's work for a frame (the display thread waits for it).
+static SUBMIT_TIMES: Times = Times::new();
+/// The display thread's waits for the GPU.
+static GPU_WAITS: Times = Times::new();
+/// The capture thread's work for a frame.
+static CAPTURE_TIMES: Times = Times::new();
+
 impl SubmitCounts {
     fn reset(&self) {
         for count in [&self.asked, &self.drawn, &self.failed, &self.not_shown, &self.last_rc, &self.last_fault, &self.last_miss, &self.last_at] {
@@ -243,6 +276,7 @@ struct GeRuntime {
     needs_resync: bool,
     diag_frames_seen: u32,
     error_logs: u32,
+    error_kind: (i32, u32, u32, u32),
 }
 
 static RUNTIME: SingleThreaded<GeRuntime> = SingleThreaded::new(GeRuntime {
@@ -263,6 +297,7 @@ static RUNTIME: SingleThreaded<GeRuntime> = SingleThreaded::new(GeRuntime {
     needs_resync: true,
     diag_frames_seen: 0,
     error_logs: 0,
+    error_kind: (0, 0, 0, 0),
 });
 
 struct FrameView {
@@ -837,6 +872,7 @@ unsafe fn worker_submit(
         miss_write: false,
     };
     let (mut surface, mut width, mut height, mut stride, mut fence) = (null(), 0u32, 0u32, 0u32, 0u32);
+    let started = sys::now_us();
     let rc = nativeres_ge_submit_present(
         rt.backend,
         rt.ge,
@@ -854,15 +890,20 @@ unsafe fn worker_submit(
         &mut stride,
         &mut fence,
     );
+    SUBMIT_TIMES.note(sys::now_us().wrapping_sub(started));
     if rc != 0 {
         let failure = &*nativeres_ge_failure();
         SUBMITS.last_rc.store(rc as u32, Ordering::Relaxed);
         SUBMITS.last_at.store(failure.at, Ordering::Relaxed);
         SUBMITS.last_fault.store(failure.fault, Ordering::Relaxed);
         SUBMITS.last_miss.store(view.miss_addr, Ordering::Relaxed);
-        if rt.error_logs < 5 {
+        // The first few, then each that differs from the last one logged:
+        // a later part of the game can fail for another reason.
+        let kind = (rc, failure.at, failure.stage, failure.fault >> 24);
+        if rt.error_logs < 5 || (rt.error_logs < 12 && rt.error_kind != kind) {
             rt.error_logs += 1;
-            user_log::line(format_args!(
+            rt.error_kind = kind;
+            user_log::report(format_args!(
                 "ERROR: ge-gxm frame #{} rc={} at={} step={} fault=0x{:08x} stage={} miss=0x{:08x}+{}B(w={}) steps={} sync={}",
                 frame.frame_number,
                 rc,
@@ -879,7 +920,7 @@ unsafe fn worker_submit(
             // The buffers the frame started with, as the GE's registers:
             // colour, width, format, depth, width, region, scissor.
             let register = |opcode| frame.register_before(opcode).unwrap_or(u32::MAX);
-            user_log::line(format_args!(
+            user_log::report(format_args!(
                 "ERROR: ge-gxm frame #{} shown={:08x} first_drawn={:08x} draws={} fbp={:x} fbw={:x} psm={:x} zbp={:x} zbw={:x} region={:x} scissor={:x}-{:x}",
                 frame.frame_number,
                 display_address,
@@ -1127,7 +1168,9 @@ pub(crate) fn render() -> bool {
     if let Some(wait_fence) = rt.presenter.fence_to_wait(done_fence) {
         let t0 = sys::now_us();
         let _ = unsafe { call_worker(WorkKind::WaitFence { fence: wait_fence }) };
-        rt.presenter.record_gpu_wait(sys::now_us().wrapping_sub(t0));
+        let waited = sys::now_us().wrapping_sub(t0);
+        GPU_WAITS.note(waited);
+        rt.presenter.record_gpu_wait(waited);
         done_fence = unsafe { ge_gxm_fence_done(rt.backend) };
     }
 
@@ -1174,7 +1217,9 @@ pub(crate) fn render() -> bool {
         Some(Acquire::WaitFence(fence)) => {
             let t0 = sys::now_us();
             let _ = unsafe { call_worker(WorkKind::WaitFence { fence }) };
-            rt.presenter.record_gpu_wait(sys::now_us().wrapping_sub(t0));
+            let waited = sys::now_us().wrapping_sub(t0);
+            GPU_WAITS.note(waited);
+            rt.presenter.record_gpu_wait(waited);
             done_fence = unsafe { ge_gxm_fence_done(rt.backend) };
             match rt.presenter.acquire_for_submit(frame.frame_number, done_fence) {
                 Some(Acquire::Slot(s)) => s,
@@ -1457,6 +1502,7 @@ unsafe extern "C" fn capture_thread(_args: u32, _argp: *mut c_void) -> i32 {
     let mut dropped_this_frame = 0u32;
     let mut tally = FallbackTally::new();
     let mut frame_cpu_us = 0u64;
+    let mut most_pages = 0usize;
     let mut last_run_us = crate::threads::run_us();
 
     loop {
@@ -1537,6 +1583,8 @@ unsafe extern "C" fn capture_thread(_args: u32, _argp: *mut c_void) -> i32 {
             if ring.sync_timeouts() != timeouts_at_start {
                 frame.reject(Reason::SyncTimeout);
             }
+            CAPTURE_TIMES.note(frame_cpu_us);
+            most_pages = most_pages.max(frame.snapshot.page_count());
             crate::capture::COMPLETED_FRAME_COUNT.fetch_add(1, Ordering::Relaxed);
             if tally.note(frame.rejected) {
                 user_log::report(format_args!("OK: ge-gxm capture {}", tally));
@@ -1552,6 +1600,14 @@ unsafe extern "C" fn capture_thread(_args: u32, _argp: *mut c_void) -> i32 {
                     SUBMITS.last_miss.load(Ordering::Relaxed),
                     crate::adrenaline::graphics_filtering().map_or(-1, i32::from)
                 ));
+                let (submits, submit_us, submit_most) = SUBMIT_TIMES.take();
+                let (waits, wait_us, wait_most) = GPU_WAITS.take();
+                let (_, capture_us, capture_most) = CAPTURE_TIMES.take();
+                user_log::report(format_args!(
+                    "OK: ge-gxm times since the last report, average/longest us: submit {}/{} ({}), GPU wait {}/{} ({}), capture {}/{}, most pages {}",
+                    submit_us, submit_most, submits, wait_us, wait_most, waits, capture_us, capture_most, most_pages
+                ));
+                most_pages = 0;
                 if SUBMITS.asked.load(Ordering::Relaxed) == 0 {
                     user_log::report(format_args!(
                         "WARNING: Adrenaline's display loop never asked for a picture: nothing of NativeRes can be shown"

@@ -79,9 +79,17 @@ impl Reason {
     }
 }
 
-/// Completed frames after which a session's counts are reported. Few, because
-/// the user log is small and its file is rewritten for each.
-pub const REPORT_AT: [u32; 3] = [120, 1200, 7200];
+/// Completed frames after which a session's counts are reported: soon after
+/// the start, then every `REPORT_EVERY` (games reach their levels late, and
+/// what stops the renderer there shows only against the report before), up to
+/// `REPORT_LAST`, because the user log is small and rewritten for each.
+pub const REPORT_FIRST: u32 = 120;
+pub const REPORT_EVERY: u32 = 1200;
+pub const REPORT_LAST: u32 = 18_000;
+
+fn report_due(frames: u32) -> bool {
+    frames == REPORT_FIRST || (frames % REPORT_EVERY == 0 && frames <= REPORT_LAST)
+}
 
 /// A session's frames, and how often each reason rejected one. A frame with
 /// several reasons counts for each of them.
@@ -105,7 +113,7 @@ impl FallbackTally {
         for ((reason, _), count) in REASONS.iter().zip(&mut self.counts) {
             *count += (rejected & reason.bit() != 0) as u32;
         }
-        REPORT_AT.contains(&self.frames)
+        report_due(self.frames)
     }
 
     /// Writes e.g. `frames=120 accepted=1 rejected=119: list waiting 118, no draws 1`.
@@ -168,7 +176,8 @@ mod tests {
     fn reports_a_few_times_a_session() {
         let mut tally = FallbackTally::new();
         let due: Vec<u32> = (1..=20_000).filter(|_| tally.note(0)).collect();
-        assert_eq!(due, REPORT_AT);
+        assert_eq!(due[..3], [120, 1200, 2400]);
+        assert_eq!((due.len(), due.last()), (16, Some(&REPORT_LAST)));
     }
 
     #[test]
@@ -181,7 +190,7 @@ mod tests {
     #[test]
     fn the_longest_report_fits_a_log_line() {
         let mut tally = FallbackTally::new();
-        let last = REPORT_AT[REPORT_AT.len() - 1];
+        let last = REPORT_LAST;
         tally.frames = last;
         tally.counts = [last; REASONS.len()];
         // 255 bytes, less the time stamp and "OK: ge-gxm capture ".
