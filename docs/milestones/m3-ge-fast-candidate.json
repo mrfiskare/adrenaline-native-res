@@ -200,8 +200,8 @@
   },
   "blockers": [
     "Real-game live capture: ge-gxm path renders no native frames for real games (silent fallback classification); first real-game evidence 2026-12-21",
-    "Presentation-race fix (async staged present) for the synthetic-scene clipping/flicker anomalies",
-    "Display-pass anomaly detector on the correct draw site",
+    "Black micro-flickers in native frames remain unexplained",
+    "Display-pass anomaly detector that samples after the frame's fence",
     "Raw fallback gate (median 894.5 to 895.5) despite phase attribution",
     "Clean-revision live rerun before any promotion; ge-gxm.lock remains at M2"
   ],
@@ -213,13 +213,13 @@
         "same-launch 3-frame sequence replay bit-exact vs live",
         "screenshot shows last 5 of 16 draws missing (prefix-truncated presented frame)"
       ],
-      "source_isolated_to": "live presentation (zero-copy bind of the worker context's surface into the display context, no cross-context ordering)",
+      "source_isolated_to": "the ge-bench scene (drew into the buffer still on the screen, seen through Sony's picture); revised 2026-12-22, confirmed on the Vita. The earlier cross-context race claim does not match the shared GXM context",
       "earliest_affected": "M0 (operator observation); automated reproduction of the M0-era sighting pending",
-      "status": "unresolved; prototype staged-copy fix halves throughput (heavy 29.97->18.72, fps60 49.96->29.97) and was reverted; async capture-thread staging is the required fix"
+      "status": "resolved by the scene fix in ge-bench: stock screenshots with missing cubes went from 20/20 to 0/20 (fps60) and 10/20 to 0/20 (heavy) at the same frame rate; none missing in natively drawn frames with the new scene. Prototype staged copy cut throughput (heavy 29.97->18.72, fps60 49.96->29.97), was reverted and is not needed for this"
     },
     "darkening_brightening_black_micro_flicker": {
       "classification": "directly observed by operator during ge-oracle instrumented fps60 run; not intentional",
-      "automated_capture": "failed - the display-pass sampler never executed (hook placed on an unreached path); must move to display_hooks' draw site",
+      "automated_capture": "inconclusive - the sampler's lines did not fit the 2 KiB log after three oracle frames, and it read the surface before the GPU had finished it",
       "status": "unresolved"
     },
     "fallback_scene_slow_image_switching": {
@@ -250,7 +250,7 @@
     },
     "operator_report": "no tested game rendered in native resolution, including GoW and NFS which rendered natively under the upstream reference path; in-game performance below stock Adrenaline while showing the PSP-resolution picture only",
     "log_evidence": "last session: backend ready; first successful submission (PSP frame #3) rendered 960x544 entirely black (nonblack=0); no further diagnostic ordinals and zero ERROR lines, so later frames were silently classified as fallback (CPU-drawn or inadmissible) rather than rendered",
-    "conclusion": "the ge-gxm live pipeline (ge-capture sealing/classification in the fork) does not yet handle real-game display-list patterns; every prior milestone validation used synthetic ge-bench scenes only. This is the dominant remaining gap, ranked above the presentation race",
+    "conclusion": "the ge-gxm live pipeline (ge-capture sealing/classification in the fork) does not yet handle real-game display-list patterns; every prior milestone validation used synthetic ge-bench scenes only. This is the dominant remaining gap",
     "performance_note": "full-fallback operation still pays per-frame capture and classification cost, matching the operator's worse-than-stock observation"
   }
 }
