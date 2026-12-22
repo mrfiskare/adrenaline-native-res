@@ -1392,53 +1392,62 @@ struct LiveSource<'a> {
     first_wait_us: u64,
 }
 
+impl LiveSource<'_> {
+    /// Whether the PSP side's copy of this VRAM page is there, waiting for it
+    /// while the game's frame may wait.
+    fn wait_for_vram(&mut self, page_addr: u32) -> bool {
+        if !self.vram.block_ready(page_addr) && self.sync_wanted {
+            let start = sys::now_us();
+            if self.first_wait_us == 0 {
+                self.first_wait_us = start;
+            }
+            let table = vram_table();
+            unsafe { publish_vram_requests(self.vram, true) };
+            while !self.vram.block_ready(page_addr) {
+                if self.ring.sync_timeouts() != self.timeouts
+                    || sys::now_us().wrapping_sub(self.first_wait_us) >= VRAM_WAIT_LIMIT_US
+                {
+                    break;
+                }
+                let copied = unsafe { read_volatile(addr_of!((*table).copied_generation)) };
+                if self.vram.note_copied(copied) {
+                    break;
+                }
+                unsafe { sys::sceKernelDelayThread(50) };
+            }
+        }
+        self.vram.block_ready(page_addr)
+    }
+}
+
 impl HarvestSource for LiveSource<'_> {
-    fn read_page(&mut self, page_addr: u32, out: &mut [u8; PAGE_SIZE]) -> bool {
+    fn read_pages(&mut self, page_addr: u32, out: &mut [[u8; PAGE_SIZE]]) -> usize {
         let in_vram = (VRAM_START..VRAM_START + VRAM_SIZE).contains(&page_addr);
-        if in_vram {
-            if !self.vram.block_ready(page_addr) && self.sync_wanted {
-                let start = sys::now_us();
-                if self.first_wait_us == 0 {
-                    self.first_wait_us = start;
-                }
-                let table = vram_table();
-                unsafe { publish_vram_requests(self.vram, true) };
-                while !self.vram.block_ready(page_addr) {
-                    if self.ring.sync_timeouts() != self.timeouts
-                        || sys::now_us().wrapping_sub(self.first_wait_us) >= VRAM_WAIT_LIMIT_US
-                    {
-                        break;
-                    }
-                    let copied = unsafe { read_volatile(addr_of!((*table).copied_generation)) };
-                    if self.vram.note_copied(copied) {
-                        break;
-                    }
-                    unsafe { sys::sceKernelDelayThread(50) };
-                }
-            }
-            if !self.vram.block_ready(page_addr) {
-                return false;
-            }
-        }
-        let src = platform::psp_memory(page_addr, PAGE_SIZE as u32);
+        let ready = if in_vram {
+            (0..out.len()).take_while(|&page| self.wait_for_vram(page_addr + (page * PAGE_SIZE) as u32)).count()
+        } else {
+            out.len()
+        };
+        let bytes = (ready * PAGE_SIZE) as u32;
+        let src = if ready == 0 { null() } else { platform::psp_memory(page_addr, bytes) };
         if src.is_null() {
-            return false;
+            return 0;
         }
-        unsafe { platform::psp_copy(out.as_mut_ptr(), src, PAGE_SIZE as u32) };
-        true
+        unsafe { platform::psp_copy(out.as_mut_ptr().cast(), src, bytes) };
+        ready
     }
 
-    fn read_line(&mut self, line_addr: u32, out: &mut [u8; 64]) -> bool {
+    fn read_lines(&mut self, line_addr: u32, out: &mut [u8]) -> bool {
         // No wait for VRAM here: the page was read before.
         let in_vram = (VRAM_START..VRAM_START + VRAM_SIZE).contains(&line_addr);
         if in_vram && !self.vram.block_ready(line_addr) {
             return false;
         }
-        let src = platform::psp_memory(line_addr, 64);
+        let src = platform::psp_memory(line_addr, out.len() as u32);
         if src.is_null() {
             return false;
         }
-        unsafe { platform::psp_copy(out.as_mut_ptr(), src, 64) };
+        unsafe { platform::psp_copy(out.as_mut_ptr(), src, out.len() as u32) };
         true
     }
 
