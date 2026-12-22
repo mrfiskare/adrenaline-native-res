@@ -114,10 +114,11 @@ opt-in `GE_GXM=1` build replaces the reference capture/draw path with the live
 `ge-capture` → `ge-gxm` (`NativeResGeWork`) → `ge-present` pipeline.
 Keep the upstream reference path intact until promotion gates pass.
 
-The pin is now ge-gxm `59cebba`. Since `8b51924` it holds a buffer only as tall as it can be drawn, keeps
+The pin is now ge-gxm `eb0c00a`. Since `8b51924` it holds a buffer only as tall as it can be drawn, keeps
 decoded textures from frame to frame, keeps a scene within GXM's rings, binds kept textures again after a
 readback, makes room for the copy that a draw into its own buffer takes, reads buffers back
 faster, and keeps a draw's vertices when its texture is read into the same staging memory.
+A buffer that memory needs a part of is written back whole, not strip by strip.
 
 This fork draws with its quick mode (`ge_quick`, `ge_gxm_set_quick`): whole meshes, sampled and blended by the
 GPU at the target's own resolution. It is several times faster and shows native detail inside surfaces, but
