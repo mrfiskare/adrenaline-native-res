@@ -318,8 +318,8 @@ gradient only in Fallback; it does not schedule black flashes. The screenshot
 confirms a geometric anomaly, but renderer attribution and flicker are open.
 Anomaly triage (see the private observations note for the full timeline):
 
-- **Missing/clipped upper-row cubes - most likely the ge-bench scene, not the
-  native renderer (revised 2026-12-22; host evidence, no Vita check yet).**
+- **Missing/clipped upper-row cubes - the ge-bench scene, not the native
+  renderer (revised 2026-12-22; confirmed on the Vita).**
   After each vertical blank the scene flipped with `SETBUF_NEXTFRAME` and at
   once drew the next frame into the other buffer, which stayed on the screen
   until the following blank. The LCD therefore read a half-drawn buffer on
@@ -331,7 +331,12 @@ Anomaly triage (see the private observations note for the full timeline):
   next frame was drawn into it. This reaches the screen only through Sony's
   picture: stock Adrenaline, which every overhead session alternates with, and
   NativeRes when it falls back. That fits the same clipping in M0 and M1.
-  The scene now flips with `SETBUF_IMMEDIATE`, at the same modelled rate.
+  The scene now flips with `SETBUF_IMMEDIATE`. Vita screenshots, 20 per set:
+  on stock, pictures with missing cubes went from 20 to 0 in FPS60 and from 10
+  to 0 in Heavy; drawn natively (NativeRes c610115) none lacked a cube with the
+  new scene, nor in FPS60 with the old one. Stock rate and draw time did not
+  change (59.94 FPS, 10.69 ms; Heavy 33.2 FPS, 30.15 ms), nor did native
+  throughput (one run each: FPS60 46.2 and 46.9 FPS, Heavy 20.0 and 20.0).
 - **The cross-context presentation race recorded here earlier does not match
   the code.** All M2 launches logged `context=shared`: ge-gxm and the display
   use one GXM context, and the display thread submits its scene only after the
@@ -348,7 +353,10 @@ Anomaly triage (see the private observations note for the full timeline):
   three oracle frames alone log about 2.2 KiB, and lines that do not fit are
   dropped. Its samples would not have settled it either, because the CPU reads
   the surface before the GPU has finished it. The scene fault above can darken
-  Sony's picture, but it does not explain flicker in native frames. The
+  Sony's picture, but it does not explain flicker in native frames. A possible
+  lead: 2 of 40 native FPS60 screenshots (c610115) contain part of a newer
+  frame whose cubes are nearly black, textured with a picture of the whole
+  scene. The cause, and whether it is this flicker, are open. The
   fallback scene's 5-second CPU/GE alternation is intentional.
 - **Staged-copy prototype measured and reverted.** Waiting for the frame fence
   and presenting a private copy cut native throughput (Heavy 29.97 to 18.72
