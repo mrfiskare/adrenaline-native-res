@@ -142,6 +142,8 @@ pub struct PageSnapshot {
     /// range was last held as a texture.
     flushes: u32,
     held_flushes: [u32; HELD_RANGES],
+    /// For those: the ring's event count before the oldest of their copies.
+    held_written: [u32; HELD_RANGES],
     count: u16,
     overflowed: bool,
 }
@@ -157,6 +159,7 @@ impl PageSnapshot {
             held: [(EMPTY_KEY, 0); HELD_RANGES],
             flushes: 0,
             held_flushes: [0; HELD_RANGES],
+            held_written: [0; HELD_RANGES],
             count: 0,
             overflowed: false,
         }
@@ -1256,19 +1259,15 @@ impl<S: HarvestSource> HarvestMemory<'_, S> {
         }
     }
 
-    /// Copies the texture at `start` again if the game wrote events since its
-    /// pages were copied, and it is due (`TextureChecks`).
-    fn recheck_texture(&mut self, start: u32, bytes: u32) {
+    /// Copies the texture at `start`, held in `slot`, again if it is due
+    /// (`TextureChecks`).
+    fn recheck_texture(&mut self, slot: usize, start: u32, bytes: u32) {
         let first = start & !(PAGE_SIZE as u32 - 1);
         let pages = ((start - first + bytes) as usize).div_ceil(PAGE_SIZE);
-        let event = self.source.event_number();
-        let may_differ = (0..pages).any(|page| {
-            let index = self.snapshot.index_of(first + (page * PAGE_SIZE) as u32);
-            index.is_some_and(|index| event.wrapping_sub(self.snapshot.written[index]) as i32 > 0)
-        });
-        if !may_differ || !self.checks.is_due(start, pages * PAGE_SIZE) {
+        if !self.checks.is_due(start, pages * PAGE_SIZE) {
             return;
         }
+        self.snapshot.held_written[slot] = self.source.events_written();
         let mut changed = false;
         let mut done = 0;
         while done < pages {
@@ -1391,8 +1390,18 @@ impl<S: HarvestSource> PspMemory for HarvestMemory<'_, S> {
         // Video memory is what the GE draws and copies into, and ge-gxm does
         // that itself.
         let in_ram = start >= RAM_START && start.checked_add(bytes).is_some_and(|end| end <= RAM_END);
-        if before && in_ram && self.snapshot.held_flushes[slot] != flushes {
-            self.recheck_texture(start, bytes);
+        if in_ram && !before {
+            // Pages of it may be older, held for something else.
+            let first = start & !(PAGE_SIZE as u32 - 1);
+            let copied = (first..start + bytes).step_by(PAGE_SIZE).filter_map(|page| self.snapshot.index_of(page));
+            let newest = self.source.events_written();
+            let age = copied.map(|index| newest.wrapping_sub(self.snapshot.written[index])).max();
+            self.snapshot.held_written[slot] = newest.wrapping_sub(age.unwrap_or(0));
+        } else if in_ram && self.snapshot.held_flushes[slot] != flushes {
+            // The game wrote an event since, and maybe texels before it.
+            if self.source.event_number().wrapping_sub(self.snapshot.held_written[slot]) as i32 > 0 {
+                self.recheck_texture(slot, start, bytes);
+            }
         }
         self.snapshot.held_flushes[slot] = flushes;
     }
