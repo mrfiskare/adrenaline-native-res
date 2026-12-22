@@ -10,7 +10,7 @@
 //! the game has moved on to its next frame.
 
 use crate::command::{op, Command};
-use crate::display_list::{walk, CommandVisitor, DisplayList, WalkResult};
+use crate::display_list::{walk, CommandVisitor, DisplayList, PlainActions, WalkResult};
 use crate::ge_context::{ContextTable, CONTEXT_SLOTS};
 use crate::event_ring::{
     EVENT_CALLED_LIST, EVENT_FRAMEBUFFER_FLIP, EVENT_GE_RESTORE_CONTEXT, EVENT_GE_SAVE_CONTEXT, EVENT_GE_STATE,
@@ -27,7 +27,7 @@ use crate::vertex::IndexFormat;
 /// Maximum queued display lists (matches PSP hardware limit).
 pub const QUEUE_CAPACITY: usize = 64;
 /// Maximum list start/resume steps per sealed frame.
-pub const MAX_STEPS: usize = 128;
+pub const MAX_STEPS: usize = 512;
 /// Snapshot page size (matches `block_cache::BLOCK_SIZE`).
 pub const PAGE_SIZE: usize = 1024;
 /// Maximum snapshot pages per sealed frame (4 MiB). God of War's first level
@@ -77,6 +77,16 @@ pub const STEP_RESUME: u32 = 2;
 /// Puts the GE's state aside, in slot `pc` (`ge_context`), and back.
 pub const STEP_SAVE: u32 = 3;
 pub const STEP_RESTORE: u32 = 4;
+/// From here on memory is as in version `pc` (`PageSnapshot`). `stall` isn't 0
+/// if textures are among what changed.
+pub const STEP_MEMORY: u32 = 5;
+
+/// Steps of a frame kept free of new versions, for the lists themselves.
+const SPARE_STEPS: usize = 64;
+/// In `PageSnapshot::older`: there is none.
+const NO_PAGE: u16 = u16::MAX;
+/// Words in a cache line.
+const LINE_WORDS: usize = LINE_SIZE / 4;
 
 /// A transfer of at most this many bytes may upload lists or vertices.
 const SMALL_TRANSFER: u32 = 32 * 1024;
@@ -124,6 +134,19 @@ impl CalledPatch {
 /// many ring events the game had written when it was copied (`written`), and a
 /// line read for a later event is copied again (`fresh_lines`).
 ///
+/// The GE reads memory as it is when it gets to a command, and games use one
+/// place for several draws of a frame. So a page can have several versions:
+/// when bytes a step has used are found changed for a later one, the page as
+/// it was is kept for the steps before, and a `STEP_MEMORY` says from where on
+/// the new one holds. Pages in video memory have one version: the GE writes
+/// there itself, which ge-gxm does too.
+///
+/// Memory is looked at once per ring event. What the game wrote is in time if
+/// the capture handles the event before the game writes there again; a game
+/// has to wait for the GE before it does, and that waits for the capture
+/// (`RingHeader::vita_handled`), but one that waits by other means can be
+/// ahead: then a draw sees newer bytes.
+///
 /// The pages come first and start on a cache line: large copies into them are
 /// DMAs, which must not share a line with what the CPU writes meanwhile.
 #[repr(C, align(64))]
@@ -135,6 +158,23 @@ pub struct PageSnapshot {
     written: [u32; MAX_PAGES],
     /// Per page: bit i, line i is as of `written`; the others are older.
     fresh_lines: [u16; MAX_PAGES],
+    /// Per page: its address, the first version it holds for, and the page
+    /// that holds before (`NO_PAGE`: this one does).
+    addresses: [u32; MAX_PAGES],
+    since: [u16; MAX_PAGES],
+    older: [u16; MAX_PAGES],
+    /// Per page: the words used so far, a bit each by line.
+    used: [[u16; PAGE_SIZE / LINE_SIZE]; MAX_PAGES],
+    /// Per page: a texture has bytes in it.
+    textured: [bool; MAX_PAGES],
+    version: u16,
+    /// This event has a version of its own; it may get one.
+    is_new_version: bool,
+    may_add_version: bool,
+    /// A texture changed with this event's version.
+    texture_changed: bool,
+    /// Changes of used bytes that no version was left for.
+    overwritten: u32,
     /// Ranges held whole (first page, bytes), by a hash: most draws use a
     /// texture an earlier one used, and it can have hundreds of pages.
     held: [(u32, u32); HELD_RANGES],
@@ -156,6 +196,16 @@ impl PageSnapshot {
             pages: [[0; PAGE_SIZE]; MAX_PAGES],
             written: [0; MAX_PAGES],
             fresh_lines: [0; MAX_PAGES],
+            addresses: [0; MAX_PAGES],
+            since: [0; MAX_PAGES],
+            older: [NO_PAGE; MAX_PAGES],
+            used: [[0; PAGE_SIZE / LINE_SIZE]; MAX_PAGES],
+            textured: [false; MAX_PAGES],
+            version: 0,
+            is_new_version: false,
+            may_add_version: false,
+            texture_changed: false,
+            overwritten: 0,
             held: [(EMPTY_KEY, 0); HELD_RANGES],
             flushes: 0,
             held_flushes: [0; HELD_RANGES],
@@ -169,6 +219,8 @@ impl PageSnapshot {
         self.keys.fill(EMPTY_KEY);
         self.held.fill((EMPTY_KEY, 0));
         self.flushes = 0;
+        self.version = 0;
+        self.overwritten = 0;
         self.count = 0;
         self.overflowed = false;
     }
@@ -188,7 +240,99 @@ impl PageSnapshot {
         (h as usize) & (HASH_SLOTS - 1)
     }
 
-    /// Where in `pages` the page is.
+    /// How often memory changed within the frame, and changes left out.
+    pub fn versions(&self) -> (u32, u32) {
+        (self.version as u32, self.overwritten)
+    }
+
+    fn start_event(&mut self, may_add_version: bool) {
+        self.may_add_version = may_add_version;
+        self.is_new_version = false;
+        self.texture_changed = false;
+    }
+
+    /// The page as it was in `version`.
+    pub fn find_page_in(&self, page_addr: u32, version: u32) -> Option<&[u8; PAGE_SIZE]> {
+        let mut index = self.index_of(page_addr)?;
+        while self.since[index] as u32 > version && self.older[index] != NO_PAGE {
+            index = self.older[index] as usize;
+        }
+        Some(&self.pages[index])
+    }
+
+    fn note_used(&mut self, index: usize, from: usize, to: usize) {
+        if (from, to) == (0, PAGE_SIZE) {
+            self.used[index] = [u16::MAX; PAGE_SIZE / LINE_SIZE];
+            return;
+        }
+        let (mut word, end) = (from / 4, to.div_ceil(4));
+        while word < end {
+            let line = word / LINE_WORDS;
+            let (first, last) = (word % LINE_WORDS, (end - line * LINE_WORDS).min(LINE_WORDS));
+            self.used[index][line] |= ((1u32 << last) - (1u32 << first)) as u16;
+            word = (line + 1) * LINE_WORDS;
+        }
+    }
+
+    /// Whether `new`, for the page's bytes from `from` on, changes used ones.
+    fn changes_used(&self, index: usize, from: usize, new: &[u8]) -> bool {
+        let old = &self.pages[index][from..from + new.len()];
+        old != new
+            && old.chunks(4).zip(new.chunks(4)).enumerate().any(|(word, (old, new))| {
+                let word = from / 4 + word;
+                old != new && self.used[index][word / LINE_WORDS] >> (word % LINE_WORDS) & 1 != 0
+            })
+    }
+
+    /// Puts `new` at `from` (a multiple of 4) in the page, in a new version
+    /// of it if steps before this event used what it changes. Returns where
+    /// the page is now. `fresh`: its lines this event may have used already.
+    fn store(&mut self, index: usize, from: usize, new: &[u8], fresh: u16) -> usize {
+        let mut index = index;
+        let in_ram = self.addresses[index] >= RAM_START;
+        let is_new = self.is_new_version && self.since[index] == self.version;
+        if in_ram && !is_new && self.changes_used(index, from, new) {
+            match self.add_version(index, fresh) {
+                Some(added) => index = added,
+                None => self.overwritten += 1,
+            }
+        }
+        self.pages[index][from..from + new.len()].copy_from_slice(new);
+        index
+    }
+
+    /// A copy of the page that holds from this event on.
+    fn add_version(&mut self, index: usize, fresh: u16) -> Option<usize> {
+        let added = self.count as usize;
+        if added == MAX_PAGES || !(self.is_new_version || self.may_add_version) {
+            return None;
+        }
+        if !self.is_new_version {
+            self.version += 1;
+            self.is_new_version = true;
+        }
+        self.texture_changed |= self.textured[index];
+        self.pages.copy_within(index..index + 1, added);
+        let address = self.addresses[index];
+        let mut slot = Self::slot_index(address);
+        while self.keys[slot] != address {
+            slot = (slot + 1) & (HASH_SLOTS - 1);
+        }
+        self.indices[slot] = added as u16;
+        self.addresses[added] = address;
+        self.since[added] = self.version;
+        self.older[added] = index as u16;
+        // Texels stay in use: a texture held already isn't noted again.
+        let kept = if self.textured[index] { u16::MAX } else { fresh };
+        self.used[added] = core::array::from_fn(|line| if kept >> line & 1 != 0 { self.used[index][line] } else { 0 });
+        self.textured[added] = self.textured[index];
+        self.written[added] = self.written[index];
+        self.fresh_lines[added] = self.fresh_lines[index];
+        self.count += 1;
+        Some(added)
+    }
+
+    /// Where in `pages` the page is, in its newest version.
     fn index_of(&self, page_addr: u32) -> Option<usize> {
         Self::index_in(&self.keys, &self.indices, page_addr)
     }
@@ -227,6 +371,21 @@ impl PageSnapshot {
         true
     }
 
+    /// Adds a page that holds from the version in `address`'s low bits on (as
+    /// in `SealedFrame::sorted_page_addrs`). Its older versions come first.
+    pub fn insert_version(&mut self, address: u32, data: &[u8; PAGE_SIZE]) -> bool {
+        let since = address % PAGE_SIZE as u32;
+        if since == 0 {
+            return self.insert_page(address, data);
+        }
+        let Some(index) = self.index_of(address) else { return false };
+        self.is_new_version = true;
+        self.version = since as u16;
+        let Some(added) = self.add_version(index, 0) else { return false };
+        self.pages[added] = *data;
+        true
+    }
+
     /// Where the next pages go, side by side: `wanted` of them, or as many as
     /// still fit (noted as an overflow).
     fn room(&mut self, wanted: usize) -> &mut [[u8; PAGE_SIZE]] {
@@ -249,6 +408,11 @@ impl PageSnapshot {
             }
             self.keys[slot] = key;
             self.indices[slot] = (first + index) as u16;
+            self.addresses[first + index] = key;
+            self.since[first + index] = 0;
+            self.older[first + index] = NO_PAGE;
+            self.used[first + index] = [0; PAGE_SIZE / LINE_SIZE];
+            self.textured[first + index] = false;
         }
         self.count += count as u16;
         first
@@ -287,7 +451,8 @@ impl PageSnapshot {
     /// Returns `(ptr, used_staging)`: when the range fits inside a single page,
     /// returns a direct pointer into `self.pages` with `used_staging = false`;
     /// otherwise copies across pages into `staging` and returns `(staging.as_ptr(), true)`.
-    pub fn read_range(&self, phys: u32, len: usize, staging: &mut [u8]) -> Option<(*const u8, bool)> {
+    /// The bytes are those of `version`.
+    pub fn read_range(&self, version: u32, phys: u32, len: usize, staging: &mut [u8]) -> Option<(*const u8, bool)> {
         if len == 0 {
             return Some((staging.as_ptr(), false));
         }
@@ -295,7 +460,7 @@ impl PageSnapshot {
         let first_page = phys & !(PAGE_SIZE as u32 - 1);
         let last_page = (end - 1) & !(PAGE_SIZE as u32 - 1);
         if first_page == last_page {
-            let page = self.find_page(first_page)?;
+            let page = self.find_page_in(first_page, version)?;
             let off = (phys & (PAGE_SIZE as u32 - 1)) as usize;
             return Some((page[off..].as_ptr(), false));
         }
@@ -308,7 +473,7 @@ impl PageSnapshot {
             let page_addr = cur & !(PAGE_SIZE as u32 - 1);
             let off = (cur & (PAGE_SIZE as u32 - 1)) as usize;
             let take = (PAGE_SIZE - off).min(len - done);
-            let page = self.find_page(page_addr)?;
+            let page = self.find_page_in(page_addr, version)?;
             staging[done..done + take].copy_from_slice(&page[off..off + take]);
             done += take;
             cur = cur.wrapping_add(take as u32);
@@ -339,25 +504,17 @@ impl PageSnapshot {
 
 /// Which textures are worth another look within a frame.
 ///
-/// A snapshot has one copy of each byte. A game that adds glyphs to a font
-/// texture between two draws needs the newest one, but nothing says which
-/// texture it wrote: most games drop the GE's texture cache before every draw
+/// A game can add glyphs to a font texture between two draws, but nothing says
+/// which texture it wrote: most games drop the GE's texture cache before every draw
 /// and write none. Copying all of them again would cost more than the first
 /// copies, so each texture found unchanged is left alone for twice as many
 /// uses as before, and one found changed is looked at whenever it may have
 /// changed again.
-///
-/// A place rewritten for each draw still has only its newest content for all
-/// draws of the frame; `replaced` counts that.
 struct TextureChecks {
     /// By a hash of the address.
     textures: [TextureCheck; CHECKED_TEXTURES],
     /// Bytes looked at again in this frame.
     bytes: usize,
-    /// Lines (64 bytes) of this frame that changed after a draw had used them:
-    /// blank before (all bytes the same), and not.
-    added: u32,
-    replaced: u32,
 }
 
 #[derive(Clone, Copy)]
@@ -370,11 +527,11 @@ struct TextureCheck {
 
 impl TextureChecks {
     const fn new() -> Self {
-        Self { textures: [TextureCheck { address: 0, wait: 0, left: 0 }; CHECKED_TEXTURES], bytes: 0, added: 0, replaced: 0 }
+        Self { textures: [TextureCheck { address: 0, wait: 0, left: 0 }; CHECKED_TEXTURES], bytes: 0 }
     }
 
     fn start_frame(&mut self) {
-        (self.bytes, self.added, self.replaced) = (0, 0, 0);
+        self.bytes = 0;
     }
 
     fn texture(&mut self, address: u32) -> &mut TextureCheck {
@@ -405,16 +562,6 @@ impl TextureChecks {
         texture.wait = if changed { 0 } else { (2 * texture.wait).clamp(1, MAX_CHECK_WAIT) };
         texture.left = texture.wait;
     }
-
-    /// Texels used by a draw are `new` now.
-    fn note_changes(&mut self, old: &[u8], new: &[u8]) {
-        for (old, new) in old.chunks(LINE_SIZE).zip(new.chunks(LINE_SIZE)) {
-            if old != new {
-                let blank = old.iter().all(|&byte| byte == old[0]);
-                *(if blank { &mut self.added } else { &mut self.replaced }) += 1;
-            }
-        }
-    }
 }
 
 /// Complete, immutable frame payload handed from capture thread to display thread.
@@ -439,10 +586,6 @@ pub struct SealedFrame {
     pub draw_count: u32,
     pub command_count: u32,
     pub first_draw_fb: u32,
-    /// Lines (64 bytes) of textures the game wrote after a draw had used
-    /// them: blank before, and not. The snapshot has them as they were last.
-    pub texels_added: u32,
-    pub texels_replaced: u32,
     pub snapshot: PageSnapshot,
 }
 
@@ -466,8 +609,6 @@ impl SealedFrame {
             draw_count: 0,
             command_count: 0,
             first_draw_fb: 0,
-            texels_added: 0,
-            texels_replaced: 0,
             snapshot: PageSnapshot::new(),
         }
     }
@@ -485,8 +626,6 @@ impl SealedFrame {
         self.draw_count = 0;
         self.command_count = 0;
         self.first_draw_fb = 0;
-        self.texels_added = 0;
-        self.texels_replaced = 0;
         self.snapshot.clear();
     }
 
@@ -497,8 +636,9 @@ impl SealedFrame {
     }
 
     /// Reads bytes for `ge-gxm`'s `GeRead` callback, serving the synthetic state-sync
-    /// list and CLUT from `sync_list`/`sync_clut` and everything else from `snapshot`.
-    pub fn read_sync_or_snapshot(&self, phys: u32, len: usize, staging: &mut [u8]) -> Option<*const u8> {
+    /// list and CLUT from `sync_list`/`sync_clut` and everything else from `snapshot`,
+    /// as of the last `STEP_MEMORY` (`version`, 0 before the first).
+    pub fn read_sync_or_snapshot(&self, version: u32, phys: u32, len: usize, staging: &mut [u8]) -> Option<*const u8> {
         let sync_bytes = (self.sync_words as usize) * 4;
         if phys >= SYNC_LIST_PC && phys.checked_add(len as u32)? <= SYNC_LIST_PC + sync_bytes as u32 {
             let off = (phys - SYNC_LIST_PC) as usize;
@@ -513,7 +653,7 @@ impl SealedFrame {
             // Safe: bounds verified against `clut_bytes <= MAX_SYNC_CLUT_WORDS * 4`.
             return Some(unsafe { bytes.add(off) });
         }
-        self.snapshot.read_range(phys, len, staging).map(|(p, _)| p)
+        self.snapshot.read_range(version, phys, len, staging).map(|(p, _)| p)
     }
 
     /// A register as the frame found it, for the log (None: not restored,
@@ -534,12 +674,38 @@ impl SealedFrame {
     }
 
     pub fn update_stall_or_resume(&mut self, stall: u32) -> bool {
-        if self.step_count > 0 {
-            self.steps[self.step_count as usize - 1].stall = stall;
-            true
-        } else {
-            self.push_step(GeStep { kind: STEP_RESUME, pc: 0, stall })
+        match self.steps[..self.step_count as usize].last_mut() {
+            Some(step) if matches!(step.kind, STEP_START | STEP_RESUME) => {
+                step.stall = stall;
+                true
+            }
+            _ => self.push_step(GeStep { kind: STEP_RESUME, pc: 0, stall }),
         }
+    }
+
+    /// Lets the version of memory added by an event hold from its first step
+    /// on. There were `before` steps when it began, the last with `stall`.
+    fn add_memory_step(&mut self, before: usize, stall: u32) -> bool {
+        let step = GeStep { kind: STEP_MEMORY, pc: self.snapshot.version as u32, stall: self.snapshot.texture_changed as u32 };
+        let count = self.step_count as usize;
+        // The event only moved the stall of the step before: that one ends
+        // where it did, and another goes on.
+        let resume = before.checked_sub(1).map(|last| &mut self.steps[last]).filter(|last| last.stall != stall).map(|last| {
+            let resumed = GeStep { kind: STEP_RESUME, pc: 0, stall: last.stall };
+            last.stall = stall;
+            resumed
+        });
+        let added = 1 + resume.is_some() as usize;
+        if count + added > MAX_STEPS {
+            return false;
+        }
+        self.steps.copy_within(before..count, before + added);
+        self.steps[before] = step;
+        if let Some(resume) = resume {
+            self.steps[before + 1] = resume;
+        }
+        self.step_count += added as u32;
+        true
     }
 
     pub fn finish_last_step(&mut self) {
@@ -548,14 +714,12 @@ impl SealedFrame {
         }
     }
 
-    /// Collects sorted physical addresses of all present snapshot pages into `out`.
+    /// Collects the physical addresses of all present snapshot pages into
+    /// `out`, sorted, each with the first version it holds for in its low bits.
     pub fn sorted_page_addrs(&self, out: &mut [u32; MAX_PAGES]) -> usize {
-        let mut n = 0usize;
-        for &k in &self.snapshot.keys {
-            if k != EMPTY_KEY && n < MAX_PAGES {
-                out[n] = k;
-                n += 1;
-            }
+        let n = self.snapshot.page_count();
+        for (index, out) in out[..n].iter_mut().enumerate() {
+            *out = self.snapshot.addresses[index] | self.snapshot.since[index] as u32;
         }
         out[..n].sort_unstable();
         n
@@ -597,7 +761,7 @@ impl SealedFrame {
         write(&(n as u32).to_le_bytes())?;
         for &addr in &keys[..n] {
             write(&addr.to_le_bytes())?;
-            if let Some(page) = self.snapshot.find_page(addr) {
+            if let Some(page) = self.snapshot.find_page_in(addr, addr % PAGE_SIZE as u32) {
                 write(page)?;
             }
         }
@@ -609,25 +773,26 @@ impl SealedFrame {
     pub fn canonical_trace_sha256(&self) -> ([u8; 32], u32, u32) {
         struct EvidenceMem<'a> {
             frame: &'a SealedFrame,
+            version: u32,
         }
         impl PspMemory for EvidenceMem<'_> {
             fn read_u32(&mut self, addr: u32) -> Option<u32> {
                 let mut buf = [0u8; 4];
-                let ptr = self.frame.read_sync_or_snapshot(physical(addr), 4, &mut buf)?;
+                let ptr = self.frame.read_sync_or_snapshot(self.version, physical(addr), 4, &mut buf)?;
                 let mut b = [0u8; 4];
                 unsafe { core::ptr::copy_nonoverlapping(ptr, b.as_mut_ptr(), 4) };
                 Some(u32::from_le_bytes(b))
             }
             fn read_u16(&mut self, addr: u32) -> Option<u16> {
                 let mut buf = [0u8; 2];
-                let ptr = self.frame.read_sync_or_snapshot(physical(addr), 2, &mut buf)?;
+                let ptr = self.frame.read_sync_or_snapshot(self.version, physical(addr), 2, &mut buf)?;
                 let mut b = [0u8; 2];
                 unsafe { core::ptr::copy_nonoverlapping(ptr, b.as_mut_ptr(), 2) };
                 Some(u16::from_le_bytes(b))
             }
             fn read_u8(&mut self, addr: u32) -> Option<u8> {
                 let mut buf = [0u8; 1];
-                let ptr = self.frame.read_sync_or_snapshot(physical(addr), 1, &mut buf)?;
+                let ptr = self.frame.read_sync_or_snapshot(self.version, physical(addr), 1, &mut buf)?;
                 Some(unsafe { *ptr })
             }
             fn read_words(&mut self, addr: u32, out: &mut [u32]) -> Option<()> {
@@ -638,7 +803,7 @@ impl SealedFrame {
                     let page_off = (cur & (PAGE_SIZE as u32 - 1)) as usize;
                     let take = (PAGE_SIZE - page_off).min(bytes - done);
                     let mut tmp = [0u8; PAGE_SIZE];
-                    let ptr = self.frame.read_sync_or_snapshot(cur, take, &mut tmp[..take])?;
+                    let ptr = self.frame.read_sync_or_snapshot(self.version, cur, take, &mut tmp[..take])?;
                     unsafe { core::ptr::copy_nonoverlapping(ptr, out.as_mut_ptr().cast::<u8>().add(done), take) };
                     done += take;
                     cur = cur.wrapping_add(take as u32);
@@ -666,7 +831,7 @@ impl SealedFrame {
                 }
             }
         }
-        let mut mem = EvidenceMem { frame: self };
+        let mut mem = EvidenceMem { frame: self, version: 0 };
         let mut ge = GeState::new();
         let mut vis = HashVisitor { h: crate::sha256::Sha256::new(), zbp: 0, zbw: 0 };
         let mut active: Option<DisplayList> = None;
@@ -686,7 +851,9 @@ impl SealedFrame {
             vis.h.update(&step.kind.to_le_bytes());
             vis.h.update(&step.pc.to_le_bytes());
             vis.h.update(&step.stall.to_le_bytes());
-            if step.kind == STEP_SAVE {
+            if step.kind == STEP_MEMORY {
+                mem.version = step.pc;
+            } else if step.kind == STEP_SAVE {
                 saved.save(step.pc, &ge);
             } else if step.kind == STEP_RESTORE {
                 saved.restore(step.pc, &mut ge);
@@ -716,25 +883,26 @@ impl SealedFrame {
     pub fn canonical_render_input_sha256(&self) -> [u8; 32] {
         struct EvidenceMem<'a> {
             frame: &'a SealedFrame,
+            version: u32,
         }
         impl PspMemory for EvidenceMem<'_> {
             fn read_u32(&mut self, addr: u32) -> Option<u32> {
                 let mut buf = [0u8; 4];
-                let ptr = self.frame.read_sync_or_snapshot(physical(addr), 4, &mut buf)?;
+                let ptr = self.frame.read_sync_or_snapshot(self.version, physical(addr), 4, &mut buf)?;
                 let mut b = [0u8; 4];
                 unsafe { core::ptr::copy_nonoverlapping(ptr, b.as_mut_ptr(), 4) };
                 Some(u32::from_le_bytes(b))
             }
             fn read_u16(&mut self, addr: u32) -> Option<u16> {
                 let mut buf = [0u8; 2];
-                let ptr = self.frame.read_sync_or_snapshot(physical(addr), 2, &mut buf)?;
+                let ptr = self.frame.read_sync_or_snapshot(self.version, physical(addr), 2, &mut buf)?;
                 let mut b = [0u8; 2];
                 unsafe { core::ptr::copy_nonoverlapping(ptr, b.as_mut_ptr(), 2) };
                 Some(u16::from_le_bytes(b))
             }
             fn read_u8(&mut self, addr: u32) -> Option<u8> {
                 let mut buf = [0u8; 1];
-                let ptr = self.frame.read_sync_or_snapshot(physical(addr), 1, &mut buf)?;
+                let ptr = self.frame.read_sync_or_snapshot(self.version, physical(addr), 1, &mut buf)?;
                 Some(unsafe { *ptr })
             }
             fn read_words(&mut self, addr: u32, out: &mut [u32]) -> Option<()> {
@@ -745,7 +913,7 @@ impl SealedFrame {
                     let page_off = (cur & (PAGE_SIZE as u32 - 1)) as usize;
                     let take = (PAGE_SIZE - page_off).min(bytes - done);
                     let mut tmp = [0u8; PAGE_SIZE];
-                    let ptr = self.frame.read_sync_or_snapshot(cur, take, &mut tmp[..take])?;
+                    let ptr = self.frame.read_sync_or_snapshot(self.version, cur, take, &mut tmp[..take])?;
                     unsafe { core::ptr::copy_nonoverlapping(ptr, out.as_mut_ptr().cast::<u8>().add(done), take) };
                     done += take;
                     cur = cur.wrapping_add(take as u32);
@@ -758,6 +926,7 @@ impl SealedFrame {
             h: crate::sha256::Sha256,
             tex_seen: [(u32, u32); 16],
             tex_seen_len: usize,
+            version: u32,
         }
         impl RenderVisitor<'_> {
             fn hash_range(&mut self, tag: u8, addr: u32, bytes: u32) {
@@ -775,7 +944,7 @@ impl SealedFrame {
                 while done < bytes {
                     let page_off = (cur & (PAGE_SIZE as u32 - 1)) as usize;
                     let take = (PAGE_SIZE - page_off).min((bytes - done) as usize);
-                    if let Some(ptr) = self.frame.read_sync_or_snapshot(cur, take, &mut tmp[..take]) {
+                    if let Some(ptr) = self.frame.read_sync_or_snapshot(self.version, cur, take, &mut tmp[..take]) {
                         self.h.update(&[1u8]);
                         let slice = unsafe { core::slice::from_raw_parts(ptr, take) };
                         self.h.update(slice);
@@ -941,9 +1110,9 @@ impl SealedFrame {
         for &w in &self.sync_clut[..cw] {
             h.update(&w.to_le_bytes());
         }
-        let mut mem = EvidenceMem { frame: self };
+        let mut mem = EvidenceMem { frame: self, version: 0 };
         let mut ge = GeState::new();
-        let mut vis = RenderVisitor { frame: self, h, tex_seen: [(0, 0); 16], tex_seen_len: 0 };
+        let mut vis = RenderVisitor { frame: self, h, tex_seen: [(0, 0); 16], tex_seen_len: 0, version: 0 };
         let mut active: Option<DisplayList> = None;
         let mut saved = ContextTable::new();
         let mut commands = 0u32;
@@ -952,7 +1121,10 @@ impl SealedFrame {
             let _ = walk(&mut list, &mut ge, &mut mem, &mut vis, MAX_COMMANDS_PER_WALK, &mut commands);
         }
         for (idx, step) in self.steps[..sc].iter().enumerate() {
-            if step.kind == STEP_SAVE {
+            if step.kind == STEP_MEMORY {
+                (mem.version, vis.version) = (step.pc, step.pc);
+                vis.tex_seen_len = 0;
+            } else if step.kind == STEP_SAVE {
                 saved.save(step.pc, &ge);
             } else if step.kind == STEP_RESTORE {
                 saved.restore(step.pc, &mut ge);
@@ -1181,9 +1353,11 @@ struct HarvestMemory<'a, S: HarvestSource> {
     /// The page read last and where it is: most reads go on in it.
     last_page: (u32, usize),
     checks: &'a mut TextureChecks,
+    /// Where the list being walked stops. What was read past it wasn't used.
+    stall: u32,
 }
 
-impl<S: HarvestSource> HarvestMemory<'_, S> {
+impl<'a, S: HarvestSource> HarvestMemory<'a, S> {
     /// Makes the snapshot hold the page of `phys`, and its lines `lines` (a
     /// bit each) as the game left them before the event being handled.
     /// Returns where the page is.
@@ -1203,8 +1377,8 @@ impl<S: HarvestSource> HarvestMemory<'_, S> {
                 }
             }
         };
+        let index = self.refresh_lines(index, page_addr, lines);
         self.last_page = (page_addr, index);
-        self.refresh_lines(index, page_addr, lines);
         Some(index)
     }
 
@@ -1222,19 +1396,22 @@ impl<S: HarvestSource> HarvestMemory<'_, S> {
             let first = self.snapshot.add_keys(page_addr, copied);
             self.snapshot.written[first..first + copied].fill(written);
             self.snapshot.fresh_lines[first..first + copied].fill(u16::MAX);
-            self.keep_called_lists(page_addr, (copied * PAGE_SIZE) as u32);
+            for page in 0..if self.called_count > 0 { copied } else { 0 } {
+                keep_called_lists(self.called(), page_addr + (page * PAGE_SIZE) as u32, &mut self.snapshot.pages[first + page]);
+            }
         }
         copied
     }
 
     /// Copies lines of a held page again if the game may have written them
-    /// since: the event handled now came after the copy.
+    /// since: the event handled now came after the copy. Returns where the
+    /// page is now.
     #[inline]
-    fn refresh_lines(&mut self, index: usize, page_addr: u32, lines: u16) {
-        let current = self.source.event_number().wrapping_sub(self.snapshot.written[index]) as i32 <= 0;
+    fn refresh_lines(&mut self, mut index: usize, page_addr: u32, lines: u16) -> usize {
+        let current = self.is_current(index);
         let mut stale = if current { lines & !self.snapshot.fresh_lines[index] } else { lines };
         if stale == 0 {
-            return;
+            return index;
         }
         let written = self.source.events_written();
         let mut fresh = if current { self.snapshot.fresh_lines[index] } else { 0 };
@@ -1246,9 +1423,9 @@ impl<S: HarvestSource> HarvestMemory<'_, S> {
             let (from, to) = (first * LINE_SIZE, (first + run) * LINE_SIZE);
             let mut copy = [0u8; PAGE_SIZE];
             if self.source.read_lines(page_addr + from as u32, &mut copy[..to - from]) {
-                self.snapshot.pages[index][from..to].copy_from_slice(&copy[..to - from]);
+                keep_called_lists(self.called(), page_addr + from as u32, &mut copy[..to - from]);
+                index = self.snapshot.store(index, from, &copy[..to - from], fresh);
                 fresh |= bits as u16;
-                self.keep_called_lists(page_addr + from as u32, (to - from) as u32);
             }
         }
         if fresh != 0 {
@@ -1257,6 +1434,21 @@ impl<S: HarvestSource> HarvestMemory<'_, S> {
             }
             self.snapshot.fresh_lines[index] = fresh;
         }
+        index
+    }
+
+    /// Whether what the page's `fresh_lines` hold is new enough for this event.
+    #[inline]
+    fn is_current(&self, index: usize) -> bool {
+        self.source.event_number().wrapping_sub(self.snapshot.written[index]) as i32 <= 0
+    }
+
+    fn fresh_lines(&self, index: usize) -> u16 {
+        if self.is_current(index) { self.snapshot.fresh_lines[index] } else { 0 }
+    }
+
+    fn called(&self) -> &'a [CalledPatch] {
+        &self.called[..self.called_count]
     }
 
     /// Copies the texture at `start`, held in `slot`, again if it is due
@@ -1272,81 +1464,56 @@ impl<S: HarvestSource> HarvestMemory<'_, S> {
         let mut done = 0;
         while done < pages {
             let written = self.source.events_written();
-            let PageSnapshot { pages: all, keys, indices, written: written_at, fresh_lines, count, .. } = &mut *self.snapshot;
-            // The pages after the last one held are free to copy to.
-            let (held, free) = all.split_at_mut(*count as usize);
-            let here = free.len().min(pages - done);
-            let address = first + (done * PAGE_SIZE) as u32;
-            let copied = if here == 0 { 0 } else { self.source.read_pages(address, &mut free[..here]) };
+            // The end of the pages is free to copy to. Each of them may need a
+            // new version, at the start of what is free.
+            let free = MAX_PAGES - self.snapshot.count as usize;
+            let here = (free / 2).min(pages - done);
+            let (address, staged) = (first + (done * PAGE_SIZE) as u32, MAX_PAGES - here);
+            let copied = if here == 0 { 0 } else { self.source.read_pages(address, &mut self.snapshot.pages[staged..]) };
             if copied == 0 {
                 break;
             }
-            for (page, new) in free[..copied].iter().enumerate() {
+            for page in 0..copied {
                 let address = address + (page * PAGE_SIZE) as u32;
-                let Some(index) = PageSnapshot::index_in(keys, indices, address) else { continue };
+                let Some(index) = self.snapshot.index_of(address) else { continue };
+                keep_called_lists(self.called(), address, &mut self.snapshot.pages[staged + page]);
                 // Only the texture's bytes: the page's others may be of a
                 // list or vertices, which are copied when they are read.
-                let from = start.saturating_sub(address) as usize;
+                let from = start.saturating_sub(address) as usize & !3;
+                let fresh = self.fresh_lines(index);
                 let to = PAGE_SIZE.min((start + bytes - address) as usize);
-                if held[index][from..to] != new[from..to] {
-                    self.checks.note_changes(&held[index][from..to], &new[from..to]);
-                    held[index][from..to].copy_from_slice(&new[from..to]);
+                let mut index = index;
+                if self.snapshot.pages[index][from..to] != self.snapshot.pages[staged + page][from..to] {
+                    let new = self.snapshot.pages[staged + page];
+                    index = self.snapshot.store(index, from, &new[from..to], fresh);
                     changed = true;
                 }
                 if to - from == PAGE_SIZE {
-                    written_at[index] = written;
-                    fresh_lines[index] = u16::MAX;
+                    self.snapshot.written[index] = written;
+                    self.snapshot.fresh_lines[index] = u16::MAX;
                 }
             }
             done += copied;
         }
         self.checks.note(start, changed);
-        if changed {
-            self.keep_called_lists(first, (pages * PAGE_SIZE) as u32);
-        }
+        self.last_page = (EMPTY_KEY, 0);
     }
 
-    fn keep_called_lists_in_held_pages(&mut self) {
-        for i in 0..self.called_count {
-            let page_addr = self.called[i].address & !(PAGE_SIZE as u32 - 1);
-            for page_addr in [page_addr, page_addr + PAGE_SIZE as u32] {
-                if self.snapshot.find_page(page_addr).is_some() {
-                    self.keep_called_lists(page_addr, PAGE_SIZE as u32);
-                }
+    /// The game wrote the called list `patch` where a page is held already.
+    fn keep_called_list(&mut self, patch: &CalledPatch) {
+        for (i, word) in patch.words.iter().enumerate() {
+            let address = patch.address.wrapping_add(4 * i as u32);
+            if let Some(index) = self.snapshot.index_of(address) {
+                let fresh = self.fresh_lines(index);
+                self.snapshot.store(index, address as usize % PAGE_SIZE, &word.to_le_bytes(), fresh);
             }
         }
-    }
-
-    /// Puts the words the plugin sent for lists on the game's stack over what
-    /// was just copied there.
-    fn keep_called_lists(&mut self, start: u32, bytes: u32) {
-        for patch in &self.called[..self.called_count] {
-            for (i, &word) in patch.words.iter().enumerate() {
-                let address = patch.address.wrapping_add(4 * i as u32);
-                if address.wrapping_sub(start) < bytes {
-                    self.snapshot.patch_words(address, &[word]);
-                }
-            }
-        }
-    }
-}
-
-impl<S: HarvestSource> PspMemory for HarvestMemory<'_, S> {
-    fn read_u32(&mut self, address: u32) -> Option<u32> {
-        let p = normalize_phys(address);
-        if p & 3 != 0 {
-            return None;
-        }
-        let off = p as usize % PAGE_SIZE;
-        let index = self.ensure_lines(p, 1 << (off / LINE_SIZE))?;
-        let page = &self.snapshot.pages[index];
-        Some(u32::from_le_bytes([page[off], page[off + 1], page[off + 2], page[off + 3]]))
     }
 
     /// Pages held already stay as they are: textures are too big to copy
     /// again for every draw. The others are copied side by side, since one
     /// large copy out of PSP memory is several times faster than many small.
-    fn hold(&mut self, address: u32, bytes: u32) {
+    fn hold_pages(&mut self, address: u32, bytes: u32) {
         let start = normalize_phys(address);
         let Some(last) = start.checked_add(bytes.max(1) - 1) else { return };
         let slot = PageSnapshot::held_slot(start);
@@ -1381,29 +1548,78 @@ impl<S: HarvestSource> PspMemory for HarvestMemory<'_, S> {
         }
     }
 
-    fn hold_texture(&mut self, address: u32, bytes: u32) {
+    /// `hold`; `after_flush`: a range held before is looked at again only if
+    /// the texture cache was flushed since.
+    fn hold_range(&mut self, address: u32, bytes: u32, after_flush: bool) {
         let start = normalize_phys(address);
         let slot = PageSnapshot::held_slot(start);
         let flushes = self.snapshot.flushes;
         let before = self.snapshot.held[slot] == (start, bytes);
-        self.hold(address, bytes);
+        if !before {
+            self.hold_pages(address, bytes);
+        }
         // Video memory is what the GE draws and copies into, and ge-gxm does
         // that itself.
-        let in_ram = start >= RAM_START && start.checked_add(bytes).is_some_and(|end| end <= RAM_END);
-        if in_ram && !before {
-            // Pages of it may be older, held for something else.
-            let first = start & !(PAGE_SIZE as u32 - 1);
-            let copied = (first..start + bytes).step_by(PAGE_SIZE).filter_map(|page| self.snapshot.index_of(page));
-            let newest = self.source.events_written();
-            let age = copied.map(|index| newest.wrapping_sub(self.snapshot.written[index])).max();
-            self.snapshot.held_written[slot] = newest.wrapping_sub(age.unwrap_or(0));
-        } else if in_ram && self.snapshot.held_flushes[slot] != flushes {
-            // The game wrote an event since, and maybe texels before it.
+        if start < RAM_START || start.checked_add(bytes).is_none_or(|end| end > RAM_END) {
+            return;
+        }
+        if before && (!after_flush || self.snapshot.held_flushes[slot] != flushes) {
+            // The game wrote an event since, and maybe these bytes before it.
             if self.source.event_number().wrapping_sub(self.snapshot.held_written[slot]) as i32 > 0 {
                 self.recheck_texture(slot, start, bytes);
             }
         }
         self.snapshot.held_flushes[slot] = flushes;
+        if before {
+            return;
+        }
+        let first = start & !(PAGE_SIZE as u32 - 1);
+        let newest = self.source.events_written();
+        let mut age = 0;
+        for page in (first..start + bytes).step_by(PAGE_SIZE) {
+            let Some(index) = self.snapshot.index_of(page) else { continue };
+            // Pages of it may be older, held for something else.
+            age = age.max(newest.wrapping_sub(self.snapshot.written[index]));
+            let from = start.saturating_sub(page) as usize;
+            self.snapshot.note_used(index, from, PAGE_SIZE.min((start + bytes - page) as usize));
+            self.snapshot.textured[index] = true;
+        }
+        self.snapshot.held_written[slot] = newest.wrapping_sub(age);
+    }
+}
+
+/// Puts the words the plugin sent for lists on the game's stack over what was
+/// just copied from `start` on.
+fn keep_called_lists(called: &[CalledPatch], start: u32, bytes: &mut [u8]) {
+    for patch in called {
+        for (i, word) in patch.words.iter().enumerate() {
+            let at = patch.address.wrapping_add(4 * i as u32).wrapping_sub(start) as usize;
+            if at < bytes.len() {
+                bytes[at..at + 4].copy_from_slice(&word.to_le_bytes());
+            }
+        }
+    }
+}
+
+impl<S: HarvestSource> PspMemory for HarvestMemory<'_, S> {
+    fn read_u32(&mut self, address: u32) -> Option<u32> {
+        let p = normalize_phys(address);
+        if p & 3 != 0 {
+            return None;
+        }
+        let off = p as usize % PAGE_SIZE;
+        let index = self.ensure_lines(p, 1 << (off / LINE_SIZE))?;
+        self.snapshot.note_used(index, off, off + 4);
+        let page = &self.snapshot.pages[index];
+        Some(u32::from_le_bytes([page[off], page[off + 1], page[off + 2], page[off + 3]]))
+    }
+
+    fn hold(&mut self, address: u32, bytes: u32) {
+        self.hold_range(address, bytes, false);
+    }
+
+    fn hold_texture(&mut self, address: u32, bytes: u32) {
+        self.hold_range(address, bytes, true);
     }
 
     fn flush_textures(&mut self) {
@@ -1430,12 +1646,17 @@ impl<S: HarvestSource> PspMemory for HarvestMemory<'_, S> {
                 if self.copy_pages(first, missing) < missing {
                     return;
                 }
+                let held = self.snapshot.count as usize - missing;
+                for index in 0..missing {
+                    let end = (end - page) as usize - index * PAGE_SIZE;
+                    self.snapshot.note_used(held + index, if index == 0 { from * LINE_SIZE } else { 0 }, end.min(PAGE_SIZE));
+                }
                 at = page.saturating_add((missing * PAGE_SIZE) as u32);
                 continue;
             }
-            if self.ensure_lines(page, lines).is_none() {
-                return;
-            }
+            let Some(index) = self.ensure_lines(page, lines) else { return };
+            let from = start.saturating_sub(page) as usize % PAGE_SIZE;
+            self.snapshot.note_used(index, from, PAGE_SIZE.min((end - page) as usize));
             at = page.saturating_add(PAGE_SIZE as u32);
         }
     }
@@ -1451,6 +1672,10 @@ impl<S: HarvestSource> PspMemory for HarvestMemory<'_, S> {
             let off = at as usize % PAGE_SIZE;
             let bytes = (LINE_SIZE - off % LINE_SIZE).min(4 * (out.len() - done));
             let index = self.ensure_lines(at, 1 << (off / LINE_SIZE))?;
+            // A list's line is read whole; its words from the stall address
+            // on come later.
+            let used = if self.stall >= p { bytes.min(self.stall.saturating_sub(at) as usize) } else { bytes };
+            self.snapshot.note_used(index, off, off + used);
             for (word, from) in out[done..].iter_mut().zip(self.snapshot.pages[index][off..off + bytes].chunks_exact(4)) {
                 *word = u32::from_le_bytes([from[0], from[1], from[2], from[3]]);
             }
@@ -1592,6 +1817,7 @@ struct SyncVisitor<'a> {
     first_draw_fb: &'a mut u32,
     clut_blocks: &'a mut u32,
     clut_words: &'a mut [u32; MAX_SYNC_CLUT_WORDS],
+    actions: Option<PlainActions>,
 }
 
 impl SyncVisitor<'_> {
@@ -1619,7 +1845,6 @@ impl SyncVisitor<'_> {
             return;
         }
         let addr = ge.clut_address();
-        touch_range(memory, addr, blocks * 32);
         let words = (blocks * 8) as usize;
         if words <= self.clut_words.len() && memory.read_words(addr, &mut self.clut_words[..words]).is_some() {
             *self.clut_blocks = blocks;
@@ -1672,6 +1897,11 @@ impl CommandVisitor for SyncVisitor<'_> {
     #[inline]
     fn wants(&self, opcode: u8) -> bool {
         matches!(opcode, op::PRIM | op::BEZIER | op::SPLINE | op::BOUNDING_BOX | op::CLUT_LOAD | op::TRANSFER_START | TEXTURE_FLUSH)
+    }
+
+    #[inline]
+    fn plain_actions(&self) -> Option<PlainActions> {
+        self.actions
     }
 
     #[inline]
@@ -1767,6 +1997,8 @@ pub struct GeCapture {
     /// The snapshot stays as the frame found it, ge-gxm does the transfers.
     writes: GeWrites,
     checks: TextureChecks,
+    /// Worked out at the first walk.
+    actions: Option<PlainActions>,
     frames_completed: u32,
     session_reset_pending: bool,
     needs_state_sync: bool,
@@ -1820,6 +2052,7 @@ impl GeCapture {
             called_count: 0,
             writes: GeWrites::redirects_only(),
             checks: TextureChecks::new(),
+            actions: None,
             frames_completed: 0,
             session_reset_pending: true,
             needs_state_sync: false,
@@ -1916,6 +2149,23 @@ impl GeCapture {
         frame: &mut SealedFrame,
         source: &mut S,
     ) -> bool {
+        let before = frame.step_count as usize;
+        let stall = before.checked_sub(1).map_or(0, |last| frame.steps[last].stall);
+        frame.snapshot.start_event(before + SPARE_STEPS <= MAX_STEPS);
+        let is_complete = self.handle_event(event_type, args, frame, source);
+        if frame.snapshot.is_new_version && !frame.add_memory_step(before, stall) {
+            self.step_overflow = true;
+        }
+        is_complete
+    }
+
+    fn handle_event<S: HarvestSource>(
+        &mut self,
+        event_type: u32,
+        args: [u32; 4],
+        frame: &mut SealedFrame,
+        source: &mut S,
+    ) -> bool {
         match event_type {
             EVENT_LIST_ENQUEUE | EVENT_LIST_ENQUEUE_HEAD => {
                 let (list_addr, stall, id, context) = (args[0], args[1], args[2] as i32, args[3]);
@@ -1977,8 +2227,9 @@ impl GeCapture {
                     read_failed: false,
                     last_page: (EMPTY_KEY, 0),
                     checks: &mut self.checks,
+                    stall: 0,
                 }
-                .keep_called_lists_in_held_pages();
+                .keep_called_list(&patch);
                 false
             }
             EVENT_GE_SAVE_CONTEXT => {
@@ -2163,6 +2414,7 @@ impl GeCapture {
                 read_failed: false,
                 last_page: (EMPTY_KEY, 0),
                 checks: &mut self.checks,
+                stall: self.queue[0].stall.map_or(0, normalize_phys),
             };
             let mut visitor = SyncVisitor {
                 draw_count: &mut self.draw_count,
@@ -2171,7 +2423,12 @@ impl GeCapture {
                 first_draw_fb: &mut self.first_draw_fb,
                 clut_blocks: &mut self.clut_blocks,
                 clut_words: &mut self.clut_words,
+                actions: self.actions,
             };
+            if visitor.actions.is_none() {
+                self.actions = Some(PlainActions::for_visitor(&visitor));
+                visitor.actions = self.actions;
+            }
             let mut executed = 0u32;
             let mut view = Overlaid { writes: &mut self.writes, inner: &mut memory };
             let result = walk(&mut self.queue[0], &mut self.ge, &mut view, &mut visitor, MAX_COMMANDS_PER_WALK, &mut executed);
@@ -2234,7 +2491,6 @@ impl GeCapture {
         frame.draw_count = self.draw_count;
         frame.command_count = self.command_count;
         frame.first_draw_fb = self.first_draw_fb;
-        (frame.texels_added, frame.texels_replaced) = (self.checks.added, self.checks.replaced);
 
         let in_vram = (VRAM_START..VRAM_END).contains(&display_addr);
         let drew = self.draw_count > 0;
@@ -2739,14 +2995,14 @@ mod tests {
         assert!(snap.insert_page(0x0880_0000, &p0));
         assert!(snap.insert_page(0x0880_0400, &p1));
         let mut staging = [0u8; 16];
-        let (ptr, used) = snap.read_range(0x0880_03FC, 8, &mut staging).unwrap();
+        let (ptr, used) = snap.read_range(0, 0x0880_03FC, 8, &mut staging).unwrap();
         assert!(used);
         let got = unsafe { core::slice::from_raw_parts(ptr, 8) };
         assert_eq!(&got[..4], &0x1122_3344u32.to_le_bytes());
         assert_eq!(&got[4..], &0x5566_7788u32.to_le_bytes());
 
         // Single-page read is zero-copy.
-        let (_, used_single) = snap.read_range(0x0880_0000, 16, &mut staging).unwrap();
+        let (_, used_single) = snap.read_range(0, 0x0880_0000, 16, &mut staging).unwrap();
         assert!(!used_single);
     }
 
@@ -2860,7 +3116,7 @@ mod tests {
     }
 
     fn harvest<'a>(snapshot: &'a mut PageSnapshot, source: &'a mut MemSource) -> HarvestMemory<'a, MemSource> {
-        HarvestMemory { snapshot, source, called: &[], called_count: 0, read_failed: false, last_page: (EMPTY_KEY, 0), checks: Box::leak(Box::new(TextureChecks::new())) }
+        HarvestMemory { snapshot, source, called: &[], called_count: 0, read_failed: false, last_page: (EMPTY_KEY, 0), checks: Box::leak(Box::new(TextureChecks::new())), stall: 0 }
     }
 
     const FONT: u32 = 0x0890_0000;
@@ -2898,6 +3154,16 @@ mod tests {
         assert_eq!((frame.rejected, frame.draw_count), (0, glyphs.len() as u32));
     }
 
+    fn word_in(frame: &SealedFrame, version: u32, address: u32) -> u32 {
+        let page = frame.snapshot.find_page_in(address, version).unwrap();
+        let at = address as usize % PAGE_SIZE;
+        u32::from_le_bytes([page[at], page[at + 1], page[at + 2], page[at + 3]])
+    }
+
+    fn memory_steps(frame: &SealedFrame) -> Vec<GeStep> {
+        frame.steps[..frame.step_count as usize].iter().copied().filter(|step| step.kind == STEP_MEMORY).collect()
+    }
+
     fn held_word(frame: &SealedFrame, address: u32) -> u32 {
         let mut bytes = [0u8; 4];
         assert!(frame.snapshot.copy_into(address, &mut bytes));
@@ -2912,17 +3178,21 @@ mod tests {
         for &(address, word) in &glyphs {
             assert_eq!(held_word(&frame, address), word);
         }
-        assert_eq!((frame.texels_added, frame.texels_replaced), (11, 0));
+        // The first draw had only the first glyph.
+        assert_eq!(word_in(&frame, 0, glyphs[0].0), glyphs[0].1);
+        assert_eq!(word_in(&frame, 0, glyphs[1].0), 0);
+        assert_eq!(frame.snapshot.versions(), (11, 0));
+        assert!(memory_steps(&frame).iter().all(|step| step.stall != 0), "ge-gxm has to look at its textures again");
     }
 
-    /// The limit of one snapshot a frame: every draw gets the last content.
     #[test]
-    fn a_texture_rewritten_for_each_draw_is_counted() {
+    fn a_texture_rewritten_for_each_draw_has_a_version_for_each() {
         let (mut src, mut cap, mut frame) = (MemSource::new(), GeCapture::new(), SealedFrame::new());
-        // Each write leaves words of the one before in its line.
         draw_glyphs(&mut src, &mut cap, &mut frame, &[(FONT, 1), (FONT, 2), (FONT, 3)], true);
-        assert_eq!(held_word(&frame, FONT), 3);
-        assert_eq!((frame.texels_added, frame.texels_replaced), (0, 2));
+        assert_eq!([0, 1, 2].map(|version| word_in(&frame, version, FONT)), [1, 2, 3]);
+        let kinds: Vec<u32> = frame.steps[..frame.step_count as usize].iter().map(|step| step.kind).collect();
+        assert_eq!(kinds, [STEP_START, STEP_MEMORY, STEP_RESUME, STEP_MEMORY, STEP_RESUME]);
+        assert_eq!(frame.steps[0].stall, frame.steps[0].pc + 4 * 14, "the first draw ends where the game sent it");
     }
 
     #[test]
@@ -3228,5 +3498,193 @@ mod tests {
         let asked = cap.take_state_request();
         let next = state_check_frame(&mut cap, &mut src, &mut frame, 0x0880_2000, 3);
         assert!(asked, "not asked; next frame rejected bits {:x}, BASE {:06x}", next.0, next.1);
+    }
+
+    /// Memory as the GE would read it now.
+    struct Live<'a>(&'a MemSource);
+
+    impl PspMemory for Live<'_> {
+        fn read_u32(&mut self, address: u32) -> Option<u32> {
+            let address = physical(address);
+            let page = self.0.pages.get(&(address & !(PAGE_SIZE as u32 - 1)));
+            let at = address as usize % PAGE_SIZE;
+            Some(page.map_or(0, |page| u32::from_le_bytes([page[at], page[at + 1], page[at + 2], page[at + 3]])))
+        }
+    }
+
+    /// Memory as the renderer reads it from a sealed frame.
+    struct Sealed<'a>(&'a SealedFrame, u32);
+
+    impl PspMemory for Sealed<'_> {
+        fn read_u32(&mut self, address: u32) -> Option<u32> {
+            let mut staging = [0u8; 4];
+            let from = self.0.read_sync_or_snapshot(self.1, physical(address), 4, &mut staging)?;
+            Some(unsafe { from.cast::<u32>().read_unaligned() })
+        }
+    }
+
+    /// What each draw reads: vertices and indices.
+    #[derive(Default)]
+    struct Draws(Vec<Vec<u32>>);
+
+    impl CommandVisitor for Draws {
+        fn visit<M: PspMemory>(&mut self, command: Command, ge: &GeState, memory: &mut M) {
+            if command.opcode() == op::PRIM {
+                let count = command.data() & 0xFFFF;
+                let indices: Vec<u32> = match ge.vertex_format().index_format() {
+                    IndexFormat::None => (0..count).collect(),
+                    _ => (0..count).map(|i| memory.read_u16(ge.index_address + 2 * i).unwrap() as u32).collect(),
+                };
+                let words = ge.vertex_layout().size / 4;
+                self.0.push(indices.iter().flat_map(|index| (0..words).map(move |word| index * words + word))
+                    .map(|word| memory.read_u32(ge.vertex_address + 4 * word).unwrap_or(0xDEAD_BEEF)).collect());
+            }
+        }
+    }
+
+    /// The rule: each draw of a sealed frame reads what the GE read at that
+    /// draw, whatever the game writes where in between.
+    #[test]
+    fn every_draw_reads_memory_as_the_ge_did() {
+        let mut random = 7u32;
+        let mut below = move |limit: u32| {
+            random = random.wrapping_mul(0x0019_660D).wrapping_add(0x3C6E_F35F);
+            (random >> 8) % limit
+        };
+        let (mut frames, mut versions) = (0, 0);
+        let mut src = MemSource::new();
+        let mut cap = Box::new(GeCapture::new());
+        let mut frame = Box::new(SealedFrame::new());
+        let (mut ge, mut sealed_ge) = (GeState::new(), GeState::new());
+        for number in 0..300u32 {
+            frame.clear();
+            let (mut live, mut lists) = (Draws::default(), 1 + below(3));
+            while lists > 0 {
+                lists -= 1;
+                // Lists reuse one place, now and then within a frame.
+                let pc = 0x0880_0000 + below(2) * 0x100;
+                let mut at = pc;
+                let mut running: Option<DisplayList> = None;
+                let parts = 1 + below(12);
+                for part in 0..parts {
+                    let vertices = 0x0880_4000 + below(24) * 12;
+                    let indices = 0x0880_3FF0 + below(16) * 2;
+                    let mut words = vec![cmd(op::FRAMEBUFFER_POINTER, 0), cmd(op::FRAMEBUFFER_WIDTH, 0x04_0000 | 512), cmd(op::VERTEX_TYPE, 0x0080_0180 | below(2) << 12)];
+                    words.extend([cmd(op::BASE, 0x08_0000), cmd(op::INDEX_ADDRESS, indices), cmd(op::VERTEX_ADDRESS, vertices)]);
+                    words.extend((0..below(3)).map(|_| cmd(op::PRIM, 3 << 16 | below(8))));
+                    if part + 1 == parts {
+                        words.extend([cmd(op::FINISH, 0), cmd(op::END, 0)]);
+                    }
+                    src.write_words(at, &words);
+                    for _ in 0..below(4) {
+                        src.write_words(0x0880_4000 + below(100) * 4, &[below(3), below(1 << 20)]);
+                    }
+                    let small: Vec<u32> = (0..2).map(|_| below(6) | below(6) << 16).collect();
+                    src.write_words(0x0880_3FF0 + below(12) * 4, &small);
+                    at += 4 * words.len() as u32;
+                    let stall = if part + 1 == parts { 0 } else { at };
+                    if part == 0 {
+                        cap.handle_ring_event(EVENT_LIST_ENQUEUE, [pc, stall, 5, 0], &mut frame, &mut src);
+                    } else {
+                        cap.handle_ring_event(EVENT_STALL_UPDATE, [5, stall, 0, 0], &mut frame, &mut src);
+                    }
+                    let list = running.get_or_insert_with(|| DisplayList::new(5, pc, 0));
+                    list.set_stall(stall);
+                    walk(list, &mut ge, &mut Live(&src), &mut live, 10_000, &mut 0);
+                }
+            }
+            cap.handle_ring_event(EVENT_FRAMEBUFFER_FLIP, [VRAM_START, 512, 3, 1], &mut frame, &mut src);
+            assert_eq!(frame.rejected & !Reason::NoDraws.bit(), 0);
+            let mut sealed = Draws::default();
+            let mut memory = Sealed(&frame, 0);
+            let mut running: Option<DisplayList> = None;
+            for step in &frame.steps[..frame.step_count as usize] {
+                match step.kind {
+                    STEP_MEMORY => memory.1 = step.pc,
+                    STEP_START => {
+                        assert!(running.is_none());
+                        running = Some(DisplayList::new(5, step.pc, step.stall));
+                    }
+                    _ => running.as_mut().unwrap().set_stall(step.stall),
+                }
+                if step.kind != STEP_MEMORY {
+                    let result = walk(running.as_mut().unwrap(), &mut sealed_ge, &mut memory, &mut sealed, 10_000, &mut 0);
+                    if result != WalkResult::Stalled {
+                        assert_eq!(result, WalkResult::Finished);
+                        running = None;
+                    }
+                }
+            }
+            assert_eq!(live.0, sealed.0, "frame {number}");
+            let (more, overwritten) = frame.snapshot.versions();
+            assert_eq!(overwritten, 0);
+            frames += (more != 0) as u32;
+            versions += more;
+        }
+        assert!(frames > 100 && versions > 500, "{frames} {versions}");
+    }
+
+    #[test]
+    fn an_upload_rewritten_within_a_frame_is_held_as_each_transfer_read_it() {
+        let (mut src, mut cap, mut frame) = (MemSource::new(), Box::new(GeCapture::new()), Box::new(SealedFrame::new()));
+        let (pc, source, area) = (0x0880_0000u32, 0x0890_0000u32, 0x0416_0000u32);
+        // One buffer in RAM, filled again for each of three uploads; each is
+        // drawn from where it went in VRAM.
+        let mut at = pc;
+        for part in 0..3u32 {
+            src.write_words(source, &[100 + part; 32]);
+            let mut words = vec![cmd(op::FRAMEBUFFER_POINTER, 0), cmd(op::FRAMEBUFFER_WIDTH, 0x04_0000 | 512), cmd(op::VERTEX_TYPE, 0x0080_0180)];
+            words.extend(upload(source, area, 128));
+            words.extend([cmd(op::BASE, 0x04_0000), cmd(op::VERTEX_ADDRESS, area & 0xFF_FFFF), cmd(op::PRIM, 3 << 16 | 3)]);
+            if part == 2 {
+                words.extend([cmd(op::FINISH, 0), cmd(op::END, 0)]);
+            }
+            src.write_words(at, &words);
+            at += 4 * words.len() as u32;
+            let stall = if part == 2 { 0 } else { at };
+            let event = if part == 0 { (EVENT_LIST_ENQUEUE, [pc, stall, 1, 0]) } else { (EVENT_STALL_UPDATE, [1, stall, 0, 0]) };
+            cap.handle_ring_event(event.0, event.1, &mut frame, &mut src);
+        }
+        assert!(cap.handle_ring_event(EVENT_FRAMEBUFFER_FLIP, [VRAM_START, 512, 3, 1], &mut frame, &mut src));
+        assert_eq!((frame.rejected, frame.snapshot.versions()), (0, (2, 0)));
+        for version in 0..3 {
+            assert_eq!(Sealed(&frame, version).read_u32(source), Some(100 + version));
+        }
+        // The renderer uploads them itself.
+        assert!(frame.snapshot.find_page(area).is_none());
+
+        // A recorded frame keeps the versions.
+        let mut addresses = Box::new([0; MAX_PAGES]);
+        let count = frame.sorted_page_addrs(&mut addresses);
+        let mut loaded = Box::new(PageSnapshot::new());
+        for &address in &addresses[..count] {
+            assert!(loaded.insert_version(address, frame.snapshot.find_page_in(address, address % PAGE_SIZE as u32).unwrap()));
+        }
+        assert_eq!(loaded.page_count(), frame.snapshot.page_count());
+        for &address in &addresses[..count] {
+            for version in 0..3 {
+                assert_eq!(loaded.find_page_in(address, version), frame.snapshot.find_page_in(address, version));
+            }
+        }
+    }
+
+    #[test]
+    fn without_room_for_versions_the_newest_bytes_are_kept_and_counted() {
+        let (mut src, mut cap, mut frame) = (MemSource::new(), GeCapture::new(), SealedFrame::new());
+        let (pc, vertices) = (0x0880_0000u32, 0x0881_0000);
+        for part in 0..600u32 {
+            let words = [make_frame_list(VRAM_START, vertices)[..8].to_vec(), vec![cmd(op::FINISH, 0), cmd(op::END, 0)]].concat();
+            src.write_words(vertices, &[part + 1]);
+            src.write_words(pc + part * 32, &words[..8 + 2 * (part == 599) as usize]);
+            let stall = if part == 599 { 0 } else { pc + (part + 1) * 32 };
+            let event = if part == 0 { (EVENT_LIST_ENQUEUE, [pc, stall, 1, 0]) } else { (EVENT_STALL_UPDATE, [1, stall, 0, 0]) };
+            cap.handle_ring_event(event.0, event.1, &mut frame, &mut src);
+        }
+        assert!(cap.handle_ring_event(EVENT_FRAMEBUFFER_FLIP, [VRAM_START, 512, 3, 1], &mut frame, &mut src));
+        assert_eq!(frame.rejected, 0);
+        let (versions, overwritten) = frame.snapshot.versions();
+        assert_eq!(versions + overwritten, 599);
+        assert!(overwritten > 0 && frame.step_count as usize <= MAX_STEPS);
+        assert_eq!(held_word(&frame, vertices), 600);
     }
 }

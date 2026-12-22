@@ -927,6 +927,11 @@ impl<T: CommandVisitor> CommandVisitor for &mut T {
     }
 
     #[inline]
+    fn plain_actions(&self) -> Option<crate::display_list::PlainActions> {
+        (**self).plain_actions()
+    }
+
+    #[inline]
     fn batches_prims(&self) -> bool {
         (**self).batches_prims()
     }

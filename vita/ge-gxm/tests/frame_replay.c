@@ -17,10 +17,12 @@
 enum {
     RAM = 0x08000000, RAM_BYTES = 64 << 20, VRAM = 0x04000000, VRAM_BYTES = 2 << 20, PAGE = 1024,
     /* core/src/ge_capture.rs */
-    SYNC_LIST = 0x0bffe000, SYNC_CLUT = 0x0bfff000, SYNC_WORDS = 512, MAX_STEPS = 128,
-    START = 1, SAVE = 3, RESTORE = 4,
+    SYNC_LIST = 0x0bffe000, SYNC_CLUT = 0x0bfff000, SYNC_WORDS = 512, MAX_STEPS = 512,
+    START = 1, SAVE = 3, RESTORE = 4, MEMORY = 5, MAX_PAGES = 4096,
     BUFFERS = 32, SIDE = 1024,
 };
+/* Pages that hold from a later version of memory on: their address and that. */
+static struct { uint32_t at; uint8_t bytes[PAGE]; } *later;
 static uint8_t *ram, *held, vram[VRAM_BYTES];
 static uint32_t sync_list[SYNC_WORDS], sync_clut[SYNC_WORDS], sync_words, clut_words, missing;
 static int verbose;
@@ -241,11 +243,16 @@ static void replay(Ge *ge, const char *path, const char *directory, unsigned num
     for (uint32_t i = 1; i <= n; ++i) for (int k = 0; k < 3; ++k) steps[i][k] = word(f);
     sync_words = words(f, sync_list);
     clut_words = words(f, sync_clut);
-    uint32_t pages = word(f), first = 0, last = 0;
+    uint32_t pages = word(f), first = 0, last = 0, laters = 0;
     memset(held, 0, RAM_BYTES/PAGE);
     printf("%s: shows %08x, %u steps, %u pages, of video memory", path, shown, n, pages);
     for (uint32_t i = 0; i < pages; ++i) {
         uint32_t at = word(f);
+        if (at%PAGE) {
+            if (laters == MAX_PAGES || at < RAM || at - RAM >= RAM_BYTES || fread(later[laters].bytes, PAGE, 1, f) != 1) { fprintf(stderr, "bad file\n"); exit(2); }
+            later[laters++].at = at;
+            continue;
+        }
         uint8_t *to = at >= RAM && at - RAM < RAM_BYTES ? ram + (at - RAM) : write_guest(NULL, at, PAGE);
         if (!to || fread(to, PAGE, 1, f) != 1) { fprintf(stderr, "bad file\n"); exit(2); }
         if (at >= RAM) { held[(at - RAM)/PAGE] = 1; continue; }
@@ -260,8 +267,14 @@ static void replay(Ge *ge, const char *path, const char *directory, unsigned num
     for (uint32_t i = 0; i <= n && rc >= 0; ++i) {
         if (steps[i][0] == SAVE) { rc = ge_save_state(ge, steps[i][1]); continue; }
         if (steps[i][0] == RESTORE) { rc = ge_restore_state(ge, steps[i][1]); continue; }
+        if (steps[i][0] == MEMORY) {
+            for (uint32_t k = 0; k < laters; ++k) if (later[k].at%PAGE == steps[i][1]) memcpy(ram + (later[k].at - RAM)/PAGE*PAGE, later[k].bytes, PAGE);
+            if (verbose) printf("  step %u, memory changes, version %u\n", i, steps[i][1]);
+            continue;
+        }
         if (steps[i][0] == START) rc = ge_start(ge, steps[i][1]);
-        else if (!open) continue;
+        else if (open) rc = 0;
+        else continue;
         if (!rc) do rc = ge_run_buffers(ge, steps[i][2], 1u << 20, read_guest, write_guest, &calls, draw, NULL); while (rc == 2 || rc == 3);
         open = rc == 1;
         if (verbose || rc < 0) printf("  step %u, kind %u, list %08x to %08x: %d\n", i, steps[i][0], steps[i][1], steps[i][2], rc);
@@ -292,10 +305,12 @@ int main(int argc, char **argv) {
     if (at >= argc) { fprintf(stderr, "usage: frame_replay [-v] [-p DIR] FRAME.bin...\n"); return 2; }
     ram = calloc(1, RAM_BYTES);
     held = calloc(1, RAM_BYTES/PAGE);
+    later = calloc(MAX_PAGES, sizeof *later);
     Ge *ge = ge_create();
-    assert(ram && held && ge);
+    assert(ram && held && later && ge);
     for (unsigned number = 0; at < argc; ++at, ++number) replay(ge, argv[at], directory, number);
     ge_destroy(ge);
+    free(later);
     free(held);
     free(ram);
     return 0;

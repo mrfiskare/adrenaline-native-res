@@ -10,6 +10,9 @@ enum {
     /* The GE state put aside in slot `pc`, and back (ge_save_state). */
     NATIVERES_GE_STEP_SAVE = 3,
     NATIVERES_GE_STEP_RESTORE = 4,
+    /* From here on the game's memory is as in version `pc` of the frame's copy;
+     * `stall` isn't 0 if textures changed. */
+    NATIVERES_GE_STEP_MEMORY = 5,
 };
 
 typedef struct {
@@ -38,6 +41,10 @@ typedef struct {
     uint32_t stage;
 } NativeresGeFailure;
 const NativeresGeFailure *nativeres_ge_failure(void);
+
+/* The version of memory a read is for: `pc` of the last STEP_MEMORY before it,
+ * 0 before the first. */
+uint32_t nativeres_ge_memory_version(void);
 
 /* Submits an ordered sequence of display-list start and stall-resume steps
  * for one sealed frame to ge-gxm (synchronous readback path).

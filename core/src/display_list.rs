@@ -252,6 +252,14 @@ pub trait CommandVisitor {
         false
     }
 
+    /// What `PlainActions::for_visitor` gives for this visitor, if it kept
+    /// that from an earlier walk: a list sent in many small parts is walked
+    /// as often.
+    #[inline]
+    fn plain_actions(&self) -> Option<PlainActions> {
+        None
+    }
+
     /// PRIM commands that directly follow each other, with nothing between
     /// them. `ge` is as for the first; each PRIM's vertices (or indices)
     /// start where the one before ended (`GeState::advance_after_draw`).
@@ -458,7 +466,7 @@ fn walk_list(
 ) -> WalkResult {
     let mut executed = 0;
     let mut windows: [ListWindow; KEPT_WINDOWS] = core::array::from_fn(|_| ListWindow::new());
-    let actions = PlainActions::for_visitor(visitor);
+    let actions = visitor.plain_actions().unwrap_or_else(|| PlainActions::for_visitor(visitor));
     // The memory is asked every STOP_CHECK_ROUNDS rounds of this loop (the
     // first included): an answer costs a call and its own check (~8
     // instructions a round in MHF's ~15,000 a frame otherwise).

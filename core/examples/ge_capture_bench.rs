@@ -251,6 +251,20 @@ fn title(frame: u32) -> Vec<u32> {
     list.end()
 }
 
+/// A title screen's draws, all from one small vertex buffer the game fills
+/// again before each.
+fn reuse(frame: u32) -> Vec<u32> {
+    let mut list = List::start();
+    list.put(op::VERTEX_TYPE, FULL_VERTEX);
+    for draw in 0..91 {
+        list.texture(TEXTURES + (draw % 13) * 0x1_0000, 8, 5);
+        list.object(draw + frame);
+        list.vertices(VERTICES);
+        list.prim(4);
+    }
+    list.end()
+}
+
 /// Indexed level geometry: 16-bit indices, 300 vertices a draw.
 fn level(frame: u32) -> Vec<u32> {
     let mut list = List::start();
@@ -267,7 +281,7 @@ fn level(frame: u32) -> Vec<u32> {
     list.end()
 }
 
-const SCENES: &[Scene] = &[("heavy", heavy, 1), ("stalls", heavy, 40), ("strips", strips, 1), ("title", title, 1), ("text", title, 91), ("level", level, 1)];
+const SCENES: &[Scene] = &[("heavy", heavy, 1), ("stalls", heavy, 40), ("strips", strips, 1), ("title", title, 1), ("text", title, 91), ("reuse", reuse, 91), ("level", level, 1)];
 
 /// Indices below 300 for `level`.
 fn write_indices(memory: &mut Memory) {
@@ -347,6 +361,9 @@ fn bench(scene: &Scene, frames: u32) {
         for part in 1..=parts {
             let from = words.len() * (part - 1) / parts;
             memory.write(pc + 4 * from as u32, &words[from..words.len() * part / parts]);
+            if name == "reuse" {
+                memory.write(VERTICES, &[number * 100 + part as u32; FULL_BYTES as usize]);
+            }
             let started = Instant::now();
             if part == 1 {
                 capture.event(&mut memory, EVENT_LIST_ENQUEUE, [pc, stall(part), 1, 0]);

@@ -12,6 +12,8 @@ static int budget_left, pause_left, dropped;
 static uint32_t expected_pcs[16];
 static uint32_t expected_stalls[16];
 static uint32_t run_index;
+/* A digit for each run, the last ones. */
+static uint32_t versions_seen;
 static const uint32_t pcs[] = {0x08800000, 0x08800040};
 static const uint32_t image[1024 * 544];
 
@@ -30,6 +32,7 @@ int ge_start(Ge *g, uint32_t pc) {
 int ge_gxm_run_memory(GeGxm *g, Ge *front, uint32_t stall, uint32_t budget, GeRead read, GeWrite write, void *memory) {
     assert(g == &backend && front == &ge && budget && read == read_guest && write == write_guest && memory == pcs);
     ++runs;
+    versions_seen = versions_seen << 3 | nativeres_ge_memory_version();
     if (failed_at && starts == failed_at) { fault = 0x08801234; return result; }
     if (budget_left > 0) { --budget_left; return 2; }
     if (pause_left > 0) { --pause_left; return 3; }
@@ -48,7 +51,8 @@ int ge_run(Ge *g, uint32_t stall, uint32_t budget, GeRead read, GeDraw draw, voi
 }
 static int saves, restores, shows, show_result;
 static uint32_t memory_name;
-void ge_memory(Ge *g, uint32_t name) { assert(g == &ge && name && name != memory_name); memory_name = name; }
+static int names;
+void ge_memory(Ge *g, uint32_t name) { assert(g == &ge && name && name != memory_name); memory_name = name; ++names; }
 int ge_save_state(Ge *g, uint32_t slot) { assert(g == &ge && slot == 2 && starts == 1); ++saves; return 0; }
 int ge_restore_state(Ge *g, uint32_t slot) { assert(g == &ge && slot == 2 && starts == 2 && saves == 1); ++restores; return 0; }
 int ge_gxm_show(GeGxm *g, Ge *front, uint32_t address, uint32_t stride, uint32_t format, GeRead read, GeWrite write, void *memory) {
@@ -182,7 +186,7 @@ int main(void) {
     assert(resets == 1 && forgets == 1 && !reads);
 
     reset_counters();
-    assert(nativeres_ge_submit(&backend, &ge, &simple, 129, 0, 0, read_guest, write_guest, (void *)pcs, &pixels, &pitch) == -1);
+    assert(nativeres_ge_submit(&backend, &ge, &simple, 513, 0, 0, read_guest, write_guest, (void *)pcs, &pixels, &pitch) == -1);
     assert(!starts && !ends);
 
     /* Nonblocking direct-presentation submission path */
@@ -248,5 +252,23 @@ int main(void) {
     assert(!nativeres_ge_submit_present(&backend, &ge, dialog, 4, 0, 0, 0x04000000, 512, 3,
         read_guest, write_guest, (void *)pcs, &surface, &w, &h, &s, &fence));
     assert(starts == 2 && saves == 1 && restores == 1 && shows == 1 && presents == 1);
+
+    /* Memory that changes within a list: only changed textures need a new name */
+    reset_counters();
+    expected_pcs[0] = 0x08800400;
+    expected_stalls[0] = 0x08800420;
+    expected_stalls[1] = 0x08800440;
+    expected_stalls[2] = 0;
+    NativeresGeStep changing[5] = {
+        {NATIVERES_GE_STEP_START, 0x08800400, 0x08800420},
+        {NATIVERES_GE_STEP_MEMORY, 1, 0},
+        {NATIVERES_GE_STEP_RESUME, 0, 0x08800440},
+        {NATIVERES_GE_STEP_MEMORY, 2, 1},
+        {NATIVERES_GE_STEP_RESUME, 0, 0},
+    };
+    versions_seen = names = 0;
+    assert(!nativeres_ge_submit_present(&backend, &ge, changing, 5, 0, 0, 0x04000000, 512, 3,
+        read_guest, write_guest, (void *)pcs, &surface, &w, &h, &s, &fence));
+    assert(runs == 3 && versions_seen == 012 && names == 2 && nativeres_ge_memory_version() == 2);
     return 0;
 }

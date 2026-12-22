@@ -168,6 +168,7 @@ extern "C" {
         height: *mut u32,
     ) -> i32;
     fn nativeres_ge_failure() -> *const GeFailure;
+    fn nativeres_ge_memory_version() -> u32;
     fn sceGxmUnmapFragmentUsseMemory(base: *mut c_void) -> i32;
     fn nativeres_ge_submit_present(
         backend: *mut c_void,
@@ -395,7 +396,7 @@ unsafe extern "C" fn mem_read(user: *mut c_void, addr: u32, bytes: u32) -> *cons
         return view.vram_shadow.add(off);
     }
     let staging = core::slice::from_raw_parts_mut(view.staging, GE_STAGING_BYTES);
-    match frame.read_sync_or_snapshot(phys, len, staging) {
+    match frame.read_sync_or_snapshot(nativeres_ge_memory_version(), phys, len, staging) {
         Some(ptr) => ptr,
         None => {
             view.miss_addr = addr;
@@ -1619,7 +1620,7 @@ unsafe extern "C" fn capture_thread(_args: u32, _argp: *mut c_void) -> i32 {
     let mut tally = FallbackTally::new();
     let mut frame_cpu_us = 0u64;
     let mut most_pages = 0usize;
-    let mut texels_changed = [0u32; 3];
+    let mut memory_changes = [0u32; 3];
     let (mut target_logs, mut target_wait) = (0u32, 0u32);
     let mut last_run_us = crate::threads::run_us();
 
@@ -1650,7 +1651,7 @@ unsafe extern "C" fn capture_thread(_args: u32, _argp: *mut c_void) -> i32 {
             reader.restart();
             capture.reset_session();
             tally = FallbackTally::new();
-            texels_changed = [0; 3];
+            memory_changes = [0; 3];
             (target_logs, target_wait) = (0, 0);
             SUBMITS.reset();
             vram.reset();
@@ -1706,8 +1707,9 @@ unsafe extern "C" fn capture_thread(_args: u32, _argp: *mut c_void) -> i32 {
             }
             CAPTURE_TIMES.note(frame_cpu_us);
             most_pages = most_pages.max(frame.snapshot.page_count());
-            if frame.texels_added | frame.texels_replaced != 0 {
-                for (sum, more) in texels_changed.iter_mut().zip([1, frame.texels_added, frame.texels_replaced]) {
+            let (versions, overwritten) = frame.snapshot.versions();
+            if versions | overwritten != 0 {
+                for (sum, more) in memory_changes.iter_mut().zip([1, versions, overwritten]) {
                     *sum = sum.saturating_add(more);
                 }
             }
@@ -1746,13 +1748,13 @@ unsafe extern "C" fn capture_thread(_args: u32, _argp: *mut c_void) -> i32 {
                     "OK: ge-gxm GE state: {} answers from the PSP, the last corrected {} registers{}",
                     answers, wrong, if lost { ", asking again" } else { "" }
                 ));
-                if texels_changed[0] != 0 {
+                if memory_changes[0] != 0 {
                     user_log::report(format_args!(
-                        "OK: ge-gxm textures written between draws in {} frames: {} lines added, {} replaced",
-                        texels_changed[0], texels_changed[1], texels_changed[2]
+                        "OK: ge-gxm memory rewritten between draws in {} frames: {} times, {} changes left out",
+                        memory_changes[0], memory_changes[1], memory_changes[2]
                     ));
                 }
-                texels_changed = [0; 3];
+                memory_changes = [0; 3];
                 most_pages = 0;
                 if SUBMITS.asked.load(Ordering::Relaxed) == 0 {
                     user_log::report(format_args!(
