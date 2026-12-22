@@ -172,6 +172,8 @@ publish only redacted result summaries and reviewed identities.
   `ux0:data/nativeres/ge-frame-NN.bin` (at most 40, up to 4 MiB each), for
   looking at what a game draws on a PC. The log names each with its frame
   number and why it was rejected.
+  `sh scripts/ge-frame-replay.sh [-v] FRAME.bin...` runs them through ge-gxm on
+  the PC and prints what each draws and a sketch of the buffers.
   `cargo run --release -p nativeres-replay --bin ge-oracle-input -- FRAME.bin`
   validates the capture and reports its raw input, diagnostic input, and trace
   digests for comparison with the same launch's log.
