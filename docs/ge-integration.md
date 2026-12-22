@@ -59,7 +59,10 @@ OK: ge-gxm memory rewritten between draws in 40 frames: 900 times, 0 changes lef
 
 A frame with several reasons counts for each; the six most frequent are named
 (`core/src/fallback_reasons.rs` lists them all). `no draws` is normal for CPU-drawn pictures such as
-movies. `list waiting` means capture is stuck behind a list whose end it never saw. The renderer draws
+movies. `list waiting` means capture is stuck behind a list whose end it never saw. Such a list, and
+what waits behind it from earlier frames, is dropped once the GE is known to be past it: its id is used again, a
+GE state is saved, restored or read (only possible while no list runs), or events were lost. A list that holds up
+others for 3 frames makes the capture ask for that state. The renderer draws
 only the newest accepted frame, so `drawn` can stay below `accepted` without a failure. `at` says where the last failure happened: 1 begin, 2 state sync, 3 a display list,
 4 end of the scene, 5 no surface for the address shown, 6 bringing that surface up to date. The first five failures, and later ones of
 another kind, also get two ERROR lines with the frame's buffers. `submit` is ge-gxm's CPU work for a
@@ -72,7 +75,8 @@ counts that, and only appears when it happened. `rc` is ge-gxm's code: -3 memory
 buffer not held, -25 no room for buffers, -26 no render target, -27 no depth buffer. The capture follows the GE's
 registers on its own. When it may have lost them (events lost, a sync timeout, a list that ran into
 something else) it asks the PSP side for the real ones, and frames stay `state unknown` until the answer
-or for 120 frames; every 600 frames it asks anyway. For `other target` and
+or for 120 frames (after lost events it asks at once, and a GE state saved while unsure is asked for again when it
+comes back); every 600 frames it asks anyway. For `other target` and
 `shown a frame late`, up to four `shows ... drawn into` lines name the buffer shown and those drawn into.
 
 `asked` counts how often Adrenaline's display loop started a scene to draw into, `filter` is the Graphics

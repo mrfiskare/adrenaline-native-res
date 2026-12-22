@@ -1767,6 +1767,11 @@ unsafe extern "C" fn capture_thread(_args: u32, _argp: *mut c_void) -> i32 {
         if lost > 0 {
             capture.note_dropped_events(lost);
             dropped_this_frame = dropped_this_frame.saturating_add(lost);
+            // The answer comes after all that waits in the ring: ask now, not
+            // at the next flip read.
+            if capture.take_state_request() {
+                ring.request_ge_state();
+            }
         }
 
         loop {

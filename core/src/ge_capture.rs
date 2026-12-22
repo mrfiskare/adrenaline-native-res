@@ -54,6 +54,12 @@ pub const MAX_CALLED_LISTS: usize = 32;
 const MAX_TARGETS: usize = 128;
 /// Frames between two requests for the GE's own state.
 const STATE_REQUEST_FRAMES: u32 = 10;
+/// Answers in a row after which it is asked for again at once if the state is
+/// still uncertain: one may come between a save of an uncertain state and its
+/// restore, which brings that back.
+const QUICK_STATE_REQUESTS: u32 = 4;
+/// Frames a list may hold up others before the GE is asked where it is.
+const STUCK_LIST_FRAMES: u32 = 3;
 /// Frames left to the PSP while its answer is awaited. A game that never
 /// waits for the GE gets none, and is drawn with what is known.
 const STATE_WAIT_FRAMES: u32 = 120;
@@ -2023,6 +2029,10 @@ pub struct GeCapture {
     state_lost: bool,
     lost_for: u32,
     state_requested_at: Option<u32>,
+    /// The last request was answered, and requests in a row made right after
+    /// an answer.
+    state_answered: bool,
+    quick_requests: u32,
     /// Contexts saved while it was lost.
     lost_contexts: [bool; CONTEXT_SLOTS],
     /// The state before the front list: what it is put back to when the list
@@ -2072,6 +2082,8 @@ impl GeCapture {
             state_lost: false,
             lost_for: 0,
             state_requested_at: None,
+            state_answered: false,
+            quick_requests: 0,
             lost_contexts: [false; CONTEXT_SLOTS],
             before_list: GeState::new(),
             answers: (0, 0),
@@ -2106,6 +2118,8 @@ impl GeCapture {
         self.state_lost = false;
         self.lost_for = 0;
         self.state_requested_at = None;
+        self.state_answered = false;
+        self.quick_requests = 0;
         self.answers = (0, 0);
         self.checks = TextureChecks::new();
         self.reset_frame_counters();
@@ -2130,8 +2144,40 @@ impl GeCapture {
         self.checks.start_frame();
     }
 
+    /// Events were lost, maybe the last part of a list that waits here: it
+    /// would hold up all lists after it. This frame isn't shown anyway.
     pub fn note_dropped_events(&mut self, count: u32) {
         self.dropped_events = self.dropped_events.saturating_add(count);
+        self.state_lost = true;
+        self.queue_len = 0;
+    }
+
+    /// The GE is known to have finished the lists of earlier frames. The ones
+    /// still here are those whose end was missed and what waited behind them:
+    /// run now, they would draw old frames into this one. Returns whether
+    /// there were any.
+    fn drop_missed_lists<S: HarvestSource>(&mut self, frame: &mut SealedFrame, source: &mut S) -> bool {
+        let (number, had) = (self.frames_completed, self.queue_len);
+        let front_stays = had != 0 && self.queue[0].frame == number;
+        let mut kept = 0;
+        for index in 0..had {
+            if self.queue[index].frame == number {
+                self.queue.copy_within(index..index + 1, kept);
+                kept += 1;
+            }
+        }
+        if kept == had {
+            return false;
+        }
+        self.queue_len = kept;
+        if frame.step_count != 0 {
+            self.rejected |= Reason::ListWaiting.bit();
+        }
+        if kept != 0 && !front_stays {
+            self.start_front(frame);
+            self.walk_front(frame, source);
+        }
+        true
     }
 
     /// The game went on before its frame was read: what was read last may
@@ -2187,11 +2233,18 @@ impl GeCapture {
                 // hold a list with this id we missed its end: drop it, or the
                 // lists after it would wait forever.
                 let held = self.queue[..self.queue_len].iter().position(|list| list.id == id);
+                let mut starts_next = held == Some(0);
                 if let Some(index) = held {
                     self.queue.copy_within(index + 1..self.queue_len, index);
                     self.queue_len -= 1;
+                    // Those of earlier frames are as old.
+                    if self.drop_missed_lists(frame, source) {
+                        // What is left has started.
+                        (self.state_lost, starts_next) = (true, false);
+                    }
                 }
-                if self.enqueue(list_addr, stall, id, context, at_head) && (held == Some(0) || self.queue[0].id == id) {
+                self.enqueue(list_addr, stall, id, context, at_head);
+                if starts_next || self.queue[0].id == id {
                     self.start_front(frame);
                     self.walk_front(frame, source);
                 }
@@ -2244,18 +2297,24 @@ impl GeCapture {
             }
             EVENT_GE_SAVE_CONTEXT => {
                 if args[1] as i32 >= 0 {
+                    // The GE does this only while no list runs (PPSSPP:
+                    // sceGeSaveContext, BusyDrawing), and so does the next.
+                    self.state_lost |= self.drop_missed_lists(frame, source);
                     self.save_context(args[0], frame);
                 }
                 false
             }
             EVENT_GE_RESTORE_CONTEXT => {
                 if args[1] as i32 >= 0 {
+                    self.state_lost |= self.drop_missed_lists(frame, source);
                     self.restore_context(args[0], Reason::SavedContext, frame);
                 }
                 false
             }
             EVENT_GE_STATE => {
                 let (address, ok) = (args[0], args[2] == 0);
+                // Read at a GE sync: the lists before it are done.
+                self.state_lost |= self.drop_missed_lists(frame, source);
                 if ok && address != 0 {
                     let mut block = [0u32; GE_STATE_WORDS];
                     if self.read_words_from_source(address, &mut block, source) {
@@ -2264,6 +2323,7 @@ impl GeCapture {
                         let wrong = (0..=255u8).filter(|&opcode| is_sync_register(opcode) || opcode == op::BASE);
                         let wrong = wrong.filter(|&opcode| had[opcode as usize] != self.ge.registers()[opcode as usize]).count();
                         self.answers = (self.answers.0.wrapping_add(1), wrong as u32);
+                        self.state_answered = true;
                         self.state_lost = false;
                         self.note_state_replaced(frame);
                     }
@@ -2298,13 +2358,14 @@ impl GeCapture {
         true
     }
 
-    fn enqueue(&mut self, list_addr: u32, stall: u32, id: i32, context: u32, at_head: bool) -> bool {
+    fn enqueue(&mut self, list_addr: u32, stall: u32, id: i32, context: u32, at_head: bool) {
         if self.queue_len >= QUEUE_CAPACITY {
-            self.dropped_events = self.dropped_events.saturating_add(1);
-            return false;
+            // As many as the GE itself can hold: the front one must be over.
+            self.note_dropped_events(1);
         }
         let mut item = DisplayList::new(id, physical(list_addr), physical(stall));
         item.context = context;
+        item.frame = self.frames_completed;
         if at_head {
             self.queue.copy_within(0..self.queue_len, 1);
             self.queue[0] = item;
@@ -2312,7 +2373,6 @@ impl GeCapture {
             self.queue[self.queue_len] = item;
         }
         self.queue_len += 1;
-        true
     }
 
     /// The state changed outside a list. Before the frame's first step it is
@@ -2365,6 +2425,10 @@ impl GeCapture {
     pub fn take_state_request(&mut self) -> bool {
         let since = |at: Option<u32>| self.frames_completed.wrapping_sub(at.unwrap_or(0));
         let due = match self.state_lost {
+            true if self.state_answered && self.quick_requests < QUICK_STATE_REQUESTS => {
+                self.quick_requests += 1;
+                true
+            }
             true => self.state_requested_at.is_none() || since(self.state_requested_at) >= STATE_REQUEST_FRAMES,
             false => since(self.state_requested_at) >= STATE_CHECK_FRAMES,
         };
@@ -2372,6 +2436,7 @@ impl GeCapture {
             return false;
         }
         self.state_requested_at = Some(self.frames_completed);
+        self.state_answered = false;
         true
     }
 
@@ -2539,8 +2604,13 @@ impl GeCapture {
             self.needs_state_sync = false;
         }
         self.needs_state_sync |= core::mem::take(&mut self.resync_next);
-        self.state_lost |= self.dropped_events != 0;
-        self.lost_for = if self.state_lost { self.lost_for.saturating_add(1) } else { 0 };
+        // The answer says whether that list is over (`drop_missed_lists`).
+        self.state_lost |= self.queue_len > 1 && frame_number.wrapping_sub(self.queue[0].frame) >= STUCK_LIST_FRAMES;
+        if self.state_lost {
+            self.lost_for = self.lost_for.saturating_add(1);
+        } else {
+            (self.lost_for, self.quick_requests) = (0, 0);
+        }
         self.last_transfers = self.transfers;
         self.pre_frame_state = self.ge.clone();
         self.pre_frame_clut_blocks = self.clut_blocks;
@@ -2951,6 +3021,135 @@ mod tests {
         cap.handle_ring_event(EVENT_LIST_ENQUEUE, [pc, 0, 5, 0], &mut frame, &mut src);
         assert_eq!((cap.draw_count, cap.queue_len), (2, 0));
         assert_eq!(frame.steps[1..3], [GeStep { kind: STEP_START, pc, stall: 0 }; 2]);
+    }
+
+    /// A loading screen as God of War's: the game's list, then a system
+    /// dialog's between a save and a restore of the GE's state. Returns the
+    /// frame's `rejected` and its list starts.
+    fn dialog_frame(cap: &mut GeCapture, src: &mut MemSource, frame: &mut SealedFrame, id: &mut u32) -> (u32, usize) {
+        let (context, fb) = (0x08A0_0000, 0x0400_0000);
+        for list in [0x0880_2000, 0x0880_3000] {
+            if list == 0x0880_3000 {
+                cap.handle_ring_event(EVENT_GE_SAVE_CONTEXT, [context, 0, 0, 0], frame, src);
+            }
+            *id = (*id + 1) % 64;
+            cap.handle_ring_event(EVENT_LIST_ENQUEUE, [list, 0, *id, 0], frame, src);
+        }
+        cap.handle_ring_event(EVENT_GE_RESTORE_CONTEXT, [context, 0, 0, 0], frame, src);
+        assert!(cap.handle_ring_event(EVENT_FRAMEBUFFER_FLIP, [fb, 512, 3, 1], frame, src));
+        let starts = frame.steps[..frame.step_count as usize].iter().filter(|step| step.kind == STEP_START).count();
+        let got = (frame.rejected, starts);
+        frame.clear();
+        got
+    }
+
+    fn dialog_setup() -> (MemSource, Box<GeCapture>, Box<SealedFrame>) {
+        let mut src = MemSource::new();
+        src.write_words(0x0880_2000, &make_frame_list(0x0400_0000, 0x0880_4000));
+        src.write_words(0x0880_3000, &make_frame_list(0x0400_0000, 0x0880_4000));
+        (src, Box::new(GeCapture::new()), Box::new(SealedFrame::new()))
+    }
+
+    /// A list whose last part was missed held up 32 frames of lists, and all
+    /// ran in one frame once its id came round, with one save and restore.
+    #[test]
+    fn lists_do_not_pile_up_behind_one_whose_end_was_missed() {
+        let (mut src, mut cap, mut frame) = dialog_setup();
+        let mut id = 0;
+        assert_eq!(dialog_frame(&mut cap, &mut src, &mut frame, &mut id), (0, 2));
+        // Its next part never comes.
+        id = 3;
+        cap.handle_ring_event(EVENT_LIST_ENQUEUE, [0x0880_2000, 0x0880_2008, id, 0], &mut frame, &mut src);
+        cap.handle_ring_event(EVENT_FRAMEBUFFER_FLIP, [0x0400_0000, 512, 3, 1], &mut frame, &mut src);
+        frame.clear();
+        for number in 0..70 {
+            let (rejected, starts) = dialog_frame(&mut cap, &mut src, &mut frame, &mut id);
+            assert!(rejected != 0 || starts == 2, "frame {number}: {starts} lists in a frame that is shown");
+            if number > 0 {
+                assert!(starts == 2, "frame {number} rejected {rejected:x}, {starts} lists");
+            }
+            if cap.take_state_request() {
+                state_check_block(&mut src, 0x0870_0000);
+                cap.handle_ring_event(EVENT_GE_STATE, [0x0870_0000, 1, 0, 0], &mut frame, &mut src);
+            }
+        }
+        assert_eq!(dialog_frame(&mut cap, &mut src, &mut frame, &mut id), (0, 2));
+    }
+
+    /// Whatever shows that the GE is past a list drops it, and what waits
+    /// behind it from earlier frames, but not the frame's own lists.
+    #[test]
+    fn a_missed_list_goes_once_the_ge_is_known_to_be_past_it() {
+        let (stuck, list, context, fb) = (0x0880_2000u32, 0x0880_3000u32, 0x08A0_0000u32, 0x0400_0000u32);
+        for past in [(EVENT_GE_SAVE_CONTEXT, [context, 0, 0, 0]), (EVENT_GE_STATE, [0x0870_0000, 1, 0, 0]), (EVENT_LIST_ENQUEUE, [list, 0, 1, 0])] {
+            let (mut src, mut cap, mut frame) = dialog_setup();
+            state_check_block(&mut src, 0x0870_0000);
+            cap.handle_ring_event(EVENT_LIST_ENQUEUE, [stuck, stuck + 8, 1, 0], &mut frame, &mut src);
+            cap.handle_ring_event(EVENT_LIST_ENQUEUE, [list, 0, 2, 0], &mut frame, &mut src);
+            cap.handle_ring_event(EVENT_FRAMEBUFFER_FLIP, [fb, 512, 3, 1], &mut frame, &mut src);
+            assert_eq!(frame.rejected, Reason::ListWaiting.bit());
+            frame.clear();
+            // This frame's list waits too, then runs alone.
+            cap.handle_ring_event(EVENT_LIST_ENQUEUE, [list, 0, 3, 0], &mut frame, &mut src);
+            assert_eq!((cap.queue_len, cap.draw_count), (3, 0));
+            cap.handle_ring_event(past.0, past.1, &mut frame, &mut src);
+            let own = 1 + (past.0 == EVENT_LIST_ENQUEUE) as u32;
+            assert_eq!((cap.queue_len, cap.draw_count), (0, own), "event {}", past.0);
+        }
+        // A save that failed says the GE was busy.
+        let (mut src, mut cap, mut frame) = dialog_setup();
+        cap.handle_ring_event(EVENT_LIST_ENQUEUE, [stuck, stuck + 8, 1, 0], &mut frame, &mut src);
+        cap.handle_ring_event(EVENT_FRAMEBUFFER_FLIP, [fb, 512, 3, 1], &mut frame, &mut src);
+        cap.handle_ring_event(EVENT_GE_SAVE_CONTEXT, [context, 0x8000_0021, 0, 0], &mut frame, &mut src);
+        assert_eq!(cap.queue_len, 1);
+    }
+
+    #[test]
+    fn a_list_that_holds_up_others_makes_the_ge_be_asked() {
+        let (mut src, mut cap, mut frame) = dialog_setup();
+        let mut asked = Vec::new();
+        for number in 0..5 {
+            let stall = if number == 0 { 0x0880_2008 } else { 0 };
+            cap.handle_ring_event(EVENT_LIST_ENQUEUE, [0x0880_2000, stall, 10 + number, 0], &mut frame, &mut src);
+            cap.handle_ring_event(EVENT_FRAMEBUFFER_FLIP, [0x0400_0000, 512, 3, 1], &mut frame, &mut src);
+            frame.clear();
+            asked.push(cap.take_state_request());
+        }
+        assert_eq!(asked, [false, false, false, true, false]);
+    }
+
+    /// After a loss: no list of before it, the GE asked at once, and again at
+    /// once when the answer came between a save and its restore.
+    #[test]
+    fn lost_events_cost_few_frames() {
+        let (mut src, mut cap, mut frame) = dialog_setup();
+        state_check_block(&mut src, 0x0870_0000);
+        let mut id = 0;
+        cap.handle_ring_event(EVENT_LIST_ENQUEUE, [0x0880_2000, 0x0880_2008, 9, 0], &mut frame, &mut src);
+        cap.note_dropped_events(7);
+        assert_eq!(cap.queue_len, 0);
+        assert!(cap.take_state_request());
+        assert_ne!(dialog_frame(&mut cap, &mut src, &mut frame, &mut id).0 & Reason::EventsLost.bit(), 0);
+        // The answer to that request, after a save of the uncertain state.
+        cap.handle_ring_event(EVENT_GE_SAVE_CONTEXT, [0x08A0_0000, 0, 0, 0], &mut frame, &mut src);
+        cap.handle_ring_event(EVENT_GE_STATE, [0x0870_0000, 1, 0, 0], &mut frame, &mut src);
+        cap.handle_ring_event(EVENT_GE_RESTORE_CONTEXT, [0x08A0_0000, 0, 0, 0], &mut frame, &mut src);
+        assert_eq!(dialog_frame(&mut cap, &mut src, &mut frame, &mut id).0, Reason::StateUnknown.bit());
+        assert!(cap.take_state_request());
+        cap.handle_ring_event(EVENT_GE_STATE, [0x0870_0000, 2, 0, 0], &mut frame, &mut src);
+        assert_eq!(dialog_frame(&mut cap, &mut src, &mut frame, &mut id), (0, 2));
+        // Without end it is not asked every frame.
+        let mut asked = 0;
+        for _ in 0..30 {
+            cap.note_sync_timeout();
+            cap.handle_ring_event(EVENT_FRAMEBUFFER_FLIP, [0x0400_0000, 512, 3, 1], &mut frame, &mut src);
+            frame.clear();
+            if cap.take_state_request() {
+                asked += 1;
+                cap.handle_ring_event(EVENT_GE_STATE, [0x0870_0000, 2, 0, 0], &mut frame, &mut src);
+            }
+        }
+        assert!((4..=8).contains(&asked), "{asked}");
     }
 
     /// The rest of a list the frame before ended in is started where it was:

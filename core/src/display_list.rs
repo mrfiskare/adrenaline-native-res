@@ -74,6 +74,9 @@ pub struct DisplayList {
     /// sceGeContinue, and the lists queued after it wait too. The capture
     /// goes on at the next flip (`resume`).
     pub paused: bool,
+    /// The frame it was enqueued in, for a capture that has to tell lists
+    /// whose end it missed (`ge_capture`).
+    pub frame: u32,
     stack: [ReturnPoint; STACK_DEPTH],
     stack_len: usize,
 }
@@ -320,6 +323,7 @@ impl DisplayList {
         context_saved: false,
         pause_signalled: false,
         paused: false,
+        frame: 0,
         stack: [ReturnPoint { address: 0, offset: 0, base: None }; STACK_DEPTH],
         stack_len: 0,
     };
