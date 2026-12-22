@@ -375,6 +375,23 @@ impl<M: PspMemory> PspMemory for Overlaid<'_, M> {
         }
     }
 
+    fn hold_texture(&mut self, address: u32, bytes: u32) {
+        let address = physical(address);
+        if !self.writes.redirects_overlap(address, bytes) {
+            return self.inner.hold_texture(address, bytes);
+        }
+        let mut done = 0;
+        while done < bytes {
+            let (source, run) = self.writes.run_from(address + done, bytes - done);
+            self.inner.hold_texture(source.unwrap_or(address + done), run);
+            done += run;
+        }
+    }
+
+    fn flush_textures(&mut self) {
+        self.inner.flush_textures();
+    }
+
     fn hold_fresh(&mut self, address: u32, bytes: u32) {
         let address = physical(address);
         if !self.writes.redirects_overlap(address, bytes) {

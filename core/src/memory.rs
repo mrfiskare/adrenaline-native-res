@@ -71,6 +71,16 @@ pub trait PspMemory {
     /// of the frame. Other memory has nothing to do.
     fn hold(&mut self, _address: u32, _bytes: u32) {}
 
+    /// As `hold`, for texels. They are looked at again if the game may have
+    /// written them since and the GE dropped its texture cache in between
+    /// (`flush_textures`).
+    fn hold_texture(&mut self, address: u32, bytes: u32) {
+        self.hold(address, bytes);
+    }
+
+    /// The list told the GE to read textures from memory again.
+    fn flush_textures(&mut self) {}
+
     /// As `hold`, but as they are now.
     fn hold_fresh(&mut self, _address: u32, _bytes: u32) {}
 

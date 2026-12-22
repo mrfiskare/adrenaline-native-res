@@ -267,7 +267,7 @@ fn level(frame: u32) -> Vec<u32> {
     list.end()
 }
 
-const SCENES: &[Scene] = &[("heavy", heavy, 1), ("stalls", heavy, 40), ("strips", strips, 1), ("title", title, 1), ("level", level, 1)];
+const SCENES: &[Scene] = &[("heavy", heavy, 1), ("stalls", heavy, 40), ("strips", strips, 1), ("title", title, 1), ("text", title, 91), ("level", level, 1)];
 
 /// Indices below 300 for `level`.
 fn write_indices(memory: &mut Memory) {
