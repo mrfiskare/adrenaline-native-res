@@ -77,7 +77,7 @@ struct SubmitStep {
 /// microseconds waited, bytes of vertices and of textures, draws sent to the
 /// GPU, textures decoded to be kept.
 type GeWork = [u32; GE_WORK];
-const GE_WORK: usize = 11;
+const GE_WORK: usize = 13;
 
 /// `NativeresGeFailure` (vita/ge-gxm/frame.h).
 #[repr(C)]
@@ -1823,8 +1823,8 @@ unsafe extern "C" fn capture_thread(_args: u32, _argp: *mut c_void) -> i32 {
                 // What happens in some frames only needs its tenths.
                 let few = |i: usize| Tenths((sums[i] as u64 * 10 / submits.max(1) as u64) as u32);
                 user_log::report(format_args!(
-                    "OK: ge-gxm work per frame: {} draws ({} loads) in {} submissions, {} scenes, {} copies, {} readbacks, {} waits of {} us in all, {} KB vertices, {} KB textures ({} decoded)",
-                    work[0], few(1), work[9], few(2), few(3), few(4), few(5), work[6], work[7] / 1024, work[8] / 1024, few(10)
+                    "OK: ge-gxm work per frame: {} draws ({} loads) in {} submissions, {} scenes, {} copies, {} readbacks of {} pixels, {} waits of {} us in all, {} KB vertices, {} KB textures ({} decoded), {} buffers made room",
+                    work[0], few(1), work[9], few(2), few(3), few(4), work[11], few(5), work[6], work[7] / 1024, work[8] / 1024, few(10), few(12)
                 ));
                 let (lost, answers, wrong) = capture.state_answers();
                 user_log::report(format_args!(
