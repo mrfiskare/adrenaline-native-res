@@ -94,8 +94,9 @@ opt-in `GE_GXM=1` build replaces the reference capture/draw path with the live
 `ge-capture` → `ge-gxm` (`NativeResGeWork`) → `ge-present` pipeline.
 Keep the upstream reference path intact until promotion gates pass.
 
-The pin is now ge-gxm `f0034fe`: `8b51924` plus one fix. A buffer is held only as tall as the scissor
-lets it be drawn, so a game that leaves the GE region at 1024 rows no longer needs 18 MiB per buffer.
+The pin is now ge-gxm `354c642`. Since `8b51924` it holds a buffer only as tall as it can be drawn, keeps
+decoded textures from frame to frame, keeps a scene within GXM's rings, binds kept textures again after a
+readback, and makes room for the copy that a draw into its own buffer takes.
 
 The M2 optimization milestone updated `ge-gxm.lock` to
 `8b519242b07e857184a1a7b8c37dd8d99f52cd84`, adding async scene fencing
