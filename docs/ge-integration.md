@@ -54,6 +54,7 @@ OK: ge-gxm times since the last report, average/longest us: submit 9000/21000 (5
 OK: ge-gxm work per frame: 900 draws (12.0 loads) in 300 submissions, 9.0 scenes, 0.0 copies, 0.0 readbacks, 0.0 waits of 0 us in all, 200 KB vertices, 900 KB textures (3.5 decoded)
 OK: ge-gxm GE state: 3 answers from the PSP, the last corrected 0 registers
 OK: ge-gxm memory rewritten between draws in 40 frames: 900 times, 0 changes left out
+OK: ge-gxm read what the capture lacked 2 times, 150 KB in all, last at 0893f100
 ```
 
 A frame with several reasons counts for each; the six most frequent are named
@@ -64,7 +65,10 @@ only the newest accepted frame, so `drawn` can stay below `accepted` without a f
 another kind, also get two ERROR lines with the frame's buffers. `submit` is ge-gxm's CPU work for a
 frame, which the display loop waits for; a snapshot holds 4096 pages of 1 KiB. The last line splits
 `submit` up: `loads` bring pixels in from PSP memory, `copies` are for draws that sample the buffer they
-draw into, and each `readback` makes ge-gxm wait for the GPU. The capture follows the GE's
+draw into, and each `readback` makes ge-gxm wait for the GPU. When ge-gxm asks for PSP RAM the capture
+does not hold, it gets what the game has there now instead of an error; `read what the capture lacked`
+counts that, and only appears when it happened. `rc` is ge-gxm's code: -3 memory it could not read, -24 a
+buffer not held, -25 no room for buffers, -26 no render target, -27 no depth buffer. The capture follows the GE's
 registers on its own. When it may have lost them (events lost, a sync timeout, a list that ran into
 something else) it asks the PSP side for the real ones, and frames stay `state unknown` until the answer
 or for 120 frames; every 600 frames it asks anyway. For `other target` and
@@ -105,8 +109,9 @@ opt-in `GE_GXM=1` build replaces the reference capture/draw path with the live
 `ge-capture` → `ge-gxm` (`NativeResGeWork`) → `ge-present` pipeline.
 Keep the upstream reference path intact until promotion gates pass.
 
-The pin is now ge-gxm `f0034fe`: `8b51924` plus one fix. A buffer is held only as tall as the scissor
-lets it be drawn, so a game that leaves the GE region at 1024 rows no longer needs 18 MiB per buffer.
+The pin is now ge-gxm `354c642`. Since `8b51924` it holds a buffer only as tall as it can be drawn, keeps
+decoded textures from frame to frame, keeps a scene within GXM's rings, binds kept textures again after a
+readback, and makes room for the copy that a draw into its own buffer takes.
 
 The M2 optimization milestone updated `ge-gxm.lock` to
 `8b519242b07e857184a1a7b8c37dd8d99f52cd84`, adding async scene fencing
@@ -190,7 +195,8 @@ publish only redacted result summaries and reviewed identities.
   The same build also records every 400th frame, rendered or not, to
   `ux0:data/nativeres/ge-frame-NN.bin` (at most 40, up to 4 MiB each), for
   looking at what a game draws on a PC. The log names each with its frame
-  number and why it was rejected. The low 10 bits of a page's address in the
+  number and why it was rejected. The first eight frames ge-gxm fails on are
+  written too, as numbers 90 to 97. The low 10 bits of a page's address in the
   file are the first version of memory it holds for (0: from the start).
   `sh scripts/ge-frame-replay.sh [-v] FRAME.bin...` runs them through ge-gxm on
   the PC and prints what each draws and a sketch of the buffers.

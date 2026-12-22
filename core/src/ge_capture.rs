@@ -1011,7 +1011,7 @@ impl SealedFrame {
                                 height: 1 << ((size_reg >> 8) & 0xF).min(9),
                                 ..base
                             };
-                            let bytes = texture_bytes_for_level(&desc).min(1024 * 1024);
+                            let bytes = texture_bytes_for_level(&desc).min(1024 * 1024).min(memory_after(addr));
                             let key = (addr, bytes);
                             let seen = self.tex_seen[..self.tex_seen_len].contains(&key);
                             if !seen {
@@ -1685,26 +1685,36 @@ impl<S: HarvestSource> PspMemory for HarvestMemory<'_, S> {
     }
 }
 
+/// How much PSP memory there is from here on. VRAM goes on at its start.
+fn memory_after(address: u32) -> u32 {
+    if (RAM_START..RAM_END).contains(&address) { RAM_END - address } else { u32::MAX }
+}
+
+/// The bytes ge-gxm reads for one level of a texture: as many as its rows
+/// span, `texture_stride` and `source_extent` in its `src/ge.rs`. A texture
+/// wider than its buffer runs on past the buffer's last row.
 fn texture_bytes_for_level(desc: &TextureDescriptor) -> u32 {
+    let mut desc = *desc;
+    let Some(bits) = texture::bits_per_pixel(desc.format) else { return 0 };
     if texture::is_dxt_format(desc.format) {
-        let block_bytes = if desc.format == texture::format::DXT1 { 8u32 } else { 16u32 };
-        let bw = if desc.buffer_width != 0 { desc.buffer_width } else { 32 };
-        let per_row = (bw / 4).max(1);
-        let rows = (desc.height as u32).div_ceil(4);
-        let row_blocks = (desc.width as u32).div_ceil(4);
-        let extra = row_blocks.saturating_sub(per_row);
-        (per_row * rows + extra) * block_bytes
-    } else if let Some(bpp) = texture::bits_per_pixel(desc.format) {
-        let stride = if desc.buffer_width != 0 { desc.buffer_width } else { desc.width as u32 };
-        let mut row = stride * bpp / 8;
-        if desc.swizzled != 0 {
-            row = row.max(16);
-        }
-        let h = if desc.swizzled != 0 { (desc.height as u32).next_multiple_of(8) } else { desc.height as u32 };
-        row.saturating_mul(h)
-    } else {
-        0
+        return texture::data_size(&desc).unwrap_or(0);
     }
+    // Rows are whole 16-byte chunks, one at least.
+    let chunk = 128 / bits;
+    desc.buffer_width = (desc.buffer_width & !(chunk - 1)).max(chunk);
+    let size = texture::data_size(&desc).unwrap_or(0);
+    let (width, height) = (desc.width as u32, desc.height as u32);
+    if desc.buffer_width >= width || height == 0 {
+        return size;
+    }
+    if desc.swizzled == 0 {
+        return size + ((width - desc.buffer_width) * bits).div_ceil(8);
+    }
+    // Blocks of 16 bytes by 8 rows: the next 16 bytes of a row are 128 on.
+    let last = height - 1;
+    let start = last / 8 * (desc.buffer_width * bits / 128) * 128 + last % 8 * 16;
+    let row = (width * bits).div_ceil(8);
+    size.max(start + (row - 1) / 16 * 128 + (row - 1) % 16 + 1)
 }
 
 /// Holds a palette or transfer source.
@@ -1798,7 +1808,7 @@ fn harvest_textures<M: PspMemory>(ge: &GeState, memory: &mut M) {
                     height: 1 << ((size_reg >> 8) & 0xF).min(9),
                     ..base
                 };
-                let bytes = texture_bytes_for_level(&desc).min(1024 * 1024);
+                let bytes = texture_bytes_for_level(&desc).min(1024 * 1024).min(memory_after(addr));
                 if bytes != 0 && is_readable_phys(normalize_phys(addr)) {
                     memory.hold_texture(addr, bytes);
                 }
@@ -3235,6 +3245,32 @@ mod tests {
 
     /// One large copy out of PSP memory is several times faster than many
     /// small ones, and most draws use a texture the snapshot holds already.
+    #[test]
+    fn a_texture_is_as_long_as_the_renderer_reads_it() {
+        let bytes = |format, swizzled, buffer_width, width, height| {
+            texture_bytes_for_level(&TextureDescriptor {
+                address: 0x0880_0000,
+                buffer_width,
+                width,
+                height,
+                format,
+                swizzled,
+                ..texture::describe_current_texture(&GeState::new())
+            })
+        };
+        use texture::format::*;
+        assert_eq!(bytes(ABGR8888, 0, 512, 512, 256), 512 * 256 * 4);
+        assert_eq!(bytes(CLUT8, 1, 512, 64, 12), 512 * 16);
+        // Wider than its buffer: the last row runs on.
+        assert_eq!(bytes(ABGR5551, 0, 64, 128, 32), 64 * 32 * 2 + 64 * 2);
+        // A swizzled one goes on block by block: 592 bytes of a row in the
+        // buffer, 1024 read (seen in God of War).
+        assert_eq!(bytes(ABGR8888, 1, 148, 256, 128), 79232);
+        // Part of a chunk, and none: a row takes one chunk at least.
+        assert_eq!(bytes(CLUT8, 0, 20, 16, 4), 16 * 4);
+        assert_eq!(bytes(CLUT4, 0, 0, 32, 4), 16 * 4);
+    }
+
     #[test]
     fn a_texture_is_copied_in_one_piece_and_once() {
         let (mut snapshot, mut source) = (Box::new(PageSnapshot::new()), MemSource::new());

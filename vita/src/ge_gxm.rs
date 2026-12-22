@@ -16,7 +16,7 @@ use nativeres_core::ge_capture::{
     self, FrameDisposition, GeCapture, HarvestSource, SealedFrame as CapturedFrame, PAGE_SIZE, SYNC_LIST_PC,
 };
 use nativeres_core::ge_present::{Acquire, Mode as PresentMode, PacingConfig, Presenter};
-use nativeres_core::memory::physical;
+use nativeres_core::memory::{physical, RAM_START};
 use nativeres_core::psp_link::{VramRequestTable, VRAM_REQUESTS_ADDRESS};
 use nativeres_core::triple_buffer::{Consumer, Producer, TripleBuffer, SLOTS};
 use nativeres_core::vram_requests::{VramRange, VramRequests, MAX_RANGES, VRAM_SIZE, VRAM_START};
@@ -239,6 +239,15 @@ static SUBMITS: SubmitCounts = SubmitCounts {
     last_at: AtomicU32::new(0),
 };
 
+/// What `read_live` read since the last report, and where last.
+struct LiveReads {
+    count: AtomicU32,
+    bytes: AtomicU32,
+    last: AtomicU32,
+}
+
+static LIVE_READS: LiveReads = LiveReads { count: AtomicU32::new(0), bytes: AtomicU32::new(0), last: AtomicU32::new(0) };
+
 /// Times of one kind since the last report.
 struct Times {
     count: AtomicU32,
@@ -396,15 +405,53 @@ unsafe extern "C" fn mem_read(user: *mut c_void, addr: u32, bytes: u32) -> *cons
         return view.vram_shadow.add(off);
     }
     let staging = core::slice::from_raw_parts_mut(view.staging, GE_STAGING_BYTES);
-    match frame.read_sync_or_snapshot(nativeres_ge_memory_version(), phys, len, staging) {
-        Some(ptr) => ptr,
-        None => {
-            view.miss_addr = addr;
-            view.miss_bytes = bytes;
-            view.miss_write = false;
-            null()
-        }
+    let version = nativeres_ge_memory_version();
+    let held = frame
+        .read_sync_or_snapshot(version, phys, len, staging)
+        .unwrap_or_else(|| read_live(frame, version, phys, len, staging));
+    if held.is_null() {
+        view.miss_addr = addr;
+        view.miss_bytes = bytes;
+        view.miss_write = false;
+    } else if view.miss_addr != 0 && !view.miss_write {
+        // The one before was tried again with fewer bytes, or done without.
+        view.miss_addr = 0;
+        view.miss_bytes = 0;
     }
+    held
+}
+
+/// Reads PSP RAM the capture doesn't hold all of: the pages it holds from
+/// there, the rest as the game has them now. That may be newer than the frame,
+/// but a frame that fails shows nothing native at all. Null: not PSP RAM, or
+/// the capture's own lists, which lie at addresses no game uses.
+unsafe fn read_live(frame: &CapturedFrame, version: u32, phys: u32, len: usize, staging: &mut [u8]) -> *const u8 {
+    let Some(end) = phys.checked_add(len as u32) else { return null() };
+    if phys < RAM_START || end > SYNC_LIST_PC {
+        return null();
+    }
+    let live = platform::psp_memory(phys, len as u32);
+    if live.is_null() {
+        return null();
+    }
+    LIVE_READS.count.fetch_add(1, Ordering::Relaxed);
+    LIVE_READS.bytes.fetch_add(len as u32, Ordering::Relaxed);
+    LIVE_READS.last.store(phys, Ordering::Relaxed);
+    if len > staging.len() {
+        return live;
+    }
+    platform::psp_copy(staging.as_mut_ptr(), live, len as u32);
+    let mut at = phys;
+    while at < end {
+        let page = at & !(PAGE_SIZE as u32 - 1);
+        let next = (page + PAGE_SIZE as u32).min(end);
+        if let Some(held) = frame.snapshot.find_page_in(page, version) {
+            staging[(at - phys) as usize..(next - phys) as usize]
+                .copy_from_slice(&held[(at - page) as usize..(next - page) as usize]);
+        }
+        at = next;
+    }
+    staging.as_ptr()
 }
 
 unsafe extern "C" fn mem_write(user: *mut c_void, addr: u32, bytes: u32) -> *mut u8 {
@@ -724,7 +771,7 @@ unsafe fn export_frame(frame: &CapturedFrame, depth_addr: u32, depth_stride: u32
     let fd = sys::sceIoOpen(path.as_ptr(),
         sys::SCE_O_WRONLY | sys::SCE_O_CREAT | sys::SCE_O_TRUNC, 0o777);
     if fd < 0 { return fd; }
-    let write = |mut bytes: &[u8]| {
+    let send = |mut bytes: &[u8]| {
         while !bytes.is_empty() {
             let n = sys::sceIoWrite(fd, bytes.as_ptr().cast(), bytes.len() as u32);
             if n <= 0 || n as usize > bytes.len() { return Err(if n < 0 { n } else { -1 }); }
@@ -732,10 +779,30 @@ unsafe fn export_frame(frame: &CapturedFrame, depth_addr: u32, depth_stride: u32
         }
         Ok(())
     };
+    // A file call costs milliseconds, and most pieces are single words.
+    const BUFFER: usize = 256 * 1024;
+    let mut block = alloc_plain_block(b"NativeResGeRecord\0", sys::SCE_KERNEL_MEMBLOCK_TYPE_USER_RW, BUFFER as u32);
+    let buffer: &mut [u8] =
+        if block.base.is_null() { &mut [] } else { core::slice::from_raw_parts_mut(block.base.cast::<u8>(), BUFFER) };
+    let mut used = 0;
+    let mut write = |bytes: &[u8]| {
+        if used + bytes.len() > buffer.len() {
+            send(&buffer[..used])?;
+            used = 0;
+        }
+        if bytes.len() > buffer.len() {
+            return send(bytes);
+        }
+        buffer[used..used + bytes.len()].copy_from_slice(bytes);
+        used += bytes.len();
+        Ok(())
+    };
     let result = write(b"F1OR")
-        .and_then(|_| frame.write_canonical_input(write))
+        .and_then(|_| frame.write_canonical_input(&mut write))
         .and_then(|_| write(&depth_addr.to_le_bytes()))
-        .and_then(|_| write(&depth_stride.to_le_bytes()));
+        .and_then(|_| write(&depth_stride.to_le_bytes()))
+        .and_then(|_| send(&buffer[..used]));
+    block.release();
     let closed = sys::sceIoClose(fd);
     result.err().unwrap_or(closed.min(0))
 }
@@ -763,6 +830,23 @@ unsafe fn record_frame(frame: &CapturedFrame) {
     if number >= RECORDS {
         return;
     }
+    record_as(frame, number);
+}
+
+/// A frame ge-gxm failed on, as number 90 and up. Called where it failed: the
+/// display waits until it is written.
+#[cfg(feature = "ge-oracle")]
+unsafe fn record_failed_frame(frame: &CapturedFrame) {
+    const FAILURES: u32 = 8;
+    static RECORDED: AtomicU32 = AtomicU32::new(0);
+    let number = RECORDED.fetch_add(1, Ordering::Relaxed);
+    if number < FAILURES {
+        record_as(frame, 90 + number);
+    }
+}
+
+#[cfg(feature = "ge-oracle")]
+unsafe fn record_as(frame: &CapturedFrame, number: u32) {
     let mut path = *b"ux0:data/nativeres/ge-frame-00.bin\0";
     path[28] += (number / 10) as u8;
     path[29] += (number % 10) as u8;
@@ -1044,6 +1128,8 @@ unsafe fn worker_submit(
                 register(op::SCISSOR_2)
             ));
             user_log::save();
+            #[cfg(feature = "ge-oracle")]
+            record_failed_frame(frame);
         }
         return WorkResponse { ready: true, rc, surface: null(), width: 0, height: 0, pitch: 0, fence: 0 };
     }
@@ -1735,6 +1821,15 @@ unsafe extern "C" fn capture_thread(_args: u32, _argp: *mut c_void) -> i32 {
                     "OK: ge-gxm times since the last report, average/longest us: submit {}/{} ({}), GPU wait {}/{} ({}), capture {}/{}, most pages {}",
                     submit_us, submit_most, submits, wait_us, wait_most, waits, capture_us, capture_most, most_pages
                 ));
+                let live = LIVE_READS.count.swap(0, Ordering::Relaxed);
+                if live != 0 {
+                    user_log::report(format_args!(
+                        "OK: ge-gxm read what the capture lacked {} times, {} KB in all, last at {:08x}",
+                        live,
+                        LIVE_READS.bytes.swap(0, Ordering::Relaxed) / 1024,
+                        LIVE_READS.last.load(Ordering::Relaxed)
+                    ));
+                }
                 let sums = WORK.each_ref().map(|sum| sum.swap(0, Ordering::Relaxed));
                 let work = sums.map(|sum| sum / submits.max(1));
                 // What happens in some frames only needs its tenths.
