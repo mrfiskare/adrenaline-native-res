@@ -68,6 +68,10 @@ struct SubmitStep {
     stall: u32,
 }
 
+/// `GeGxmWork` (ge_gxm.h): draws, loads, scenes, copies, readbacks, waits,
+/// microseconds waited, bytes of vertices and of textures.
+type GeWork = [u32; 9];
+
 /// `NativeresGeFailure` (vita/ge-gxm/frame.h).
 #[repr(C)]
 struct GeFailure {
@@ -83,7 +87,11 @@ const REGION_2: u8 = 0x16;
 
 const GE_GXM_READBACK_BYTES: u32 = 1024 * 544 * 4;
 const GE_ARENA_BYTES: u32 = 4 * 1024 * 1024;
-const GE_BUFFERS_BYTES: u32 = 12 * 1024 * 1024;
+/// ge-gxm's buffers: two screens with their depth take 7 of it at twice the
+/// PSP's size, and what a game draws besides needs room too. The smaller size
+/// is what it did with until then, for a Vita that has no more to give.
+const GE_BUFFERS_BYTES: u32 = 16 * 1024 * 1024;
+const GE_BUFFERS_LEAST_BYTES: u32 = 12 * 1024 * 1024;
 const GE_VRAM_BYTES: usize = VRAM_SIZE as usize;
 const GE_STAGING_BYTES: usize = 1024 * 1024;
 const GE_VDM_RING_BYTES: u32 = 256 * 1024;
@@ -134,6 +142,8 @@ extern "C" {
         patcher: *mut gxm::ShaderPatcher,
         memory: *const GeGxmMemory,
     ) -> i32;
+    fn ge_gxm_set_clock(backend: *mut c_void, now: unsafe extern "C" fn() -> u32);
+    fn ge_gxm_work(backend: *const c_void, out: *mut GeWork);
     fn ge_gxm_set_notification(backend: *mut c_void, slot: *mut u32);
     fn ge_gxm_fence_done(backend: *const c_void) -> u32;
     fn ge_gxm_wait_fence(backend: *mut c_void, fence: u32) -> i32;
@@ -241,6 +251,13 @@ impl Times {
         let total = self.total_us.swap(0, Ordering::Relaxed);
         (count, total.checked_div(count).unwrap_or(0), self.most_us.swap(0, Ordering::Relaxed))
     }
+}
+
+/// What ge-gxm did for the frames since the last report, summed.
+static WORK: [AtomicU32; 9] = [const { AtomicU32::new(0) }; 9];
+
+unsafe extern "C" fn clock_us() -> u32 {
+    sys::now_us() as u32
 }
 
 /// ge-gxm's work for a frame (the display thread waits for it).
@@ -584,7 +601,12 @@ unsafe fn ensure_runtime(rt: &mut GeRuntime, patcher: *mut gxm::ShaderPatcher, s
     }
     let rw = gxm::MEMORY_ATTRIB_READ | gxm::MEMORY_ATTRIB_WRITE;
     let arena = alloc_mapped(b"NativeResGeArena\0", sys::SCE_KERNEL_MEMBLOCK_TYPE_USER_MAIN_PHYCONT_RW, GE_ARENA_BYTES, rw);
-    let buffers = alloc_mapped(b"NativeResGeBufs\0", sys::SCE_KERNEL_MEMBLOCK_TYPE_USER_MAIN_PHYCONT_NC_RW, GE_BUFFERS_BYTES, rw);
+    let mut buffer_bytes = GE_BUFFERS_BYTES;
+    let mut buffers = alloc_mapped(b"NativeResGeBufs\0", sys::SCE_KERNEL_MEMBLOCK_TYPE_USER_MAIN_PHYCONT_NC_RW, buffer_bytes, rw);
+    if buffers.is_null() {
+        buffer_bytes = GE_BUFFERS_LEAST_BYTES;
+        buffers = alloc_mapped(b"NativeResGeBufs\0", sys::SCE_KERNEL_MEMBLOCK_TYPE_USER_MAIN_PHYCONT_NC_RW, buffer_bytes, rw);
+    }
     let readback = alloc_mapped(b"NativeResGeRead\0", sys::SCE_KERNEL_MEMBLOCK_TYPE_USER_RW_UNCACHE, GE_GXM_READBACK_BYTES, rw);
     let vram_shadow = alloc_plain(b"NativeResGeVram\0", sys::SCE_KERNEL_MEMBLOCK_TYPE_USER_RW, GE_VRAM_BYTES as u32);
     let read_staging = alloc_plain(b"NativeResGeStag\0", sys::SCE_KERNEL_MEMBLOCK_TYPE_USER_RW, GE_STAGING_BYTES as u32);
@@ -613,7 +635,7 @@ unsafe fn ensure_runtime(rt: &mut GeRuntime, patcher: *mut gxm::ShaderPatcher, s
         arena,
         arena_bytes: GE_ARENA_BYTES,
         buffers,
-        buffer_bytes: GE_BUFFERS_BYTES,
+        buffer_bytes,
         readback,
     };
     let mut backend: *mut c_void = null_mut();
@@ -626,6 +648,7 @@ unsafe fn ensure_runtime(rt: &mut GeRuntime, patcher: *mut gxm::ShaderPatcher, s
     if !notify.is_null() {
         ge_gxm_set_notification(backend, notify);
     }
+    ge_gxm_set_clock(backend, clock_us);
     rt.ge = ge;
     rt.backend = backend;
     rt.notify_slot = notify;
@@ -637,7 +660,7 @@ unsafe fn ensure_runtime(rt: &mut GeRuntime, patcher: *mut gxm::ShaderPatcher, s
         "OK: ge-gxm backend ready (context={}, arena={}M, buffers={}M, free_user={}K, free_phycont={}K)",
         ctx_kind,
         GE_ARENA_BYTES / (1024 * 1024),
-        GE_BUFFERS_BYTES / (1024 * 1024),
+        buffer_bytes / (1024 * 1024),
         free_user.max(0) / 1024,
         free_phycont.max(0) / 1024
     ));
@@ -895,6 +918,11 @@ unsafe fn worker_submit(
         &mut fence,
     );
     SUBMIT_TIMES.note(sys::now_us().wrapping_sub(started));
+    let mut work: GeWork = [0; 9];
+    ge_gxm_work(rt.backend, &mut work);
+    for (sum, value) in WORK.iter().zip(work) {
+        sum.fetch_add(value, Ordering::Relaxed);
+    }
     if rc != 0 {
         let failure = &*nativeres_ge_failure();
         SUBMITS.last_rc.store(rc as u32, Ordering::Relaxed);
@@ -1621,6 +1649,11 @@ unsafe extern "C" fn capture_thread(_args: u32, _argp: *mut c_void) -> i32 {
                 user_log::report(format_args!(
                     "OK: ge-gxm times since the last report, average/longest us: submit {}/{} ({}), GPU wait {}/{} ({}), capture {}/{}, most pages {}",
                     submit_us, submit_most, submits, wait_us, wait_most, waits, capture_us, capture_most, most_pages
+                ));
+                let work = WORK.each_ref().map(|sum| sum.swap(0, Ordering::Relaxed) / submits.max(1));
+                user_log::report(format_args!(
+                    "OK: ge-gxm work per frame: {} draws ({} loads), {} scenes, {} copies, {} readbacks, {} waits of {} us in all, {} KB vertices, {} KB textures",
+                    work[0], work[1], work[2], work[3], work[4], work[5], work[6], work[7] / 1024, work[8] / 1024
                 ));
                 most_pages = 0;
                 if SUBMITS.asked.load(Ordering::Relaxed) == 0 {

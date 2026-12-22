@@ -51,6 +51,7 @@ report before:
 OK: ge-gxm capture frames=1200 accepted=1100 rejected=100: list waiting 90, no draws 10
 OK: ge-gxm renderer asked=1200 drawn=700 failed=0 not_shown=0 last_failure: rc=0 at=0 fault=0x00000000 miss=0x00000000 filter=1
 OK: ge-gxm times since the last report, average/longest us: submit 9000/21000 (560), GPU wait 2000/9000 (300), capture 3000/8000, most pages 700
+OK: ge-gxm work per frame: 900 draws (12 loads), 9 scenes, 0 copies, 0 readbacks, 0 waits of 0 us in all, 200 KB vertices, 900 KB textures
 ```
 
 A frame with several reasons counts for each; the six most frequent are named
@@ -59,7 +60,9 @@ movies. `list waiting` means capture is stuck behind a list whose end it never s
 only the newest accepted frame, so `drawn` can stay below `accepted` without a failure. `at` says where the last failure happened: 1 begin, 2 state sync, 3 a display list,
 4 end of the scene, 5 no surface for the address shown, 6 bringing that surface up to date. The first five failures, and later ones of
 another kind, also get two ERROR lines with the frame's buffers. `submit` is ge-gxm's CPU work for a
-frame, which the display loop waits for; a snapshot holds 4096 pages of 1 KiB. For `other target` and
+frame, which the display loop waits for; a snapshot holds 4096 pages of 1 KiB. The last line splits
+`submit` up: `loads` bring pixels in from PSP memory, `copies` are for draws that sample the buffer they
+draw into, and each `readback` makes ge-gxm wait for the GPU. For `other target` and
 `shown a frame late`, up to four `shows ... drawn into` lines name the buffer shown and those drawn into.
 
 `asked` counts how often Adrenaline's display loop started a scene to draw into, `filter` is the Graphics
