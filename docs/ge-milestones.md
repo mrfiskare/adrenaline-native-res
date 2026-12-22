@@ -318,39 +318,51 @@ gradient only in Fallback; it does not schedule black flashes. The screenshot
 confirms a geometric anomaly, but renderer attribution and flicker are open.
 Anomaly triage (see the private observations note for the full timeline):
 
-- **Missing/clipped upper-row cubes - confirmed live visual anomaly, source
-  isolated to live presentation, earliest affected configuration M0.** The
-  PSP GE framebuffer is complete across all 360 animation phases (separate
-  probe, stock and M0). A same-launch, three-frame sequence capture from
-  FPS60 replays bit-exact against the live plugin (frame 1 colour
-  `8807ce7e...`, depth `25e80e1f...`; all 16 cube centres drawn in every
-  replayed frame), so capture, translation and GPU execution are cleared
-  for those frames. The preserved screenshot shows the last five of the 16
-  draws missing - a prefix-truncated presented frame - and draws execute in
-  lower-row-first order, matching a display pass that sampled the live GE
-  surface while the worker context was (re)drawing it. The zero-copy
-  present binds the worker context's surface into the display context with
-  no cross-context ordering: that is the identified defect. The operator
-  reports the same clipping in M0 and M1, so a second, M0-era mechanism may
-  coexist; it is not reproduced by any automated sample yet.
-- **Darkening/brightening and black micro-flickers - directly observed,
-  not captured by automation yet.** During the ge-oracle instrumented
-  FPS60 run (13:32) the operator saw black micro-flickers, explicitly not
-  tearing. The display-pass sampler added for that run (16 cube centres
-  per pass, first 100 passes logged) never executed - not even its
-  unconditional counter lines - so presented-frame content at display time
-  was not sampled. The sampling hook must move to the draw site this build
-  reaches (`display_hooks`' `SONY_TEXTURE_SET`/`SHOWING_OURS` path). The
-  fallback scene's 5-second CPU/GE alternation is intentional and explains
-  slow image switching there; it does not explain FPS60 micro-flickers.
-- **Prototype fix measured and reverted.** Presenting from a private
-  staged copy after waiting the frame fence is correct but halves native
-  throughput (Heavy 29.97 to 18.72 FPS; FPS60 49.96 to 29.97 FPS), because
-  the display thread serialises with the GPU. The required fix keeps the
-  pipeline asynchronous: stage the copy from a non-display thread that
-  polls `ge_gxm_fence_done` (capture thread), presenting at most one game
-  frame later. Not landed in this milestone; the working tree retains the
-  zero-copy path with the defect documented at the call site.
+- **Missing/clipped upper-row cubes - the ge-bench scene, not the native
+  renderer (revised 2026-12-22; confirmed on the Vita).**
+  After each vertical blank the scene flipped with `SETBUF_NEXTFRAME` and at
+  once drew the next frame into the other buffer, which stayed on the screen
+  until the following blank. The LCD therefore read a half-drawn buffer on
+  every refresh. ge-bench's `tests/scanout` runs the real scene source on a
+  simulated PSP display with M2's stock draw time (10.69 ms): the lower row is
+  complete and the last six upper-row cubes are missing when the LCD reaches
+  them, against five in the preserved screenshot. The probe that found the PSP
+  framebuffer complete read each buffer when it was finished, not while the
+  next frame was drawn into it. This reaches the screen only through Sony's
+  picture: stock Adrenaline, which every overhead session alternates with, and
+  NativeRes when it falls back. That fits the same clipping in M0 and M1.
+  The scene now flips with `SETBUF_IMMEDIATE`. Vita screenshots, 20 per set:
+  on stock, pictures with missing cubes went from 20 to 0 in FPS60 and from 10
+  to 0 in Heavy; drawn natively (NativeRes c610115) none lacked a cube with the
+  new scene, nor in FPS60 with the old one. Stock rate and draw time did not
+  change (59.94 FPS, 10.69 ms; Heavy 33.2 FPS, 30.15 ms), nor did native
+  throughput (one run each: FPS60 46.2 and 46.9 FPS, Heavy 20.0 and 20.0).
+- **The cross-context presentation race recorded here earlier does not match
+  the code.** All M2 launches logged `context=shared`: ge-gxm and the display
+  use one GXM context, and the display thread submits its scene only after the
+  worker has submitted the whole frame. GXM finishes a context's scenes in
+  order (`core/src/frame_pool.rs` relies on it too), so the display scene
+  samples a finished surface and a later redraw comes after it. M1 waited for
+  each frame and showed a CPU copy, so it could not have had this race, yet
+  the same clipping was reported there. If cubes are still missing in a
+  natively drawn frame with the corrected scene, reopen this.
+- **Darkening/brightening and black micro-flickers - unexplained.** During the
+  ge-oracle instrumented FPS60 run (13:32) the operator saw black
+  micro-flickers, explicitly not tearing. Missing sampler lines do not show
+  that the display-pass sampler never ran: `log.txt` holds 2 KiB, the
+  three oracle frames alone log about 2.2 KiB, and lines that do not fit are
+  dropped. Its samples would not have settled it either, because the CPU reads
+  the surface before the GPU has finished it. The scene fault above can darken
+  Sony's picture, but it does not explain flicker in native frames. A possible
+  lead: 2 of 40 native FPS60 screenshots (c610115) contain part of a newer
+  frame whose cubes are nearly black, textured with a picture of the whole
+  scene. The cause, and whether it is this flicker, are open. The
+  fallback scene's 5-second CPU/GE alternation is intentional.
+- **Staged-copy prototype measured and reverted.** Waiting for the frame fence
+  and presenting a private copy cut native throughput (Heavy 29.97 to 18.72
+  FPS; FPS60 49.96 to 29.97 FPS), because the display thread serialises with
+  the GPU. No record says whether the clipping was gone with it. Without a
+  race to fix, neither this nor an asynchronous copy is needed.
 - **First real-game live test (2026-12-21, operator): no native output in
   any tested game, including GoW and NFS, which render natively under the
   upstream reference path; in-game performance below stock while only the
@@ -360,8 +372,7 @@ Anomaly triage (see the private observations note for the full timeline):
   lines: later frames were silently classified as fallback (CPU-drawn or
   inadmissible). Every earlier milestone validation used synthetic
   ge-bench scenes only, so real-game capture/classification was never
-  exercised. This is the dominant remaining gap, ranked above the
-  presentation race. Full-fallback operation still pays per-frame capture
+  exercised. This is the dominant remaining gap. Full-fallback operation still pays per-frame capture
   cost, matching the worse-than-stock performance report.
 - **Fallback median +1 (894.5 to 895.5) - attributed, gate unchanged.**
   Per-5-second windowing of the recorded event timelines shows every
@@ -440,8 +451,8 @@ ownership hazard. No async staging or fence-poll timing was acquired in M3.1.
 First establish a reversible clean PSP profile and a visual checkpoint
 observer. Then diagnose live **ge-capture admission/classification** on both
 games, based on the historical black submission followed by fallback-only
-behavior. Rank live **ge-present ownership/fencing** next for the already
-documented synthetic corruption. After both are working, measure capture
+behavior. The synthetic corruption once attributed to **ge-present
+ownership/fencing** is now attributed to the test scene (see M3). Then measure capture
 copies, texture decode/upload, geometry/submission, GPU time and feedback or
 target switches before choosing a performance optimization. The commercial
 costs are currently unranked; there is no evidence to prioritize ge-cache.

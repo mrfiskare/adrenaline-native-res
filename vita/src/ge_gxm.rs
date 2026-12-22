@@ -1382,10 +1382,10 @@ pub(crate) fn render() -> bool {
         targets::clear_ge_shown();
         return false;
     }
-    // KNOWN DEFECT (unresolved, documented in docs/ge-milestones.md): this
-    // zero-copy bind races the worker context's redraw of the same surface;
-    // a blocking staged copy is correct but halves native throughput, so the
-    // async-safe restage (capture-thread fence polling) is the required fix.
+    // No copy and no wait: the worker has submitted this whole frame on the
+    // display's own GXM context, which finishes scenes in order. The display
+    // scene that samples the surface comes after it, and any redraw of the
+    // surface after that. This holds only for the shared context.
     let shown = unsafe {
         targets::targets().present_ge_surface(frame.display_address, frame.frame_number, resp.surface, resp.width, resp.height, resp.pitch)
     };
