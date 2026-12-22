@@ -176,6 +176,84 @@ static void forget(void *user, const GeSurface *s) {
     if (b) { free(b->pixels); b->pixels = NULL; }
 }
 
+/* Where a frame's pixels go: the draws of one kind together. `why` is what
+ * makes ge-gxm's quick mode shade them with its long program (gxm.c
+ * quick_texture, quick_state), which costs some twenty times the short one. */
+static int costs, exact, quiet;
+static const char memory[] = "from memory";
+static struct Cost { uint32_t target, source, function, blend; const char *why; unsigned draws, primitives, last; uint64_t pixels; } cost[256];
+static const char *long_program(const GeVertex *v, uint32_t count, const GeRaster *r) {
+    const float (*p)[4] = r->pixel;
+    if (r->shader != 3) return "";
+    if (p[5][3] + p[6][3] > 0) return "depth range";
+    unsigned textured = p[1][0] >= 0, function = (unsigned)p[1][0], alpha = p[1][1] > 0;
+    if (textured) {
+        if (p[1][3] > 0) return "coordinates on planes";
+        if (p[23][2] > 0) return "mip levels";
+        if (r->texture_width < 8) return "narrow texture";
+        if (r->source.address && (r->texture_wrap & 0x101) != 0x101)
+            for (uint32_t i = 0; i < count; ++i) {
+                float s = v[i].u/v[i].q, t = v[i].v/v[i].q;
+                if (!(s >= 0 && s <= 1 && t >= 0 && t <= 1)) return "repeated buffer";
+            }
+        if (function != 0 && function != 3 && (function != 1 || alpha)) return "texture function";
+    }
+    if (p[16][3] != 0) return "colour test";
+    if (p[12][2] >= 0) return "logic operation";
+    if (p[13][3] != 255) return "alpha test mask";
+    if (p[14][0] > 0 || p[14][1] < 255 || p[14][2] < 0) return "stencil test";
+    for (unsigned i = 0; i < 4; ++i) if (p[7][i] != 0 && p[7][i] != 255) return "part of a mask";
+    unsigned alpha_used = 0;
+    if (p[4][3] > 0) {
+        unsigned equation = (unsigned)p[4][2], from = (unsigned)p[4][0], to = (unsigned)p[4][1];
+        if (equation > 4) return "absolute difference";
+        if (equation < 3) {
+            if ((from >= 4 && from < 10) || (to >= 4 && to < 10)) return "blend with the drawn alpha or twice it";
+            alpha_used = from == 2 || from == 3 || to == 2 || to == 3;
+            unsigned white = p[5][0] == 255 && p[5][1] == 255 && p[5][2] == 255, black = p[5][0] == 0 && p[5][1] == 0 && p[5][2] == 0;
+            if (to < 2 && from >= 10 && !white && !black) return "fixed source with source colour";
+            if (to >= 10) {
+                if (p[6][1] != p[6][0] || p[6][2] != p[6][0]) return "coloured fixed factor";
+                if (p[6][0] > 0 && p[6][0] < 255 && alpha_used) return "fixed factor with alpha";
+                alpha_used |= p[6][0] > 0 && p[6][0] < 255;
+            }
+        }
+    }
+    if (p[7][3] == 0) {
+        float op = p[15][0];
+        unsigned opaque = p[24][1] > 0 && p[24][0] == 0;
+        if (op > 2 || op == 0) return "stencil operation";
+        if (alpha_used && (opaque || (op == 2 && p[15][1] != 0))) return "alpha for blending and stencil";
+    }
+    return "";
+}
+static struct Cost *counted(const GeVertex *v, uint32_t count, const GeRaster *r) {
+    const char *why = r->primitive ? long_program(v, count, r) : memory;
+    uint32_t blend = r->blend ? r->equation | 1u << 31 : 0;
+    for (unsigned i = 0; i < 256; ++i) {
+        struct Cost *c = &cost[i];
+        if (!c->draws) *c = (struct Cost){.target = r->target.address, .source = r->source.address, .function = r->texture_func, .blend = blend, .why = why, .last = ~0u};
+        else if (c->target != r->target.address || c->source != r->source.address || c->function != r->texture_func || c->blend != blend || c->why != why) continue;
+        ++c->draws;
+        c->primitives += c->last != r->primitive;
+        c->last = r->primitive;
+        return c;
+    }
+    return NULL;
+}
+static int more_pixels(const void *a, const void *b) {
+    const struct Cost *x = a, *y = b;
+    return x->pixels < y->pixels ? 1 : x->pixels > y->pixels ? -1 : 0;
+}
+static void print_costs(void) {
+    qsort(cost, 256, sizeof *cost, more_pixels);
+    printf("  pixels that pass depth, in thousands (a screen is 131):\n");
+    for (unsigned i = 0; i < 256 && i < 30 && cost[i].draws; ++i)
+        printf("    %6u into %08x, %u draws of %u primitives, samples %08x, function %x, blend %x%s%s\n", (unsigned)(cost[i].pixels/1000),
+            cost[i].target, cost[i].draws, cost[i].primitives, cost[i].source, cost[i].function, cost[i].blend, !*cost[i].why || !strcmp(cost[i].why, memory) ? "" : ", LONG: ", !*cost[i].why || strcmp(cost[i].why, memory) ? cost[i].why : ", from memory");
+    memset(cost, 0, sizeof cost);
+}
+
 static float clamp(float v) { return v < 0 ? 0 : v > 255 ? 255 : v; }
 static int channel(uint32_t v, int i) { return v >> 8*i & 255; }
 /* A factor of the GE's blending: 0 and 1 take the other colour. */
@@ -190,7 +268,7 @@ static int texel_at(float at, int size, int clamped) {
     if (clamped) return i < 0 ? 0 : i >= size ? size-1 : i;
     return (i%size + size)%size;
 }
-static void shade(const GeRaster *r, const Buffer *from, const GeVertex *v, const float w[3], float *depth, uint32_t *pixel) {
+static int shade(const GeRaster *r, const Buffer *from, const GeVertex *v, const float w[3], float *depth, uint32_t *pixel) {
     float z = 0, q = 0, tu = 0, tv = 0, color[4] = {0}, out[4], drawn[4];
     for (int i = 0; i < 3; ++i) {
         z += w[i]*v[i].z; q += w[i]*v[i].q; tu += w[i]*v[i].u; tv += w[i]*v[i].v;
@@ -198,7 +276,7 @@ static void shade(const GeRaster *r, const Buffer *from, const GeVertex *v, cons
     }
     if (r->depth_test && !r->clear) {
         const int passes[] = {0, 1, z == *depth, z != *depth, z < *depth, z <= *depth, z > *depth, z >= *depth};
-        if (!passes[r->depth_func & 7]) return;
+        if (!passes[r->depth_func & 7]) return 0;
     }
     if (r->texture || from) {
         /* Of a texture with smaller levels below it, the first. */
@@ -217,6 +295,8 @@ static void shade(const GeRaster *r, const Buffer *from, const GeVertex *v, cons
     if (r->blend && !r->clear) for (int k = 0; k < 3; ++k) {
         float a = color[k]*factor(r->equation & 15, drawn[k], color[3], drawn[3], channel(r->fixed_a, k));
         float b = drawn[k]*factor(r->equation >> 4 & 15, color[k], color[3], drawn[3], channel(r->fixed_b, k));
+        /* The GE cuts each half off, GXM rounds the sum. */
+        if (exact) { a = floorf(a); b = floorf(b); }
         const float mixed[] = {a + b, a - b, b - a, fminf(color[k], drawn[k]), fmaxf(color[k], drawn[k]), fabsf(color[k] - drawn[k])};
         out[k] = clamp(mixed[(r->equation >> 8 & 7) % 6]);
     }
@@ -225,6 +305,7 @@ static void shade(const GeRaster *r, const Buffer *from, const GeVertex *v, cons
     /* pixel[7] is the write mask, in the program that has one. */
     for (int k = 0; k < 4; ++k) value |= (uint32_t)(clamp(r->shader == 3 && r->pixel[7][k] >= 255 ? drawn[k] : out[k]) + 0.5f) << 8*k;
     *pixel = value;
+    return 1;
 }
 static int draw(void *user, const GeVertex *v, uint32_t vertices, const GeRaster *r) {
     (void)user;
@@ -256,6 +337,8 @@ static int draw(void *user, const GeVertex *v, uint32_t vertices, const GeRaster
     }
     if (r->shader == 4) return 0;
     float *depth = depth_behind(&r->target);
+    struct Cost *kind = costs ? counted(v, vertices, r) : NULL;
+    unsigned pixels = 0;
     for (; vertices >= 3; vertices -= 3, v += 3) {
         float area = (v[1].x - v[0].x)*(v[2].y - v[0].y) - (v[1].y - v[0].y)*(v[2].x - v[0].x);
         if (area == 0) continue;
@@ -267,9 +350,10 @@ static int draw(void *user, const GeVertex *v, uint32_t vertices, const GeRaster
             w[0] = ((v[1].x - at[0])*(v[2].y - at[1]) - (v[1].y - at[1])*(v[2].x - at[0]))/area;
             w[1] = ((v[2].x - at[0])*(v[0].y - at[1]) - (v[2].y - at[1])*(v[0].x - at[0]))/area;
             w[2] = 1 - w[0] - w[1];
-            if (w[0] >= 0 && w[1] >= 0 && w[2] >= 0) shade(r, from, v, w, depth + y*SIDE + x, to->pixels + y*r->target.stride + x);
+            if (w[0] >= 0 && w[1] >= 0 && w[2] >= 0) pixels += shade(r, from, v, w, depth + y*SIDE + x, to->pixels + y*r->target.stride + x);
         }
     }
+    if (kind) kind->pixels += pixels;
     return 0;
 }
 
@@ -370,30 +454,43 @@ static void replay(Ge *ge, const char *path, const char *directory, unsigned num
         if (rc) printf("  CANNOT BE SHOWN: %d\n", rc);
     }
     for (unsigned i = 0; i < BUFFERS; ++i) if (buffers[i].pixels) {
-        sketch(&buffers[i], (buffers[i].is.address ^ shown) & (VRAM_BYTES-1) ? "buffer" : "SCREEN");
+        const Buffer *b = &buffers[i];
+        unsigned width = b->is.stride < 480 ? b->is.stride : 480, height = b->is.height < 272 ? b->is.height : 272;
+        uint64_t sum = 0;
+        for (unsigned y = 0; y < height; ++y) for (unsigned x = 0; x < width; ++x) for (int k = 0; k < 3; ++k) sum += channel(b->pixels[y*b->is.stride + x], k);
+        printf("  %08x, %u a row, format %u, %u rows: mean %.1f\n", b->is.address, b->is.stride, b->is.format, b->is.height, sum/(3.0*width*height));
+        if (!quiet) sketch(&buffers[i], (buffers[i].is.address ^ shown) & (VRAM_BYTES-1) ? "buffer" : "SCREEN");
         if (directory) picture(&buffers[i], directory, number);
     }
+    if (costs) print_costs();
     if (rc < 0) ge_reset(ge);
 }
 
 int main(int argc, char **argv) {
     const char *directory = NULL;
     uint32_t mib = 16;
+    unsigned times = 1;
     int at = 1;
     for (; at < argc && argv[at][0] == '-'; ++at) {
         if (!strcmp(argv[at], "-v")) verbose = 1;
+        else if (!strcmp(argv[at], "-c")) costs = 1;
+        else if (!strcmp(argv[at], "-e")) exact = 1;
+        else if (!strcmp(argv[at], "-q")) quiet = 1;
+        else if (!strcmp(argv[at], "-n") && at + 1 < argc) times = strtoul(argv[++at], NULL, 10);
         else if (!strcmp(argv[at], "-p") && at + 1 < argc) directory = argv[++at];
         else if (!strcmp(argv[at], "-m") && at + 1 < argc) mib = strtoul(argv[++at], NULL, 10);
         else at = argc;
     }
     room = mib > 2 ? (mib << 20) - READBACK : 0;
-    if (at >= argc) { fprintf(stderr, "usage: frame_replay [-v] [-p DIR] [-m MIB] FRAME.bin...\n"); return 2; }
+    if (at >= argc) { fprintf(stderr, "usage: frame_replay [-v] [-q] [-c] [-e] [-n TIMES] [-p DIR] [-m MIB] FRAME.bin...\n"); return 2; }
     ram = calloc(1, RAM_BYTES);
     held = calloc(1, RAM_BYTES/PAGE);
     later = calloc(MAX_PAGES, sizeof *later);
     Ge *ge = ge_create();
     assert(ram && held && later && ge);
-    for (unsigned number = 0; at < argc; ++at, ++number) replay(ge, argv[at], directory, number);
+    /* As the plugin draws; -e is the exact mode. */
+    ge_quick(ge, !exact);
+    for (unsigned number = 0; at < argc; ++at) for (unsigned i = 0; i < times; ++i, ++number) replay(ge, argv[at], directory, number);
     ge_destroy(ge);
     free(later);
     free(held);

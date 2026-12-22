@@ -114,7 +114,7 @@ opt-in `GE_GXM=1` build replaces the reference capture/draw path with the live
 `ge-capture` → `ge-gxm` (`NativeResGeWork`) → `ge-present` pipeline.
 Keep the upstream reference path intact until promotion gates pass.
 
-The pin is now ge-gxm `eb0c00a`. Since `8b51924` it holds a buffer only as tall as it can be drawn, keeps
+The pin is now ge-gxm `7c843f6`. Since `8b51924` it holds a buffer only as tall as it can be drawn, keeps
 decoded textures from frame to frame, keeps a scene within GXM's rings, binds kept textures again after a
 readback, makes room for the copy that a draw into its own buffer takes, reads buffers back
 faster, and keeps a draw's vertices when its texture is read into the same staging memory.
@@ -214,6 +214,9 @@ publish only redacted result summaries and reviewed identities.
   ge-gxm on the PC and prints what each draws, when a buffer is written back or
   given up for room, and a sketch of the buffers. It counts room as the plugin
   does (16 MiB; `-m 0` for no limit) and reuses one staging buffer for reads.
+  `-c` lists what its pixels are drawn with and why quick mode needs its long
+  program for some; `-n 5` replays it five times over what it drew before, to
+  see whether one frame feeds the next; `-e` draws as the exact mode.
   `cargo run --release -p nativeres-replay --bin ge-oracle-input -- FRAME.bin`
   validates the capture and reports its raw input, diagnostic input, and trace
   digests for comparison with the same launch's log.
