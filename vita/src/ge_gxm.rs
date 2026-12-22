@@ -59,6 +59,8 @@ struct GeGxmMemory {
     buffers: *mut c_void,
     buffer_bytes: u32,
     readback: *mut c_void,
+    textures: *mut c_void,
+    texture_bytes: u32,
 }
 
 #[repr(C)]
@@ -69,8 +71,10 @@ struct SubmitStep {
 }
 
 /// `GeGxmWork` (ge_gxm.h): draws, loads, scenes, copies, readbacks, waits,
-/// microseconds waited, bytes of vertices and of textures, draws sent to the GPU.
-type GeWork = [u32; 10];
+/// microseconds waited, bytes of vertices and of textures, draws sent to the
+/// GPU, textures decoded to be kept.
+type GeWork = [u32; GE_WORK];
+const GE_WORK: usize = 11;
 
 /// `NativeresGeFailure` (vita/ge-gxm/frame.h).
 #[repr(C)]
@@ -92,6 +96,10 @@ const GE_ARENA_BYTES: u32 = 4 * 1024 * 1024;
 /// is what it did with until then, for a Vita that has no more to give.
 const GE_BUFFERS_BYTES: u32 = 16 * 1024 * 1024;
 const GE_BUFFERS_LEAST_BYTES: u32 = 12 * 1024 * 1024;
+/// Where ge-gxm keeps decoded textures from frame to frame, or the smaller
+/// size, or nothing: it then decodes one each time a draw changes to it.
+const GE_TEXTURES_BYTES: u32 = 6 * 1024 * 1024;
+const GE_TEXTURES_LEAST_BYTES: u32 = 3 * 1024 * 1024;
 const GE_VRAM_BYTES: usize = VRAM_SIZE as usize;
 const GE_STAGING_BYTES: usize = 1024 * 1024;
 const GE_VDM_RING_BYTES: u32 = 256 * 1024;
@@ -104,7 +112,7 @@ const GE_NOTIFICATION_SLOT: usize = 497;
 const CAPTURE_POLL_US: u32 = 1000;
 const CAPTURE_IDLE_US: u32 = 200 * 1000;
 const CAPTURE_PRIORITY: i32 = 0x70;
-const CAPTURE_STACK_SIZE: u32 = 0x10000;
+const CAPTURE_STACK_SIZE: u32 = if cfg!(feature = "ge-oracle") { 0x40000 } else { 0x10000 };
 const WORK_PRIORITY: i32 = 0xA0;
 const WORK_STACK_SIZE: u32 = 256 * 1024;
 const VRAM_WAIT_LIMIT_US: u64 = 30_000;
@@ -254,7 +262,7 @@ impl Times {
 }
 
 /// What ge-gxm did for the frames since the last report, summed.
-static WORK: [AtomicU32; 10] = [const { AtomicU32::new(0) }; 10];
+static WORK: [AtomicU32; GE_WORK] = [const { AtomicU32::new(0) }; GE_WORK];
 
 unsafe extern "C" fn clock_us() -> u32 {
     sys::now_us() as u32
@@ -631,12 +639,23 @@ unsafe fn ensure_runtime(rt: &mut GeRuntime, patcher: *mut gxm::ShaderPatcher, s
         user_log::save();
         return false;
     }
+    let mut texture_bytes = GE_TEXTURES_BYTES;
+    let mut textures = alloc_mapped(b"NativeResGeTex\0", sys::SCE_KERNEL_MEMBLOCK_TYPE_USER_RW_UNCACHE, texture_bytes, gxm::MEMORY_ATTRIB_READ);
+    if textures.is_null() {
+        texture_bytes = GE_TEXTURES_LEAST_BYTES;
+        textures = alloc_mapped(b"NativeResGeTex\0", sys::SCE_KERNEL_MEMBLOCK_TYPE_USER_RW_UNCACHE, texture_bytes, gxm::MEMORY_ATTRIB_READ);
+    }
+    if textures.is_null() {
+        texture_bytes = 0;
+    }
     let mem = GeGxmMemory {
         arena,
         arena_bytes: GE_ARENA_BYTES,
         buffers,
         buffer_bytes,
         readback,
+        textures,
+        texture_bytes,
     };
     let mut backend: *mut c_void = null_mut();
     let rc = ge_gxm_create(&mut backend, ctx, patcher, &mem);
@@ -657,10 +676,11 @@ unsafe fn ensure_runtime(rt: &mut GeRuntime, patcher: *mut gxm::ShaderPatcher, s
     rt.ready = true;
     let (free_user, free_phycont) = free_memory_info();
     user_log::line(format_args!(
-        "OK: ge-gxm backend ready (context={}, arena={}M, buffers={}M, free_user={}K, free_phycont={}K)",
+        "OK: ge-gxm backend ready (context={}, arena={}M, buffers={}M, textures={}M, free_user={}K, free_phycont={}K)",
         ctx_kind,
         GE_ARENA_BYTES / (1024 * 1024),
         buffer_bytes / (1024 * 1024),
+        texture_bytes / (1024 * 1024),
         free_user.max(0) / 1024,
         free_phycont.max(0) / 1024
     ));
@@ -687,8 +707,13 @@ unsafe fn export_oracle_input(frame: &CapturedFrame, depth_addr: u32, depth_stri
         b"ux0:data/nativeres/ge-oracle-2.bin\0",
         b"ux0:data/nativeres/ge-oracle-3.bin\0",
     ];
+    export_frame(frame, depth_addr, depth_stride, FILES[ordinal as usize - 1])
+}
+
+#[cfg(feature = "ge-oracle")]
+unsafe fn export_frame(frame: &CapturedFrame, depth_addr: u32, depth_stride: u32, path: &[u8]) -> i32 {
     sys::sceIoMkdir(b"ux0:data/nativeres\0".as_ptr(), 0o777);
-    let fd = sys::sceIoOpen(FILES[ordinal as usize - 1].as_ptr(),
+    let fd = sys::sceIoOpen(path.as_ptr(),
         sys::SCE_O_WRONLY | sys::SCE_O_CREAT | sys::SCE_O_TRUNC, 0o777);
     if fd < 0 { return fd; }
     let write = |mut bytes: &[u8]| {
@@ -705,6 +730,41 @@ unsafe fn export_oracle_input(frame: &CapturedFrame, depth_addr: u32, depth_stri
         .and_then(|_| write(&depth_stride.to_le_bytes()));
     let closed = sys::sceIoClose(fd);
     result.err().unwrap_or(closed.min(0))
+}
+
+/// A number of tenths, as "1.5".
+struct Tenths(u32);
+impl core::fmt::Display for Tenths {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        write!(f, "{}.{}", self.0 / 10, self.0 % 10)
+    }
+}
+
+/// Every `RECORD_EVERY` frames, rendered or not, the whole capture of one goes
+/// to `ux0:data/nativeres/ge-frame-NN.bin` in the same format, for a replay on
+/// a PC. The capture misses what the game does while the file is written.
+#[cfg(feature = "ge-oracle")]
+unsafe fn record_frame(frame: &CapturedFrame) {
+    const RECORD_EVERY: u32 = 400;
+    const RECORDS: u32 = 40;
+    static RECORDED: AtomicU32 = AtomicU32::new(0);
+    if frame.frame_number % RECORD_EVERY != RECORD_EVERY / 2 {
+        return;
+    }
+    let number = RECORDED.fetch_add(1, Ordering::Relaxed);
+    if number >= RECORDS {
+        return;
+    }
+    let mut path = *b"ux0:data/nativeres/ge-frame-00.bin\0";
+    path[28] += (number / 10) as u8;
+    path[29] += (number % 10) as u8;
+    let (_, depth_addr, depth_stride) = frame.canonical_trace_sha256();
+    let rc = export_frame(frame, depth_addr, depth_stride, &path);
+    user_log::report(format_args!(
+        "ge oracle recorded {} frame={} rejected={:x} shown={:08x} rc=0x{:08x}",
+        number, frame.frame_number, frame.rejected, frame.display_address, rc
+    ));
+    user_log::save();
 }
 
 #[inline(never)]
@@ -886,6 +946,14 @@ unsafe fn worker_submit(
         core::ptr::write_bytes(rt.vram_shadow, 0, GE_VRAM_BYTES);
         rt.vram_dirty.fill(0);
     }
+    // What ge-gxm wrote back in an earlier frame may be old by now: the game
+    // may have put something else there since. The pages the capture read are
+    // the newer ones; what this frame draws first is written over them again.
+    for page in 0..GE_VRAM_BYTES / PAGE_SIZE {
+        if vram_is_dirty(&rt.vram_dirty, page) && frame.snapshot.find_page(VRAM_START + (page * PAGE_SIZE) as u32).is_some() {
+            rt.vram_dirty[page >> 3] &= !(1 << (page & 7));
+        }
+    }
     let mut view = FrameView {
         frame,
         vram_shadow: rt.vram_shadow,
@@ -918,7 +986,7 @@ unsafe fn worker_submit(
         &mut fence,
     );
     SUBMIT_TIMES.note(sys::now_us().wrapping_sub(started));
-    let mut work: GeWork = [0; 10];
+    let mut work: GeWork = [0; GE_WORK];
     ge_gxm_work(rt.backend, &mut work);
     for (sum, value) in WORK.iter().zip(work) {
         sum.fetch_add(value, Ordering::Relaxed);
@@ -1650,10 +1718,13 @@ unsafe extern "C" fn capture_thread(_args: u32, _argp: *mut c_void) -> i32 {
                     "OK: ge-gxm times since the last report, average/longest us: submit {}/{} ({}), GPU wait {}/{} ({}), capture {}/{}, most pages {}",
                     submit_us, submit_most, submits, wait_us, wait_most, waits, capture_us, capture_most, most_pages
                 ));
-                let work = WORK.each_ref().map(|sum| sum.swap(0, Ordering::Relaxed) / submits.max(1));
+                let sums = WORK.each_ref().map(|sum| sum.swap(0, Ordering::Relaxed));
+                let work = sums.map(|sum| sum / submits.max(1));
+                // What happens in some frames only needs its tenths.
+                let few = |i: usize| Tenths((sums[i] as u64 * 10 / submits.max(1) as u64) as u32);
                 user_log::report(format_args!(
-                    "OK: ge-gxm work per frame: {} draws ({} loads) in {} submissions, {} scenes, {} copies, {} readbacks, {} waits of {} us in all, {} KB vertices, {} KB textures",
-                    work[0], work[1], work[9], work[2], work[3], work[4], work[5], work[6], work[7] / 1024, work[8] / 1024
+                    "OK: ge-gxm work per frame: {} draws ({} loads) in {} submissions, {} scenes, {} copies, {} readbacks, {} waits of {} us in all, {} KB vertices, {} KB textures ({} decoded)",
+                    work[0], few(1), work[9], few(2), few(3), few(4), few(5), work[6], work[7] / 1024, work[8] / 1024, few(10)
                 ));
                 most_pages = 0;
                 if SUBMITS.asked.load(Ordering::Relaxed) == 0 {
@@ -1662,10 +1733,14 @@ unsafe extern "C" fn capture_thread(_args: u32, _argp: *mut c_void) -> i32 {
                     ));
                 }
             }
-            // The first frames shown from a buffer nobody drew into: which.
-            if frame.rejected & (Reason::OtherTarget.bit() | Reason::ShownLate.bit()) != 0 && target_logs < 4 && target_wait == 0 {
-                target_logs += 1;
-                target_wait = 600;
+            // The first frames shown from a buffer nobody drew into, and one
+            // of the others now and then: which.
+            let unusual = frame.rejected & (Reason::OtherTarget.bit() | Reason::ShownLate.bit()) != 0 && target_logs < 4 && target_wait == 0;
+            if unusual || frame.rejected == 0 && frame.frame_number % 800 == 0 {
+                if unusual {
+                    target_logs += 1;
+                    target_wait = 600;
+                }
                 let (targets, transfers) = capture.finished_targets();
                 let named = &targets[..targets.len().min(8)];
                 user_log::report(format_args!(
@@ -1700,6 +1775,8 @@ unsafe extern "C" fn capture_thread(_args: u32, _argp: *mut c_void) -> i32 {
                     ],
                 );
             }
+            #[cfg(feature = "ge-oracle")]
+            record_frame(frame);
             publish_vram_requests(vram, false);
             let completed_frame_num = frame.frame_number;
             let next_slot = FRAME_BUFFER.publish(producer, now as u32);
@@ -1740,11 +1817,29 @@ pub(crate) fn start_capture() {
 
 // The plugin has no newlib heap. Only the isolated dependency references
 // these names; use NativeRes' memory accounting and preserve C alignment.
+/// Freed blocks for the next request: ge-gxm asks for one each time it brings
+/// a part of a buffer in from memory, and a kernel block takes long to make.
+static HEAP_FREE: [AtomicPtr<i32>; 3] = [const { AtomicPtr::new(null_mut()) }; 3];
+
 #[no_mangle]
 extern "C" fn nativeres_ge_malloc(size: usize) -> *mut c_void {
     let Some(bytes) = size.max(1).checked_add(16).and_then(|n| n.checked_next_multiple_of(4096)) else {
         return null_mut();
     };
+    // Each needs its own size and block id in front.
+    for slot in &HEAP_FREE {
+        let base = slot.swap(null_mut(), Ordering::Acquire);
+        if base.is_null() {
+            continue;
+        }
+        if unsafe { base.add(1).read() } as usize >= bytes {
+            return unsafe { base.cast::<u8>().add(16).cast() };
+        }
+        // Too small: it stays for a smaller one, unless the slot is taken.
+        if slot.compare_exchange(null_mut(), base, Ordering::Release, Ordering::Relaxed).is_err() {
+            unsafe { sys::free_block(base.read()) };
+        }
+    }
     unsafe {
         let id = sys::alloc_block(b"NativeResGeHeap\0".as_ptr(), sys::SCE_KERNEL_MEMBLOCK_TYPE_USER_RW, bytes as u32, null_mut());
         if id < 0 {
@@ -1755,7 +1850,9 @@ extern "C" fn nativeres_ge_malloc(size: usize) -> *mut c_void {
             sys::free_block(id);
             return null_mut();
         }
-        base.cast::<sys::SceUID>().write(id);
+        let base = base.cast::<i32>();
+        base.write(id);
+        base.add(1).write(bytes as i32);
         base.cast::<u8>().add(16).cast()
     }
 }
@@ -1773,7 +1870,13 @@ extern "C" fn nativeres_ge_calloc(count: usize, size: usize) -> *mut c_void {
 #[no_mangle]
 unsafe extern "C" fn nativeres_ge_free(p: *mut c_void) {
     if !p.is_null() {
-        sys::free_block(p.cast::<u8>().sub(16).cast::<sys::SceUID>().read());
+        let base = p.cast::<u8>().sub(16).cast::<i32>();
+        for slot in &HEAP_FREE {
+            if slot.compare_exchange(null_mut(), base, Ordering::Release, Ordering::Relaxed).is_ok() {
+                return;
+            }
+        }
+        sys::free_block(base.read());
     }
 }
 

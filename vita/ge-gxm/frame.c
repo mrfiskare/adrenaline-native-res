@@ -53,6 +53,10 @@ static int run_steps(GeGxm *backend, Ge *ge, const NativeresGeStep *steps, uint3
         ge_gxm_forget(backend);
         ge_reset(ge);
     }
+    /* The frame's memory is a copy that only its lists change. */
+    static uint32_t name;
+    if (!++name) name = 1;
+    ge_memory(ge, name);
     int list_active = 0;
     failure = (NativeresGeFailure){.at = NATIVERES_GE_AT_BEGIN};
     int rc = ge_gxm_begin(backend, 2);

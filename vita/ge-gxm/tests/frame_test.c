@@ -47,6 +47,8 @@ int ge_run(Ge *g, uint32_t stall, uint32_t budget, GeRead read, GeDraw draw, voi
     return -3;
 }
 static int saves, restores, shows, show_result;
+static uint32_t memory_name;
+void ge_memory(Ge *g, uint32_t name) { assert(g == &ge && name && name != memory_name); memory_name = name; }
 int ge_save_state(Ge *g, uint32_t slot) { assert(g == &ge && slot == 2 && starts == 1); ++saves; return 0; }
 int ge_restore_state(Ge *g, uint32_t slot) { assert(g == &ge && slot == 2 && starts == 2 && saves == 1); ++restores; return 0; }
 int ge_gxm_show(GeGxm *g, Ge *front, uint32_t address, uint32_t stride, uint32_t format, GeRead read, GeWrite write, void *memory) {
