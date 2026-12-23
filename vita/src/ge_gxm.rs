@@ -214,6 +214,8 @@ extern "C" {
 static FRAME_BUFFER: TripleBuffer = TripleBuffer::new();
 /// How long a frame keeps the display thread, for the capture.
 static RENDERER_PACE: RendererPace = RendererPace::new();
+/// Passes of the display that waited for a newer frame than the one there.
+static LEFT_WAITING: AtomicU32 = AtomicU32::new(0);
 static FRAME_SLOTS: AtomicPtr<CapturedFrame> = AtomicPtr::new(null_mut());
 static FRAMES_READY: AtomicBool = AtomicBool::new(false);
 static PRODUCER: SingleThreaded<Producer> = SingleThreaded::new(TripleBuffer::sides().0);
@@ -1449,6 +1451,14 @@ pub(crate) fn render() -> bool {
         done_fence = unsafe { ge_gxm_fence_done(rt.backend) };
     }
 
+    // The one drawn last again, if the one that waits is too old by now.
+    if FRAME_BUFFER.has_new() && RENDERER_PACE.should_wait(sys::now_us() as u32) {
+        let is_shown = rt.last_disposition == FrameDisposition::Render && rt.presenter.repeat_or_fallback(done_fence);
+        if is_shown && targets::hold_ge_shown() {
+            LEFT_WAITING.fetch_add(1, Ordering::Relaxed);
+            return true;
+        }
+    }
     let Some((slot, is_new)) = FRAME_BUFFER.take(consumer) else {
         return false;
     };
@@ -1990,8 +2000,8 @@ unsafe extern "C" fn capture_thread(_args: u32, _argp: *mut c_void) -> i32 {
                 let (followed, followed_us, followed_most) = FOLLOWED_TIMES.take();
                 if followed != 0 {
                     user_log::report(format_args!(
-                        "OK: ge-gxm {} of {} frames were not copied, the renderer was still busy or the game ahead: {} us each, {} the longest",
-                        followed, followed + captures, followed_us, followed_most
+                        "OK: ge-gxm {} of {} frames were not copied, the renderer was still busy or the game ahead: {} us each, {} the longest; {} display passes waited for a newer frame",
+                        followed, followed + captures, followed_us, followed_most, LEFT_WAITING.swap(0, Ordering::Relaxed)
                     ));
                 }
                 let run = crate::threads::run_us();

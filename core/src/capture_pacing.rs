@@ -8,8 +8,10 @@
 //! new as if all had been. The same for a frame the game has already gone on
 //! from: following it is how the capture catches up.
 //!
-//! The renderer writes, the capture thread reads. Both only guess ahead: a
-//! wrong guess shows the picture before for a frame longer.
+//! Both only guess ahead. If the renderer is done sooner than expected, the
+//! frame that waits is one from when it began: drawing it would show the game
+//! hardly further than before, a whole drawing time late. So the renderer
+//! leaves it and waits for the next one (`RendererPace::should_wait`).
 
 use core::sync::atomic::{AtomicU32, Ordering::Relaxed};
 
@@ -27,6 +29,13 @@ pub struct RendererPace {
     next: AtomicU32,
     /// It took a frame and hasn't asked for another since.
     is_busy: AtomicU32,
+    /// When it asked first after the last one.
+    asked_at: AtomicU32,
+    /// From the capture thread: when the last whole frame was done, whether
+    /// one was only followed since, and how long the game's frames take.
+    copied_at: AtomicU32,
+    has_skipped: AtomicU32,
+    game_time: AtomicU32,
 }
 
 impl Default for RendererPace {
@@ -37,7 +46,17 @@ impl Default for RendererPace {
 
 impl RendererPace {
     pub const fn new() -> Self {
-        Self { taken_at: AtomicU32::new(0), busy: [const { AtomicU32::new(0) }; TIMES], next: AtomicU32::new(0), is_busy: AtomicU32::new(0) }
+        const ZERO: AtomicU32 = AtomicU32::new(0);
+        Self {
+            taken_at: ZERO,
+            busy: [ZERO; TIMES],
+            next: ZERO,
+            is_busy: ZERO,
+            asked_at: ZERO,
+            copied_at: ZERO,
+            has_skipped: ZERO,
+            game_time: ZERO,
+        }
     }
 
     /// The renderer took a frame it is about to draw.
@@ -54,7 +73,19 @@ impl RendererPace {
         let next = self.next.load(Relaxed);
         self.busy[next as usize % TIMES].store(now.wrapping_sub(self.taken_at.load(Relaxed)), Relaxed);
         self.next.store(next.wrapping_add(1), Relaxed);
+        self.asked_at.store(now, Relaxed);
         self.is_busy.store(0, Relaxed);
+    }
+
+    /// Whether the frame that waits is too old to be drawn: newer ones were
+    /// left out, and the next whole one is due. It takes two frames of the
+    /// game at most, the one that is being followed and the one after it. If
+    /// none comes by then, the game may have stopped.
+    pub fn should_wait(&self, now: u32) -> bool {
+        let frame = self.game_time.load(Relaxed);
+        self.has_skipped.load(Relaxed) != 0
+            && now.wrapping_sub(self.copied_at.load(Relaxed)) > frame.saturating_mul(2)
+            && now.wrapping_sub(self.asked_at.load(Relaxed)) <= frame.saturating_mul(5) / 2
     }
 
     /// How long the renderer surely stays busy from `now` on.
@@ -73,6 +104,8 @@ pub struct GamePace {
     times: [u32; TIMES],
     next: usize,
     late: u32,
+    /// The frame that is done next is only followed.
+    follows: bool,
 }
 
 impl Default for GamePace {
@@ -83,7 +116,7 @@ impl Default for GamePace {
 
 impl GamePace {
     pub const fn new() -> Self {
-        Self { done_at: 0, times: [u32::MAX; TIMES], next: 0, late: 0 }
+        Self { done_at: 0, times: [u32::MAX; TIMES], next: 0, late: 0, follows: false }
     }
 
     /// A frame of the game is done at `now`. Whether the capture need only
@@ -95,8 +128,14 @@ impl GamePace {
         self.next = (self.next + 1) % TIMES;
         let longest = self.times.iter().copied().max().unwrap_or(u32::MAX);
         self.late = if is_over && self.late < MOST_LATE { self.late + 1 } else { 0 };
+        renderer.game_time.store(longest, Relaxed);
+        if !self.follows {
+            renderer.copied_at.store(now, Relaxed);
+        }
+        renderer.has_skipped.store(self.follows as u32, Relaxed);
         // Half a frame to spare.
-        self.late != 0 || longest.saturating_mul(2).saturating_add(longest / 2) <= renderer.busy_for(now)
+        self.follows = self.late != 0 || longest.saturating_mul(2).saturating_add(longest / 2) <= renderer.busy_for(now);
+        self.follows
     }
 }
 
@@ -120,6 +159,9 @@ mod tests {
             }
             if now >= ready_at {
                 renderer.ask(now * 1000);
+                if newest.is_some() && renderer.should_wait(now * 1000) {
+                    continue;
+                }
                 if let Some(at) = newest.take() {
                     ages.push(now - at);
                     renderer.take(now * 1000);
@@ -194,5 +236,37 @@ mod tests {
         assert_eq!([true, true, false, true].map(&mut followed), [true, true, false, true]);
         assert_eq!([false; 2].map(&mut followed), [false; 2]);
         assert_eq!([true; 9].map(&mut followed), [true, true, true, false, true, true, true, false, true]);
+    }
+
+    #[test]
+    fn a_renderer_done_early_waits_for_a_new_frame_instead_of_an_old_one() {
+        // Every ninth drawing takes far less than the others.
+        for (frame, usual, early) in [(40, 230, 100), (33, 210, 70), (33, 300, 150), (17, 110, 40)] {
+            let (_, ages) = play(frame, |taken| if taken % 9 == 8 { early } else { usual }, 600);
+            assert!(ages[4..].iter().all(|&age| age <= 2 * frame), "{frame} {usual} {early}: {ages:?}");
+        }
+    }
+
+    #[test]
+    fn a_game_that_stops_gets_its_last_whole_frame_drawn() {
+        let (renderer, mut game) = (RendererPace::new(), GamePace::new());
+        let mut now = 0;
+        for _ in 0..TIMES {
+            renderer.take(now);
+            for _ in 0..8 {
+                now += 33_000;
+                game.frame_done(now, &renderer, false);
+            }
+            renderer.ask(now);
+        }
+        renderer.take(now);
+        now += 33_000;
+        assert!(game.frame_done(now, &renderer, false));
+        now += 33_000;
+        game.frame_done(now, &renderer, false);
+        // The game stops here. The renderer waits 2 1/2 frames, no longer.
+        renderer.ask(now + 100_000);
+        assert!(renderer.should_wait(now + 100_000) && renderer.should_wait(now + 180_000));
+        assert!(!renderer.should_wait(now + 190_000));
     }
 }
