@@ -1762,6 +1762,8 @@ unsafe extern "C" fn capture_thread(_args: u32, _argp: *mut c_void) -> i32 {
     let mut frame_cpu_us = 0u64;
     let mut most_pages = 0usize;
     let mut run_before = 0;
+    // The cores' idle times at the last report, and when that was.
+    let mut idle_before = ([0u64; 4], 0u64);
     // Since the last report: frames whose copies were timed, their events and
     // time in all; and the time this thread had run by then.
     let (mut timed_frames, mut timed_events, mut timed_us) = (0u32, 0u32, 0u64);
@@ -1934,6 +1936,23 @@ unsafe extern "C" fn capture_thread(_args: u32, _argp: *mut c_void) -> i32 {
                     "OK: ge-gxm submit per frame: {} us in the backend's draws, waits included; its thread ran {} us",
                     work[14], ran / submits.max(1)
                 ));
+                // Where there is time for another thread. The game's own and
+                // the system's threads are in it.
+                let mut cores: sys::SceKernelSystemInfo = unsafe { core::mem::zeroed() };
+                cores.size = core::mem::size_of::<sys::SceKernelSystemInfo>() as u32;
+                let now = sys::now_us();
+                if unsafe { sys::sceKernelGetSystemInfo(&mut cores) } >= 0 {
+                    let idle = cores.cpu_info.each_ref().map(|core| core.idle_clock);
+                    let (before, since) = core::mem::replace(&mut idle_before, (idle, now));
+                    let past = now.wrapping_sub(since).max(1);
+                    let [a, b, c, d]: [u64; 4] = core::array::from_fn(|i| idle[i].wrapping_sub(before[i]) * 100 / past);
+                    // (Before the first one, they count from the console's start.)
+                    if since != 0 {
+                        user_log::report(format_args!(
+                            "OK: ge-gxm cores idle since the last report: {}%, {}%, {}% and {}% (core 3 is the system's)", a, b, c, d
+                        ));
+                    }
+                }
                 let quick_error = QUICK_ERROR.load(Ordering::Relaxed);
                 if quick_error != 0 {
                     user_log::report(format_args!(
