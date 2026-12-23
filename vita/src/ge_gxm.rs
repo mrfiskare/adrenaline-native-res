@@ -167,6 +167,8 @@ extern "C" {
     /// 1: whole meshes, sampled at the target's own resolution; 2 as well: their
     /// vertices are the GPU's work (ge.h). Not exact.
     fn ge_quick(ge: *mut c_void, quick: i32);
+    #[cfg(feature = "ge-caches")]
+    fn ge_stores(ge: *const c_void, out: *mut [u32; 8]);
     fn ge_gxm_set_quick(backend: *mut c_void, quick: i32);
     fn ge_gxm_set_ahead(backend: *mut c_void, scenes: u32);
     fn ge_gxm_set_thread(backend: *mut c_void, cores: i32, priority: i32, queue_bytes: u32) -> i32;
@@ -1149,6 +1151,10 @@ static WORK_LOCK: AtomicBool = AtomicBool::new(false);
 static WORK_REQ: core::sync::atomic::AtomicI32 = core::sync::atomic::AtomicI32::new(-1);
 static WORK_DONE: core::sync::atomic::AtomicI32 = core::sync::atomic::AtomicI32::new(-1);
 
+/// How ge-gxm's stores of states and of models do (ge.h, `GeStoreTally`).
+#[cfg(feature = "ge-caches")]
+static STORE_TALLY: [AtomicU32; 8] = [const { AtomicU32::new(0) }; 8];
+
 /// What ge-gxm's profile sums up (ge.h, `ge_profile_take`).
 #[cfg(feature = "ge-profile")]
 const PROFILE: usize = 42;
@@ -1311,6 +1317,14 @@ unsafe fn worker_submit(
         note_kinds();
         for (sum, value) in PROFILE_SUMS.iter().zip(sums) {
             sum.fetch_add(value, Ordering::Relaxed);
+        }
+    }
+    #[cfg(feature = "ge-caches")]
+    {
+        let mut tally = [0; 8];
+        ge_stores(rt.ge, &mut tally);
+        for (to, value) in STORE_TALLY.iter().zip(tally) {
+            to.store(value, Ordering::Relaxed);
         }
     }
     measure_repeats(frame);
@@ -2244,6 +2258,14 @@ unsafe extern "C" fn capture_thread(_args: u32, _argp: *mut c_void) -> i32 {
                     "OK: ge-gxm models per frame: {} of the {} the GPU moved were in its memory already, {} KB put there",
                     work[17], work[15], work[18] / 1024
                 ));
+                #[cfg(feature = "ge-caches")]
+                for (name, tally) in [("states", &STORE_TALLY[..4]), ("models", &STORE_TALLY[4..])] {
+                    let n = |i: usize| tally[i].load(Ordering::Relaxed);
+                    user_log::report(format_args!(
+                        "{}: ge-gxm store of {} since its start: {} looked for, {} found, {} of those compared, {} wrong{}",
+                        if n(3) == 0 { "OK" } else { "ERROR" }, name, n(0), n(1), n(2), n(3), if n(3) == 0 { "" } else { ", so it is off" }
+                    ));
+                }
                 #[cfg(feature = "ge-profile")]
                 report_profile(submits);
                 user_log::report(format_args!(
