@@ -73,6 +73,11 @@ out the frames finished meanwhile and goes on with the game's current one (`caug
 frame or two until the GE's state is known again. Without that, one long hang kept it behind for seconds.
 `its longest event` says what took longest, by the types in `core/src/event_ring.rs`.
 
+`memory as in the frame drawn before` looks at one of 64 drawn frames: how much of the memory it used held
+the same bytes as in the one drawn before, wherever they lay. That is what caches of prepared models can
+save. The keys for such caches (`core/src/content_keys.rs`, `mem_same`) are made from the bytes, 128 bits
+long; what is reused by them should still be compared with the bytes now and then, and logged if it differs.
+
 The next line times the copies in every eighth frame. The rest of its time is reading the lists, or other
 threads' turns: much less run than taken means that the capture waited for a core.
 
