@@ -103,8 +103,9 @@ const GE_ARENA_BYTES: u32 = 4 * 1024 * 1024;
 const GE_BUFFERS_BYTES: u32 = 16 * 1024 * 1024;
 const GE_BUFFERS_LEAST_BYTES: u32 = 12 * 1024 * 1024;
 /// Where ge-gxm keeps decoded textures from frame to frame, or the smaller
-/// size, or nothing: it then decodes one each time a draw changes to it.
-const GE_TEXTURES_BYTES: u32 = 6 * 1024 * 1024;
+/// size, or nothing: it then decodes one each time a draw changes to it. With
+/// a MiB more, God of War's menu had too little left to decode them in.
+const GE_TEXTURES_BYTES: u32 = 5 * 1024 * 1024;
 const GE_TEXTURES_LEAST_BYTES: u32 = 3 * 1024 * 1024;
 const GE_VRAM_BYTES: usize = VRAM_SIZE as usize;
 const GE_STAGING_BYTES: usize = 1024 * 1024;
@@ -1980,7 +1981,8 @@ unsafe extern "C" fn capture_thread(_args: u32, _argp: *mut c_void) -> i32 {
                     // (Before the first one, they count from the console's start.)
                     if since != 0 {
                         user_log::report(format_args!(
-                            "OK: ge-gxm cores idle since the last report: {}%, {}%, {}% and {}% (core 3 is the system's)", a, b, c, d
+                            "OK: ge-gxm cores idle since the last report: {}%, {}%, {}% and {}% (core 3 is the system's); {}K user memory free",
+                            a, b, c, d, free_memory_info().0.max(0) / 1024
                         ));
                     }
                 }
@@ -2137,7 +2139,7 @@ extern "C" fn nativeres_ge_malloc(size: usize) -> *mut c_void {
         }
         if id < 0 {
             if !HEAP_FULL.swap(true, Ordering::Relaxed) {
-                user_log::line(format_args!(
+                user_log::report(format_args!(
                     "WARNING: ge-gxm got no memory: asked={}K free_user={}K ({:08x})",
                     bytes / 1024,
                     free_memory_info().0.max(0) / 1024,
