@@ -67,6 +67,8 @@ While the renderer needs longer for a frame than the game for several, those it 
 the capture only follows the GE's state in them, and copies whole frames again before the renderer asks
 (`core/src/capture_pacing.rs`). The log then says how many of the frames that were.
 The same goes for frames that the game has already gone on from.
+If the renderer asks sooner than expected, it leaves the old frame that waits and draws the next one instead,
+two or three frames of the game later (`display passes waited for a newer frame`).
 
 The game waits for the capture at most 50 ms. If a frame takes longer (`sync timeout`), the capture leaves
 out the frames finished meanwhile and goes on with the game's current one (`caught up`), at the cost of a
