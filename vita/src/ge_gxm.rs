@@ -18,6 +18,7 @@ use nativeres_core::ge_capture::{
 use nativeres_core::ge_present::{Acquire, Mode as PresentMode, PacingConfig, Presenter};
 use nativeres_core::memory::{physical, RAM_START};
 use nativeres_core::psp_link::{VramRequestTable, VRAM_REQUESTS_ADDRESS};
+use nativeres_core::capture_pacing::{GamePace, RendererPace};
 use nativeres_core::triple_buffer::{Consumer, Producer, TripleBuffer, SLOTS};
 use nativeres_core::vram_requests::{VramRange, VramRequests, MAX_RANGES, VRAM_SIZE, VRAM_START};
 
@@ -210,6 +211,8 @@ extern "C" {
 // ------------------------------------------------------------ triple-buffered frame handoff
 
 static FRAME_BUFFER: TripleBuffer = TripleBuffer::new();
+/// How long a frame keeps the display thread, for the capture.
+static RENDERER_PACE: RendererPace = RendererPace::new();
 static FRAME_SLOTS: AtomicPtr<CapturedFrame> = AtomicPtr::new(null_mut());
 static FRAMES_READY: AtomicBool = AtomicBool::new(false);
 static PRODUCER: SingleThreaded<Producer> = SingleThreaded::new(TripleBuffer::sides().0);
@@ -298,6 +301,8 @@ static SUBMIT_RUN: AtomicU32 = AtomicU32::new(0);
 static GPU_WAITS: Times = Times::new();
 /// The capture thread's work for a frame.
 static CAPTURE_TIMES: Times = Times::new();
+/// The same for frames whose state was only followed (`capture_pacing`).
+static FOLLOWED_TIMES: Times = Times::new();
 
 impl SubmitCounts {
     fn reset(&self) {
@@ -1308,6 +1313,7 @@ fn wait_for_new_frame(limit_us: u32) {
 #[inline(never)]
 pub(crate) fn render() -> bool {
     SUBMITS.asked.fetch_add(1, Ordering::Relaxed);
+    RENDERER_PACE.ask(sys::now_us() as u32);
     let rt = unsafe { RUNTIME.get() };
     let done_fence = if !rt.backend.is_null() { unsafe { ge_gxm_fence_done(rt.backend) } } else { 0 };
     if options::renderer_enabled() == 0 {
@@ -1422,6 +1428,7 @@ pub(crate) fn render() -> bool {
         return false;
     }
 
+    RENDERER_PACE.take(sys::now_us() as u32);
     let present_slot = match rt.presenter.acquire_for_submit(frame.frame_number, done_fence) {
         Some(Acquire::Slot(s)) => s,
         Some(Acquire::WaitFence(fence)) => {
@@ -1755,6 +1762,7 @@ unsafe extern "C" fn capture_thread(_args: u32, _argp: *mut c_void) -> i32 {
     let mut dropped_this_frame = 0u32;
     let mut tally = FallbackTally::new();
     let mut frame_cpu_us = 0u64;
+    let mut game_pace = GamePace::new();
     let mut most_pages = 0usize;
     let mut run_before = 0;
     // Since the last report: frames whose copies were timed, their events and
@@ -1833,7 +1841,7 @@ unsafe extern "C" fn capture_thread(_args: u32, _argp: *mut c_void) -> i32 {
             let t0 = sys::now_us();
             let slot_ptr = FRAME_SLOTS.load(Ordering::Acquire).add(producer.building());
             let frame = &mut *slot_ptr;
-            let is_timed = capture.frames_completed() % TIMED_FRAMES == 0;
+            let is_timed = capture.frames_completed() % TIMED_FRAMES == 0 && !capture.follows_only();
             let mut source = LiveSource {
                 vram,
                 ring: &ring,
@@ -1854,7 +1862,13 @@ unsafe extern "C" fn capture_thread(_args: u32, _argp: *mut c_void) -> i32 {
                 frame.reject(Reason::SyncTimeout);
                 capture.note_sync_timeout();
             }
-            CAPTURE_TIMES.note(frame_cpu_us);
+            let followed = capture.follows_only();
+            capture.follow_only(game_pace.frame_done(sys::now_us() as u32, &RENDERER_PACE));
+            if followed {
+                FOLLOWED_TIMES.note(frame_cpu_us);
+            } else {
+                CAPTURE_TIMES.note(frame_cpu_us);
+            }
             if is_timed {
                 timed_frames += 1;
                 timed_us += frame_cpu_us;
@@ -1898,11 +1912,18 @@ unsafe extern "C" fn capture_thread(_args: u32, _argp: *mut c_void) -> i32 {
                 // What isn't copying, nor another thread's turn, is the walk.
                 let timed = timed_frames.max(1);
                 let [cpu_us, dma_us, lines_us] = CAPTURE_COPY_US.each_ref().map(|sum| sum.swap(0, Ordering::Relaxed) / timed);
+                let (followed, followed_us, followed_most) = FOLLOWED_TIMES.take();
+                if followed != 0 {
+                    user_log::report(format_args!(
+                        "OK: ge-gxm {} of {} frames were not copied, the renderer was still busy: {} us each, {} the longest",
+                        followed, followed + captures, followed_us, followed_most
+                    ));
+                }
                 let run = crate::threads::run_us();
                 user_log::report(format_args!(
-                    "OK: ge-gxm capture of one frame in {}: {} us for {} events; {} us copying by the CPU, {} us by DMA, {} us lines; its thread ran {} us per frame",
+                    "OK: ge-gxm capture of one frame in {}: {} us for {} events; {} us copying by the CPU, {} us by DMA, {} us lines; its thread ran {} us per frame of the game",
                     TIMED_FRAMES, timed_us / timed as u64, timed_events / timed, cpu_us, dma_us, lines_us,
-                    run.wrapping_sub(core::mem::replace(&mut run_at_report, run)) / frames as u64
+                    run.wrapping_sub(core::mem::replace(&mut run_at_report, run)) / (captures + followed).max(1) as u64
                 ));
                 (timed_frames, timed_events, timed_us) = (0, 0, 0);
                 let live = LIVE_READS.count.swap(0, Ordering::Relaxed);
@@ -1996,11 +2017,15 @@ unsafe extern "C" fn capture_thread(_args: u32, _argp: *mut c_void) -> i32 {
                     ],
                 );
             }
+            // One left to Sony's picture has to be told, copied or not.
+            let is_drawable = !followed || frame.rejected != 0;
             #[cfg(feature = "ge-oracle")]
-            record_frame(frame);
+            if is_drawable {
+                record_frame(frame);
+            }
             publish_vram_requests(vram, false);
             let completed_frame_num = frame.frame_number;
-            let next_slot = FRAME_BUFFER.publish(producer, now as u32);
+            let next_slot = if is_drawable { FRAME_BUFFER.publish(producer, now as u32) } else { producer.building() };
             (*FRAME_SLOTS.load(Ordering::Acquire).add(next_slot)).clear();
             if completed_frame_num % 30 == 0 {
                 log::flush();

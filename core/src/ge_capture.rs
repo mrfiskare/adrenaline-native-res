@@ -1538,6 +1538,8 @@ struct HarvestMemory<'a, S: HarvestSource> {
     /// The pages of the frame before the last: games often change between two
     /// places for what they write every frame.
     before: &'a UsedPages,
+    /// Hold nothing for draws (`GeCapture::follow_only`).
+    follows_only: bool,
 }
 
 impl<'a, S: HarvestSource> HarvestMemory<'a, S> {
@@ -1810,9 +1812,25 @@ impl<'a, S: HarvestSource> HarvestMemory<'a, S> {
         }
     }
 
+    /// Video memory is copied by the PSP side for as long as it is asked for:
+    /// a frame that holds nothing asks for the ones after it.
+    #[inline(never)]
+    fn note_vram(&mut self, address: u32, bytes: u32) {
+        let start = normalize_phys(address);
+        let slot = PageSnapshot::held_slot(start);
+        if bytes == 0 || !(VRAM_START..VRAM_END).contains(&start) || self.snapshot.held[slot] == (start, bytes) {
+            return;
+        }
+        self.snapshot.held[slot] = (start, bytes);
+        self.source.note_vram_read(start, bytes.min(VRAM_END - start));
+    }
+
     /// `hold`; `after_flush`: a range held before is looked at again only if
     /// the texture cache was flushed since.
     fn hold_range(&mut self, address: u32, bytes: u32, after_flush: bool) {
+        if self.follows_only {
+            return self.note_vram(address, bytes);
+        }
         // How old the copies of its pages are tells what to look at again.
         self.hold_waiting();
         let start = normalize_phys(address);
@@ -1897,6 +1915,9 @@ impl<S: HarvestSource> PspMemory for HarvestMemory<'_, S> {
 
     #[inline]
     fn hold_fresh(&mut self, address: u32, bytes: u32) {
+        if self.follows_only {
+            return self.note_vram(address, bytes);
+        }
         let start = normalize_phys(address);
         let Some(end) = start.checked_add(bytes) else { return };
         // Within one event it makes no difference when they are copied. A
@@ -2088,13 +2109,24 @@ struct SyncVisitor<'a> {
     /// texture is held, unless the texture has mip levels or may read
     /// differently since.
     held_state: Option<u32>,
+    /// Hold nothing for draws (`GeCapture::follow_only`).
+    follows_only: bool,
 }
 
 impl SyncVisitor<'_> {
     /// `draws` draws one after the other, of `count` vertices or indices in all.
     fn harvest_draws<M: PspMemory>(&mut self, ge: &GeState, draws: u32, count: u32, memory: &mut M) {
-        harvest_vertices(ge, 0, count, memory);
+        if !self.leaves_vertices(ge) {
+            harvest_vertices(ge, 0, count, memory);
+        }
         self.harvest_state(ge, draws, memory);
+    }
+
+    /// No need to look for the draw's vertices: nothing is held, and they
+    /// aren't in video memory (`HarvestMemory::note_vram`).
+    #[inline]
+    fn leaves_vertices(&self, ge: &GeState) -> bool {
+        self.follows_only && physical(ge.vertex_address) >= RAM_START && (ge.vertex_format().index_format() == IndexFormat::None || physical(ge.index_address) >= RAM_START)
     }
 
     /// What `draws` draws need besides their vertices. Most have the state
@@ -2199,6 +2231,9 @@ impl CommandVisitor for SyncVisitor<'_> {
     /// PRIMs in a row share texture and target, and their vertices or indices
     /// follow each other: held at once, as long as nothing is odd about them.
     fn visit_prims<M: PspMemory>(&mut self, prims: &[Command], ge: &GeState, memory: &mut M) {
+        if self.leaves_vertices(ge) {
+            return self.harvest_state(ge, prims.len() as u32, memory);
+        }
         if let [prim] = prims {
             harvest_vertices(ge, 0, prim.data() & 0xFFFF, memory);
             return self.harvest_state(ge, 1, memory);
@@ -2295,6 +2330,8 @@ pub struct GeCapture {
     checks: TextureChecks,
     /// Of the last two frames, the older one first.
     used_pages: [UsedPages; 2],
+    /// See `follow_only`.
+    follows_only: bool,
     /// Worked out at the first walk.
     actions: Option<PlainActions>,
     frames_completed: u32,
@@ -2359,6 +2396,7 @@ impl GeCapture {
             writes: GeWrites::redirects_only(),
             checks: TextureChecks::new(),
             used_pages: [const { UsedPages::new() }; 2],
+            follows_only: false,
             actions: None,
             frames_completed: 0,
             session_reset_pending: true,
@@ -2411,6 +2449,7 @@ impl GeCapture {
         self.quick_requests = 0;
         self.answers = (0, 0);
         self.checks = TextureChecks::new();
+        self.follows_only = false;
         self.reset_frame_counters();
         self.last_targets.clear();
         (self.shown, self.late_flips) = ([0; SHOWN_BUFFERS], 0);
@@ -2480,6 +2519,17 @@ impl GeCapture {
     /// many registers the last one corrected: for the log.
     pub fn state_answers(&self) -> (bool, u32, u32) {
         (self.state_lost, self.answers.0, self.answers.1)
+    }
+
+    /// Between two frames: whether the next one is only followed. Then nobody
+    /// may draw it. The capture reads its lists and palettes, to know the GE's
+    /// state after it, but not what its draws use.
+    pub fn follow_only(&mut self, follows_only: bool) {
+        self.follows_only = follows_only;
+    }
+
+    pub fn follows_only(&self) -> bool {
+        self.follows_only
     }
 
     pub fn frames_completed(&self) -> u32 {
@@ -2584,6 +2634,7 @@ impl GeCapture {
                     stall: 0,
                     waiting: (0, 0),
                     before: &self.used_pages[0],
+                    follows_only: self.follows_only,
                 }
                 .keep_called_list(&patch);
                 false
@@ -2786,6 +2837,7 @@ impl GeCapture {
                 stall: self.queue[0].stall.map_or(0, normalize_phys),
                 waiting: (0, 0),
                 before: &self.used_pages[self.frames_completed as usize % 2],
+                follows_only: self.follows_only,
             };
             let mut visitor = SyncVisitor {
                 draw_count: &mut self.draw_count,
@@ -2796,6 +2848,7 @@ impl GeCapture {
                 clut_words: &mut self.clut_words,
                 actions: self.actions,
                 held_state: None,
+                follows_only: self.follows_only,
             };
             if visitor.actions.is_none() {
                 self.actions = Some(PlainActions::for_visitor(&visitor));
@@ -2920,10 +2973,12 @@ impl GeCapture {
         frame.rejected = rejected;
         frame.disposition = if renderable { FrameDisposition::Render } else { FrameDisposition::Fallback };
 
-        if self.session_reset_pending && renderable {
+        // One that is only followed tells the renderer nothing.
+        let is_told = renderable && !self.follows_only;
+        if self.session_reset_pending && is_told {
             self.session_reset_pending = false;
         }
-        if renderable {
+        if is_told {
             self.needs_state_sync = false;
         }
         self.needs_state_sync |= core::mem::take(&mut self.resync_next);
@@ -2934,7 +2989,9 @@ impl GeCapture {
         } else {
             (self.lost_for, self.quick_requests) = (0, 0);
         }
-        self.used_pages[self.frames_completed as usize % 2].note_frame(&frame.snapshot);
+        if !self.follows_only {
+            self.used_pages[self.frames_completed as usize % 2].note_frame(&frame.snapshot);
+        }
         self.last_transfers = self.transfers;
         self.pre_frame_state = self.ge.clone();
         self.pre_frame_clut_blocks = self.clut_blocks;
@@ -3671,7 +3728,7 @@ mod tests {
     }
 
     fn harvest<'a>(snapshot: &'a mut PageSnapshot, source: &'a mut MemSource) -> HarvestMemory<'a, MemSource> {
-        HarvestMemory { snapshot, source, called: &[], called_count: 0, read_failed: false, data_failed: false, last_page: (EMPTY_KEY, 0), checks: Box::leak(Box::new(TextureChecks::new())), stall: 0, waiting: (0, 0), before: Box::leak(Box::new(UsedPages::new())) }
+        HarvestMemory { snapshot, source, called: &[], called_count: 0, read_failed: false, data_failed: false, last_page: (EMPTY_KEY, 0), checks: Box::leak(Box::new(TextureChecks::new())), stall: 0, waiting: (0, 0), before: Box::leak(Box::new(UsedPages::new())), follows_only: false }
     }
 
     const FONT: u32 = 0x0890_0000;
@@ -3867,6 +3924,46 @@ mod tests {
         // The third frame knows the first one's pages: games often change
         // between two places.
         assert_eq!(copies, [24, 24, 9, 9, 9]);
+    }
+
+    #[test]
+    fn a_frame_only_followed_leaves_the_same_state_and_holds_no_vertices() {
+        const VERTICES: u32 = 0x0890_0000;
+        const PALETTE: u32 = 0x08A0_0000;
+        let mut results = Vec::new();
+        for follows_only in [false, true] {
+            let (mut src, mut cap, mut frame) = (MemSource::new(), Box::new(GeCapture::new()), Box::new(SealedFrame::new()));
+            let mut list = make_frame_list(0x0400_0000, VERTICES);
+            let end = list.split_off(list.len() - 2);
+            // A palette, and a texture in video memory.
+            list.extend([cmd(op::CLUT_ADDRESS, PALETTE & 0xFF_FFFF), cmd(op::CLUT_ADDRESS_UPPER, 0x08_0000), cmd(op::CLUT_LOAD, 2)]);
+            list.extend([cmd(op::TEXTURE_MAP_ENABLE, 1), cmd(op::TEXTURE_FORMAT, 3), cmd(op::TEXTURE_ADDRESS_0, 0x10_0000), cmd(op::TEXTURE_BUFFER_WIDTH_0, 0x04_0040), cmd(op::TEXTURE_SIZE_0, 0x0606), cmd(op::PRIM, 6 << 16 | 2)]);
+            list.extend(end);
+            src.write_words(0x0880_0000, &list);
+            src.write_words(PALETTE, &[0x1234_5678; 16]);
+            let mut run = |cap: &mut GeCapture, frame: &mut SealedFrame, src: &mut MemSource| {
+                frame.clear();
+                cap.handle_ring_event(EVENT_LIST_ENQUEUE, [0x0880_0000, 0, 1, 0], frame, src);
+                assert!(cap.handle_ring_event(EVENT_FRAMEBUFFER_FLIP, [0x0400_0000, 512, 3, 1], frame, src));
+                assert_eq!(frame.rejected, 0);
+            };
+            cap.follow_only(follows_only);
+            run(&mut cap, &mut frame, &mut src);
+            assert_eq!(frame.snapshot.find_page(VERTICES).is_some(), !follows_only);
+            assert_eq!(frame.snapshot.find_page(0x0410_0000).is_some(), !follows_only);
+            // Asked for either way, for the frames after it.
+            let asked: u32 = src.vram_notes.iter().filter(|note| note.0 >= 0x0410_0000).map(|note| note.1).sum();
+            assert_eq!(asked, 64 * 64 * 4);
+            // Nobody was told yet that a new session began.
+            assert_eq!(cap.session_reset_pending, follows_only);
+            cap.follow_only(false);
+            run(&mut cap, &mut frame, &mut src);
+            assert_eq!(frame.session_reset, follows_only);
+            assert!(frame.snapshot.find_page(VERTICES).is_some());
+            results.push((frame.sync_list[..frame.sync_words as usize].to_vec(), frame.sync_clut[..frame.sync_clut_words as usize].to_vec(), frame.draw_count, frame.first_draw_fb));
+        }
+        assert!(results[0].1.starts_with(&[0x1234_5678; 16]));
+        assert_eq!(results[0], results[1]);
     }
 
     #[test]

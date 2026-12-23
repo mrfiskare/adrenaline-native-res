@@ -54,7 +54,7 @@ OK: ge-gxm times since the last report, average/longest us: submit 9000/21000 (5
 OK: ge-gxm work per frame: 900 draws (12.0 loads) in 300 submissions, 9.0 scenes, 0.0 copies, 0.0 readbacks (0.0 of depth) of 0 pixels, 0.0 waits of 0 us in all, 200 KB vertices, 900 KB textures (3.5 decoded), 0.0 buffers made room
 OK: ge-gxm submit per frame: 9000 us in the backend's draws, waits included; its thread ran 41000 us
 OK: ge-gxm capture per frame: 20 copies of pages by the CPU (90 KB), 6 by DMA (400 KB), 30 of lines (4 KB), 0 us waiting for video memory
-OK: ge-gxm capture of one frame in 8: 3000 us for 12 events; 500 us copying by the CPU, 900 us by DMA, 20 us lines; its thread ran 2500 us per frame
+OK: ge-gxm capture of one frame in 8: 3000 us for 12 events; 500 us copying by the CPU, 900 us by DMA, 20 us lines; its thread ran 2500 us per frame of the game
 OK: ge-gxm GE state: 3 answers from the PSP, the last corrected 0 registers
 OK: ge-gxm read what the capture lacked 2 times, 150 KB in all, last at 0893f100
 OK: ge-gxm memory rewritten between draws in 40 frames: 900 times, 0 changes left out
@@ -63,6 +63,10 @@ OK: ge-gxm memory rewritten between draws in 40 frames: 900 times, 0 changes lef
 `capture per frame` says how the capture got a frame's memory. Pages that a frame used side by side are
 copied at once two frames later (`UsedPages` in `core/src/ge_capture.rs`), by DMA from 16 KB on: many
 small copies by the CPU mean that the frames differ too much for that, or hold nearly as much as fits.
+While the renderer needs longer for a frame than the game for several, those it can't draw are not copied:
+the capture only follows the GE's state in them, and copies whole frames again before the renderer asks
+(`core/src/capture_pacing.rs`). The log then says how many of the frames that were.
+
 The next line times the copies in every eighth frame. The rest of its time is reading the lists, or other
 threads' turns: much less run than taken means that the capture waited for a core.
 
