@@ -76,9 +76,10 @@ struct SubmitStep {
 /// `GeGxmWork` (ge_gxm.h): draws, loads, scenes, copies, readbacks, waits,
 /// microseconds waited, bytes of vertices and of textures, draws sent to the
 /// GPU, textures decoded to be kept, pixels read back, buffers that made room,
-/// readbacks of depth, microseconds in the backend's draws (with their waits).
+/// readbacks of depth, microseconds in the backend's draws (with their waits),
+/// draws whose vertices the GPU moves.
 type GeWork = [u32; GE_WORK];
-const GE_WORK: usize = 15;
+const GE_WORK: usize = 16;
 
 /// `NativeresGeFailure` (vita/ge-gxm/frame.h).
 #[repr(C)]
@@ -148,7 +149,8 @@ pub static nativeres_plan_fixed_ge_readback: u32 = sys::pages(GE_GXM_READBACK_BY
 
 extern "C" {
     fn ge_create() -> *mut c_void;
-    /// Whole meshes, sampled at the target's own resolution (ge.h). Not exact.
+    /// 1: whole meshes, sampled at the target's own resolution; 2 as well: their
+    /// vertices are the GPU's work (ge.h). Not exact.
     fn ge_quick(ge: *mut c_void, quick: i32);
     fn ge_gxm_set_quick(backend: *mut c_void, quick: i32);
     fn ge_gxm_quick_error(backend: *const c_void) -> i32;
@@ -734,7 +736,7 @@ unsafe fn ensure_runtime(rt: &mut GeRuntime, patcher: *mut gxm::ShaderPatcher, s
     ge_gxm_set_clock(backend, clock_us);
     // The exact programs take about 100 ms for one full screen at 960x544 and
     // repeat each PSP pixel twice inside a surface.
-    ge_quick(ge, 1);
+    ge_quick(ge, 1 | 2);
     ge_gxm_set_quick(backend, 1);
     rt.ge = ge;
     rt.backend = backend;
@@ -1883,8 +1885,8 @@ unsafe extern "C" fn capture_thread(_args: u32, _argp: *mut c_void) -> i32 {
                 // What happens in some frames only needs its tenths.
                 let few = |i: usize| Tenths((sums[i] as u64 * 10 / submits.max(1) as u64) as u32);
                 user_log::report(format_args!(
-                    "OK: ge-gxm work per frame: {} draws ({} loads) in {} submissions, {} scenes, {} copies, {} readbacks ({} of depth) of {} pixels, {} waits of {} us in all, {} KB vertices, {} KB textures ({} decoded), {} buffers made room",
-                    work[0], few(1), work[9], few(2), few(3), few(4), few(13), work[11], few(5), work[6], work[7] / 1024, work[8] / 1024, few(10), few(12)
+                    "OK: ge-gxm work per frame: {} draws ({} loads, {} moved by the GPU) in {} submissions, {} scenes, {} copies, {} readbacks ({} of depth) of {} pixels, {} waits of {} us in all, {} KB vertices, {} KB textures ({} decoded), {} buffers made room",
+                    work[0], few(1), work[15], work[9], few(2), few(3), few(4), few(13), work[11], few(5), work[6], work[7] / 1024, work[8] / 1024, few(10), few(12)
                 ));
                 // The rest of a submit is the front end's: mostly vertices.
                 user_log::report(format_args!(

@@ -61,7 +61,7 @@ pub const ORTHO: [f32; 16] = [
 #[cfg(not(feature = "ge-gxm"))]
 const PATCHER_BUFFER_BYTES: usize = 64 * 1024;
 #[cfg(feature = "ge-gxm")]
-const PATCHER_BUFFER_BYTES: usize = 128 * 1024;
+const PATCHER_BUFFER_BYTES: usize = 256 * 1024;
 const VERTEX_USSE_BYTES: usize = 64 * 1024;
 const FRAGMENT_USSE_BYTES: usize = 64 * 1024;
 #[no_mangle]
@@ -78,7 +78,12 @@ pub static nativeres_plan_fixed_shader_patcher: u32 =
 /// Kratos's four-bone programs missing, 2026-11-24). Only a game that needs
 /// it takes it, in chunks of this size, at most USSE_GROWTH_CHUNKS per kind.
 const USSE_GROWTH_BYTES: usize = 64 * 1024;
+#[cfg(not(feature = "ge-gxm"))]
 const USSE_GROWTH_CHUNKS: usize = 4;
+/// ge-gxm makes up to 128 vertex programs of 3 to 6 KB for the vertex formats
+/// a game moves on the GPU.
+#[cfg(feature = "ge-gxm")]
+const USSE_GROWTH_CHUNKS: usize = 12;
 #[no_mangle]
 #[used]
 #[allow(non_upper_case_globals)]
