@@ -235,8 +235,6 @@ const BLOCK: usize = 256;
 pub struct Repeated {
     pub textures: [u32; 2],
     pub others: [u32; 2],
-    /// Of the others, by blocks of 256 bytes.
-    pub by_blocks: u32,
 }
 
 impl Default for Repeats {
@@ -263,20 +261,24 @@ impl Repeats {
         }
     }
 
-    /// Compares the frame with the one noted.
+    /// Compares the frame with the one noted, by pages. What this takes is
+    /// also what the keys of all these pages cost.
     pub fn compare(&self, snapshot: &PageSnapshot) -> Repeated {
-        let (mut repeated, mut blocks) = (Repeated::default(), 0);
+        let mut repeated = Repeated::default();
         for (index, is_texture) in snapshot.used_pages() {
-            let page = snapshot.page(index);
             let kind = if is_texture { &mut repeated.textures } else { &mut repeated.others };
             kind[0] += 1;
-            kind[1] += is_noted(&self.pages, hash(page)[0]) as u32;
-            if !is_texture {
-                blocks += page.chunks_exact(BLOCK).filter(|block| is_noted(&self.blocks, hash(block)[0])).count() as u32;
-            }
+            kind[1] += is_noted(&self.pages, hash(snapshot.page(index))[0]) as u32;
         }
-        repeated.by_blocks = blocks * BLOCK as u32 / PAGE_SIZE as u32;
         repeated
+    }
+
+    /// KB of what isn't textures that are as in the frame noted, by blocks of
+    /// 256 bytes.
+    pub fn compare_blocks(&self, snapshot: &PageSnapshot) -> u32 {
+        let others = snapshot.used_pages().filter(|&(_, is_texture)| !is_texture);
+        let blocks = others.flat_map(|(index, _)| snapshot.page(index).chunks_exact(BLOCK));
+        blocks.filter(|block| is_noted(&self.blocks, hash(block)[0])).count() as u32 * BLOCK as u32 / PAGE_SIZE as u32
     }
 }
 
@@ -412,7 +414,8 @@ mod tests {
             frame.insert_used_page(AT + seed * 0x400, &page(seed), seed < 40);
         }
         repeats.note(&frame);
-        assert_eq!(repeats.compare(&frame), Repeated { textures: [40, 40], others: [60, 60], by_blocks: 60 });
+        assert_eq!(repeats.compare(&frame), Repeated { textures: [40, 40], others: [60, 60] });
+        assert_eq!(repeats.compare_blocks(&frame), 60);
         let mut next = snapshot();
         for seed in 0..100u32 {
             let mut page = page(seed);
@@ -422,7 +425,8 @@ mod tests {
             // Where a page lies doesn't matter.
             next.insert_used_page(AT + 0x10_0000 + seed * 0x400, &page, seed < 40);
         }
-        assert_eq!(repeats.compare(&next), Repeated { textures: [40, 20], others: [60, 30], by_blocks: 30 + 30 * 3 / 4 });
+        assert_eq!(repeats.compare(&next), Repeated { textures: [40, 20], others: [60, 30] });
+        assert_eq!(repeats.compare_blocks(&next), 30 + 30 * 3 / 4);
     }
 
     /// Pages alike but for a few small numbers, as games have them: all four

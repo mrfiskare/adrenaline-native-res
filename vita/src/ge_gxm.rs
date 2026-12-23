@@ -484,7 +484,7 @@ fn measure_repeats(frame: &CapturedFrame) {
             let started = sys::now_us();
             let found = log.noted.compare(&frame.snapshot);
             let took = sys::now_us().wrapping_sub(started) as u32;
-            let all = [1, found.textures[0], found.textures[1], found.others[0], found.others[1], found.by_blocks, took];
+            let all = [1, found.textures[0], found.textures[1], found.others[0], found.others[1], log.noted.compare_blocks(&frame.snapshot), took];
             for (sum, more) in REPEATED.iter().zip(all) {
                 sum.fetch_add(more, Ordering::Relaxed);
             }
@@ -2044,7 +2044,7 @@ unsafe extern "C" fn capture_thread(_args: u32, _argp: *mut c_void) -> i32 {
                 if measured != 0 {
                     let [textures, same_textures, others, same_others, by_blocks, took] = repeated.map(|sum| sum / measured);
                     user_log::report(format_args!(
-                        "OK: ge-gxm memory as in the frame drawn before, in {} looked at: {} of {} KB textures; {} of {} KB lists and vertices, {} KB by 256 bytes; {} us to find out",
+                        "OK: ge-gxm memory as in the frame drawn before, in {} looked at: {} of {} KB textures; {} of {} KB lists and vertices, {} KB by 256 bytes; {} us to hash the pages",
                         measured, same_textures, textures, same_others, others, by_blocks, took
                     ));
                 }
