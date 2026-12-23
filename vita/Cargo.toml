@@ -21,4 +21,6 @@ miniz_oxide = { version = "0.9", default-features = false }
 ge-gxm = []
 ge-oracle = ["ge-gxm"]
 ge-profile = ["ge-gxm"]
+# Keeps draw states and models from frame to frame. Off until its checks pass.
+ge-caches = ["ge-gxm"]
 bench-measure = []

@@ -408,7 +408,7 @@ impl PageSnapshot {
         self.index_in_version(page_addr, version).map(|index| &self.pages[index])
     }
 
-    fn index_in_version(&self, page_addr: u32, version: u32) -> Option<usize> {
+    pub(crate) fn index_in_version(&self, page_addr: u32, version: u32) -> Option<usize> {
         let mut index = self.index_of(page_addr)?;
         while self.since[index] as u32 > version && self.older[index] != NO_PAGE {
             index = self.older[index] as usize;
@@ -425,6 +425,25 @@ impl PageSnapshot {
                 // Without versions a page is here once.
                 self.addresses[index + page] == address && (self.version == 0 || self.index_in_version(address, version) == Some(index + page))
             })
+    }
+
+    /// The page at a place in the snapshot (`index_in_version`).
+    pub(crate) fn page(&self, index: usize) -> &[u8; PAGE_SIZE] {
+        &self.pages[index]
+    }
+
+    /// The pages in PSP RAM that the frame used, and whether for textures.
+    pub(crate) fn used_pages(&self) -> impl Iterator<Item = (usize, bool)> + '_ {
+        let in_ram = |&index: &usize| self.addresses[index] >= RAM_START && self.is_used(index);
+        (0..self.count as usize).filter(in_ram).map(|index| (index, self.textured[index]))
+    }
+
+    #[cfg(test)]
+    pub(crate) fn insert_used_page(&mut self, page_addr: u32, data: &[u8; PAGE_SIZE], is_texture: bool) {
+        assert!(self.insert_page(page_addr, data));
+        let index = self.index_of(page_addr).unwrap();
+        self.note_used(index, 0, 4);
+        self.textured[index] = is_texture;
     }
 
     /// False: copied ahead for the draws to come (`UsedPages`), or in video

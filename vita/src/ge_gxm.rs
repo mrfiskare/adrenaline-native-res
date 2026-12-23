@@ -10,6 +10,7 @@ use core::ptr::{addr_of, addr_of_mut, null, null_mut, read_volatile, write_volat
 use core::sync::atomic::{AtomicBool, AtomicPtr, AtomicU32, AtomicU64, Ordering};
 
 use nativeres_core::command::op;
+use nativeres_core::content_keys::{ContentKeys, Repeats};
 use nativeres_core::event_ring::{self, Next, RawEvent, Ring, RingHeader, RingReader, RingSource};
 use nativeres_core::fallback_reasons::{FallbackTally, Reason};
 use nativeres_core::ge_capture::{
@@ -65,6 +66,9 @@ struct GeGxmMemory {
     /// The context's ring buffers, 0 for GXM's default sizes.
     fragment_ring: u32,
     vdm_ring: u32,
+    /// Where models stay, null for none.
+    meshes: *mut c_void,
+    mesh_bytes: u32,
 }
 
 #[repr(C)]
@@ -80,7 +84,7 @@ struct SubmitStep {
 /// readbacks of depth, microseconds in the backend's draws (with their waits),
 /// draws whose vertices the GPU moves.
 type GeWork = [u32; GE_WORK];
-const GE_WORK: usize = 17;
+const GE_WORK: usize = 19;
 
 /// `NativeresGeFailure` (vita/ge-gxm/frame.h).
 #[repr(C)]
@@ -97,6 +101,11 @@ const REGION_2: u8 = 0x16;
 
 const GE_GXM_READBACK_BYTES: u32 = 1024 * 544 * 4;
 const GE_ARENA_BYTES: u32 = 4 * 1024 * 1024;
+/// What of it is for the vertices and indices of models that stay from frame
+/// to frame, in builds that keep them: those are not copied into the rest.
+const GE_MESHES_BYTES: u32 = if cfg!(feature = "ge-caches") { 1536 * 1024 } else { 0 };
+/// What ge-gxm does with a list (ge.h, `GE_QUICK` and those after it).
+const GE_MODE: i32 = 1 | 2 | if cfg!(feature = "ge-caches") { 4 | 8 } else { 0 };
 /// ge-gxm's buffers: two screens with their depth take 7 of it at twice the
 /// PSP's size, and what a game draws besides needs room too. The smaller size
 /// is what it did with until then, for a Vita that has no more to give.
@@ -173,6 +182,7 @@ extern "C" {
         memory: *const GeGxmMemory,
     ) -> i32;
     fn ge_gxm_set_clock(backend: *mut c_void, now: unsafe extern "C" fn() -> u32);
+    fn ge_gxm_layout(out: *mut [u32; 2]);
     fn ge_gxm_work(backend: *const c_void, out: *mut GeWork);
     fn ge_gxm_set_notification(backend: *mut c_void, slot: *mut u32);
     fn ge_gxm_fence_done(backend: *const c_void) -> u32;
@@ -446,6 +456,62 @@ unsafe extern "C" fn mem_read(user: *mut c_void, addr: u32, bytes: u32) -> *cons
         view.miss_bytes = 0;
     }
     held
+}
+
+static CONTENT_KEYS: SingleThreaded<ContentKeys> = SingleThreaded::new(ContentKeys::new());
+
+/// For ge-gxm, beside `mem_read` (same thread, same `user`): a key for what
+/// the current draw sees in these bytes, in `key`'s two words. Equal keys mean
+/// equal bytes, as many, from the same place within 1 KB on, across frames
+/// and addresses. Returns 0 and leaves `key` alone if there is none: always so
+/// for video memory, where ge-gxm itself writes.
+#[allow(dead_code)] // Until ge-gxm takes it.
+unsafe extern "C" fn mem_same(user: *mut c_void, addr: u32, bytes: u32, key: *mut u64) -> i32 {
+    if user.is_null() || key.is_null() {
+        return 0;
+    }
+    let frame = &*(*user.cast::<FrameView>()).frame;
+    let phys = physical(addr);
+    if phys < RAM_START {
+        return 0;
+    }
+    let Some(words) = CONTENT_KEYS.get().of_range(&frame.snapshot, nativeres_ge_memory_version(), phys, bytes) else { return 0 };
+    key.cast::<[u64; 2]>().write(words);
+    1
+}
+
+/// How much of a drawn frame's memory was the same in the one drawn before:
+/// measured in the second of every `REPEATS_EVERY` frames, which it makes
+/// some 10 ms longer. For the log.
+struct RepeatsLog {
+    noted: Repeats,
+    /// Frames since the last measured one began.
+    frames: u32,
+}
+
+const REPEATS_EVERY: u32 = 64;
+static REPEATS: SingleThreaded<RepeatsLog> = SingleThreaded::new(RepeatsLog { noted: Repeats::new(), frames: 0 });
+/// Of the measured frames since the last report: their number, `Repeated`'s
+/// KB, and the time it took.
+static REPEATED: [AtomicU32; 7] = [const { AtomicU32::new(0) }; 7];
+
+fn measure_repeats(frame: &CapturedFrame) {
+    // Safe: on ge-gxm's worker thread only.
+    let log = unsafe { REPEATS.get() };
+    match log.frames {
+        0 => log.noted.note(&frame.snapshot),
+        1 => {
+            let started = sys::now_us();
+            let found = log.noted.compare(&frame.snapshot);
+            let took = sys::now_us().wrapping_sub(started) as u32;
+            let all = [1, found.textures[0], found.textures[1], found.others[0], found.others[1], found.by_blocks, took];
+            for (sum, more) in REPEATED.iter().zip(all) {
+                sum.fetch_add(more, Ordering::Relaxed);
+            }
+        }
+        _ => {}
+    }
+    log.frames = (log.frames + 1) % REPEATS_EVERY;
 }
 
 /// Reads PSP RAM the capture doesn't hold all of: the pages it holds from
@@ -730,7 +796,7 @@ unsafe fn ensure_runtime(rt: &mut GeRuntime, patcher: *mut gxm::ShaderPatcher, s
     let (fragment_ring, vdm_ring) = if shared_ctx.is_null() { (GE_FRAGMENT_RING_BYTES, GE_VDM_RING_BYTES) } else { (0, 0) };
     let mem = GeGxmMemory {
         arena,
-        arena_bytes: GE_ARENA_BYTES,
+        arena_bytes: GE_ARENA_BYTES - GE_MESHES_BYTES,
         buffers,
         buffer_bytes,
         readback,
@@ -738,7 +804,18 @@ unsafe fn ensure_runtime(rt: &mut GeRuntime, patcher: *mut gxm::ShaderPatcher, s
         texture_bytes,
         fragment_ring,
         vdm_ring,
+        meshes: if GE_MESHES_BYTES != 0 { arena.cast::<u8>().add((GE_ARENA_BYTES - GE_MESHES_BYTES) as usize).cast() } else { null_mut() },
+        mesh_bytes: GE_MESHES_BYTES,
     };
+    // Built from other headers, ge-gxm would read and write past these.
+    let mut sizes = [0; 2];
+    ge_gxm_layout(&mut sizes);
+    let own = [core::mem::size_of::<GeGxmMemory>() as u32, core::mem::size_of::<GeWork>() as u32];
+    if sizes != own {
+        user_log::line(format_args!("ERROR: ge-gxm init failed: its interface is another version's ({:?}, not {:?})", sizes, own));
+        user_log::save();
+        return false;
+    }
     let mut backend: *mut c_void = null_mut();
     let rc = ge_gxm_create(&mut backend, ctx, patcher, &mem);
     if rc != 0 || backend.is_null() {
@@ -752,7 +829,7 @@ unsafe fn ensure_runtime(rt: &mut GeRuntime, patcher: *mut gxm::ShaderPatcher, s
     ge_gxm_set_clock(backend, clock_us);
     // The exact programs take about 100 ms for one full screen at 960x544 and
     // repeat each PSP pixel twice inside a surface.
-    ge_quick(ge, 1 | 2);
+    ge_quick(ge, GE_MODE);
     ge_gxm_set_quick(backend, 1);
     // The CPU prepares later scenes while the GPU still draws up to this many.
     ge_gxm_set_ahead(backend, 3);
@@ -771,11 +848,13 @@ unsafe fn ensure_runtime(rt: &mut GeRuntime, patcher: *mut gxm::ShaderPatcher, s
     rt.ready = true;
     let (free_user, free_phycont) = free_memory_info();
     user_log::line(format_args!(
-        "OK: ge-gxm backend ready (context={}, arena={}M, buffers={}M, textures={}M, free_user={}K, free_phycont={}K)",
+        "OK: ge-gxm backend ready (context={}, arena={}M, buffers={}M, textures={}M, models={}K, mode={}, free_user={}K, free_phycont={}K)",
         ctx_kind,
         GE_ARENA_BYTES / (1024 * 1024),
         buffer_bytes / (1024 * 1024),
         texture_bytes / (1024 * 1024),
+        GE_MESHES_BYTES / 1024,
+        GE_MODE,
         free_user.max(0) / 1024,
         free_phycont.max(0) / 1024
     ));
@@ -1067,7 +1146,7 @@ static WORK_DONE: core::sync::atomic::AtomicI32 = core::sync::atomic::AtomicI32:
 
 /// What ge-gxm's profile sums up (ge.h, `ge_profile_take`).
 #[cfg(feature = "ge-profile")]
-const PROFILE: usize = 38;
+const PROFILE: usize = 39;
 
 #[cfg(feature = "ge-profile")]
 extern "C" {
@@ -1110,8 +1189,8 @@ fn report_profile(frames: u32) {
         ));
     }
     user_log::report(format_args!(
-        "OK: ge-gxm profile, states of meshes: {} per frame, {}% as before, {}% of them in this frame already",
-        t(35), share(36, 35), share(37, 35)
+        "OK: ge-gxm profile, states of meshes: {} per frame, {}% as before, {}% of them in this frame already; {} drawn with a stored one",
+        t(35), share(36, 35), share(37, 35), t(38)
     ));
 }
 
@@ -1179,6 +1258,8 @@ unsafe fn worker_submit(
             sum.fetch_add(value, Ordering::Relaxed);
         }
     }
+    measure_repeats(frame);
+    CONTENT_KEYS.get().start_frame();
     let mut work: GeWork = [0; GE_WORK];
     ge_gxm_work(rt.backend, &mut work);
     QUICK_ERROR.store(ge_gxm_quick_error(rt.backend) as u32, Ordering::Relaxed);
@@ -2074,6 +2155,10 @@ unsafe extern "C" fn capture_thread(_args: u32, _argp: *mut c_void) -> i32 {
                     "OK: ge-gxm submit per frame: {} us in the backend's draws, waits included, beside the lists' walk, which waited {} us for them; the walk's thread ran {} us",
                     work[14], work[16], ran / submits.max(1)
                 ));
+                user_log::report(format_args!(
+                    "OK: ge-gxm models per frame: {} of the {} the GPU moved were in its memory already, {} KB put there",
+                    work[17], work[15], work[18] / 1024
+                ));
                 #[cfg(feature = "ge-profile")]
                 report_profile(submits);
                 user_log::report(format_args!(
@@ -2097,6 +2182,14 @@ unsafe extern "C" fn capture_thread(_args: u32, _argp: *mut c_void) -> i32 {
                             a, b, c, d, free_memory_info().0.max(0) / 1024
                         ));
                     }
+                }
+                let [measured, repeated @ ..] = REPEATED.each_ref().map(|sum| sum.swap(0, Ordering::Relaxed));
+                if measured != 0 {
+                    let [textures, same_textures, others, same_others, by_blocks, took] = repeated.map(|sum| sum / measured);
+                    user_log::report(format_args!(
+                        "OK: ge-gxm memory as in the frame drawn before, in {} looked at: {} of {} KB textures; {} of {} KB lists and vertices, {} KB by 256 bytes; {} us to find out",
+                        measured, same_textures, textures, same_others, others, by_blocks, took
+                    ));
                 }
                 let quick_error = QUICK_ERROR.load(Ordering::Relaxed);
                 if quick_error != 0 {

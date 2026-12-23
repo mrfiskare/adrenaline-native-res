@@ -35,6 +35,7 @@ cargo $NIGHTLY build --release -p nativeres-plugin --target $VITA_TARGET \
   ${GE_OBJECT:+--features ge-gxm} \
   ${GE_ORACLE:+--features ge-oracle} \
   ${GE_PROFILE:+--features ge-profile} \
+  ${GE_CACHES:+--features ge-caches} \
   ${BENCH_MEASURE:+--features bench-measure} \
   -Z build-std=core,compiler_builtins -Z build-std-features=compiler-builtins-mem
 
