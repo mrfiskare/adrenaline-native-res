@@ -66,6 +66,12 @@ small copies by the CPU mean that the frames differ too much for that, or hold n
 While the renderer needs longer for a frame than the game for several, those it can't draw are not copied:
 the capture only follows the GE's state in them, and copies whole frames again before the renderer asks
 (`core/src/capture_pacing.rs`). The log then says how many of the frames that were.
+The same goes for frames that the game has already gone on from.
+
+The game waits for the capture at most 50 ms. If a frame takes longer (`sync timeout`), the capture leaves
+out the frames finished meanwhile and goes on with the game's current one (`caught up`), at the cost of a
+frame or two until the GE's state is known again. Without that, one long hang kept it behind for seconds.
+`its longest event` says what took longest, by the types in `core/src/event_ring.rs`.
 
 The next line times the copies in every eighth frame. The rest of its time is reading the lists, or other
 threads' turns: much less run than taken means that the capture waited for a core.
