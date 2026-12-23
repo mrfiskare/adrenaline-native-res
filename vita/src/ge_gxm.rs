@@ -80,7 +80,7 @@ struct SubmitStep {
 /// readbacks of depth, microseconds in the backend's draws (with their waits),
 /// draws whose vertices the GPU moves.
 type GeWork = [u32; GE_WORK];
-const GE_WORK: usize = 16;
+const GE_WORK: usize = 17;
 
 /// `NativeresGeFailure` (vita/ge-gxm/frame.h).
 #[repr(C)]
@@ -120,6 +120,10 @@ const CAPTURE_IDLE_US: u32 = 200 * 1000;
 const CAPTURE_PRIORITY: i32 = 0x70;
 const CAPTURE_STACK_SIZE: u32 = if cfg!(feature = "ge-oracle") { 0x40000 } else { 0x10000 };
 const WORK_PRIORITY: i32 = 0xA0;
+/// The thread that makes ge-gxm's draws: cores 0 to 2, which was best for the
+/// recorder too (`recorder_thread`), and the room for draws that wait.
+const DRAW_CORES: i32 = 0x0001_0000 | 0x0002_0000 | 0x0004_0000;
+const DRAW_QUEUE_BYTES: u32 = 256 * 1024;
 const WORK_STACK_SIZE: u32 = 256 * 1024;
 const VRAM_WAIT_LIMIT_US: u64 = 30_000;
 
@@ -155,6 +159,7 @@ extern "C" {
     fn ge_quick(ge: *mut c_void, quick: i32);
     fn ge_gxm_set_quick(backend: *mut c_void, quick: i32);
     fn ge_gxm_set_ahead(backend: *mut c_void, scenes: u32);
+    fn ge_gxm_set_thread(backend: *mut c_void, cores: i32, priority: i32, queue_bytes: u32) -> i32;
     fn ge_gxm_quick_error(backend: *const c_void) -> i32;
     fn ge_gxm_create(
         out: *mut *mut c_void,
@@ -746,6 +751,11 @@ unsafe fn ensure_runtime(rt: &mut GeRuntime, patcher: *mut gxm::ShaderPatcher, s
     ge_gxm_set_quick(backend, 1);
     // The CPU prepares later scenes while the GPU still draws up to this many.
     ge_gxm_set_ahead(backend, 3);
+    // Draws are made beside the walk of the lists, on whichever core is free.
+    let rc = ge_gxm_set_thread(backend, DRAW_CORES, WORK_PRIORITY, DRAW_QUEUE_BYTES);
+    if rc != 0 {
+        user_log::line(format_args!("WARNING: ge-gxm makes its draws without a thread of their own ({:08x})", rc));
+    }
     rt.ge = ge;
     rt.backend = backend;
     rt.notify_slot = notify;
@@ -1954,8 +1964,8 @@ unsafe extern "C" fn capture_thread(_args: u32, _argp: *mut c_void) -> i32 {
                 ));
                 // The rest of a submit is the front end's: mostly vertices.
                 user_log::report(format_args!(
-                    "OK: ge-gxm submit per frame: {} us in the backend's draws, waits included; its thread ran {} us",
-                    work[14], ran / submits.max(1)
+                    "OK: ge-gxm submit per frame: {} us in the backend's draws, waits included, beside the lists' walk, which waited {} us for them; the walk's thread ran {} us",
+                    work[14], work[16], ran / submits.max(1)
                 ));
                 // Where there is time for another thread. The game's own and
                 // the system's threads are in it.
