@@ -99,7 +99,6 @@ struct GeFailure {
 /// The GE's REGION2: the last column and row drawn in.
 const REGION_2: u8 = 0x16;
 
-const GE_GXM_READBACK_BYTES: u32 = 1024 * 544 * 4;
 const GE_ARENA_BYTES: u32 = 4 * 1024 * 1024;
 /// What of it is for the vertices and indices of models that stay from frame
 /// to frame, in builds that keep them: those are not copied into the rest.
@@ -107,10 +106,12 @@ const GE_MESHES_BYTES: u32 = if cfg!(feature = "ge-caches") { 1536 * 1024 } else
 /// What ge-gxm does with a list (ge.h, `GE_QUICK` and those after it).
 const GE_MODE: i32 = 1 | 2 | if cfg!(feature = "ge-caches") { 4 | 8 } else { 0 };
 /// ge-gxm's buffers: two screens with their depth take 7 of it at twice the
-/// PSP's size, and what a game draws besides needs room too. The smaller size
-/// is what it did with until then, for a Vita that has no more to give.
-const GE_BUFFERS_BYTES: u32 = 16 * 1024 * 1024;
-const GE_BUFFERS_LEAST_BYTES: u32 = 12 * 1024 * 1024;
+/// PSP's size, and what a game draws besides needs room too: with 16, God of
+/// War's level had to bring one back from memory in each frame. The CPU reads
+/// pixels back from its first 2. The smaller sizes are for a Vita that has no
+/// more to give.
+const GE_BUFFERS_BYTES: u32 = 18 * 1024 * 1024;
+const GE_BUFFERS_LESS_BYTES: [u32; 2] = [16 * 1024 * 1024, 12 * 1024 * 1024];
 /// Where ge-gxm keeps decoded textures from frame to frame, or the smaller
 /// size, or nothing: it then decodes one each time a draw changes to it. With
 /// a MiB more, God of War's menu had too little left to decode them in.
@@ -156,11 +157,6 @@ pub static nativeres_plan_phycont_ge_arena: u32 = sys::pages(GE_ARENA_BYTES as u
 #[used]
 #[allow(non_upper_case_globals)]
 pub static nativeres_plan_phycont_ge_buffers: u32 = sys::pages(GE_BUFFERS_BYTES as usize);
-
-#[no_mangle]
-#[used]
-#[allow(non_upper_case_globals)]
-pub static nativeres_plan_fixed_ge_readback: u32 = sys::pages(GE_GXM_READBACK_BYTES as usize);
 
 extern "C" {
     fn ge_create() -> *mut c_void;
@@ -755,14 +751,16 @@ unsafe fn ensure_runtime(rt: &mut GeRuntime, patcher: *mut gxm::ShaderPatcher, s
     let arena = alloc_mapped(b"NativeResGeArena\0", sys::SCE_KERNEL_MEMBLOCK_TYPE_USER_MAIN_PHYCONT_RW, GE_ARENA_BYTES, rw);
     let mut buffer_bytes = GE_BUFFERS_BYTES;
     let mut buffers = alloc_mapped(b"NativeResGeBufs\0", sys::SCE_KERNEL_MEMBLOCK_TYPE_USER_MAIN_PHYCONT_NC_RW, buffer_bytes, rw);
-    if buffers.is_null() {
-        buffer_bytes = GE_BUFFERS_LEAST_BYTES;
+    for bytes in GE_BUFFERS_LESS_BYTES {
+        if !buffers.is_null() {
+            break;
+        }
+        buffer_bytes = bytes;
         buffers = alloc_mapped(b"NativeResGeBufs\0", sys::SCE_KERNEL_MEMBLOCK_TYPE_USER_MAIN_PHYCONT_NC_RW, buffer_bytes, rw);
     }
-    let readback = alloc_mapped(b"NativeResGeRead\0", sys::SCE_KERNEL_MEMBLOCK_TYPE_USER_RW_UNCACHE, GE_GXM_READBACK_BYTES, rw);
     let vram_shadow = alloc_plain(b"NativeResGeVram\0", sys::SCE_KERNEL_MEMBLOCK_TYPE_USER_RW, GE_VRAM_BYTES as u32);
     let read_staging = alloc_plain(b"NativeResGeStag\0", sys::SCE_KERNEL_MEMBLOCK_TYPE_USER_RW, GE_STAGING_BYTES as u32);
-    if arena.is_null() || buffers.is_null() || readback.is_null() || vram_shadow.is_null() || read_staging.is_null() {
+    if arena.is_null() || buffers.is_null() || vram_shadow.is_null() || read_staging.is_null() {
         let (free_user, free_phycont) = free_memory_info();
         user_log::line(format_args!(
             "ERROR: ge-gxm init failed: memory allocation (free_user={}K free_phycont={}K free_cdram={}K)",
@@ -799,7 +797,8 @@ unsafe fn ensure_runtime(rt: &mut GeRuntime, patcher: *mut gxm::ShaderPatcher, s
         arena_bytes: GE_ARENA_BYTES - GE_MESHES_BYTES,
         buffers,
         buffer_bytes,
-        readback,
+        // The CPU reads them where the GPU has put them, in `buffers`.
+        readback: null_mut(),
         textures,
         texture_bytes,
         fragment_ring,
