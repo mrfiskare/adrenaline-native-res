@@ -32,6 +32,7 @@ def main():
     p.add_argument('--ge-gxm', action='store_true')
     p.add_argument('--ge-gxm-candidate', help='test an exact renderer revision without advancing the lock')
     p.add_argument('--ge-oracle', action='store_true', help='private oracle capture build; not for performance measurement')
+    p.add_argument('--ge-profile', action='store_true', help="times ge-gxm's front end; its clocks cost time themselves")
     p.add_argument('--working-tree', action='store_true', help='development only; hashes sources and marks build dirty')
     a = p.parse_args()
     bench = a.bench.resolve()
@@ -45,17 +46,21 @@ def main():
         p.error('--ge-gxm-candidate requires --ge-gxm')
     if a.ge_oracle and not a.ge_gxm:
         p.error('--ge-oracle requires --ge-gxm')
+    if a.ge_profile and not a.ge_gxm:
+        p.error('--ge-profile requires --ge-gxm')
     env = os.environ.copy()
     env.setdefault('PSPDEV', '/usr/local/pspdev')
     env.setdefault('VITASDK', '/usr/local/vitasdk')
     env['PATH'] = os.pathsep.join((str(Path.home() / '.cargo/bin'), env['VITASDK'] + '/bin', env['PSPDEV'] + '/bin', env['PATH']))
     env.setdefault('NATIVERES_CARGO_HOME', str(Path.home() / '.cargo'))
-    for key in ('BENCH_MEASURE', 'GE_GXM_CANDIDATE', 'GE_ORACLE', 'CARGO_TARGET_DIR'):
+    for key in ('BENCH_MEASURE', 'GE_GXM_CANDIDATE', 'GE_ORACLE', 'GE_PROFILE', 'GE_FEATURES', 'CARGO_TARGET_DIR'):
         env.pop(key, None)
     if a.ge_gxm_candidate:
         env['GE_GXM_CANDIDATE'] = a.ge_gxm_candidate
     if a.ge_oracle:
         env['GE_ORACLE'] = '1'
+    if a.ge_profile:
+        env['GE_PROFILE'] = '1'
     out = a.out.resolve()
     out.mkdir(parents=True, exist_ok=False)
     patches = bench / 'patches'
@@ -65,6 +70,8 @@ def main():
         manifest['ge_gxm_candidate'] = a.ge_gxm_candidate
     if a.ge_oracle:
         manifest['ge_oracle'] = True
+    if a.ge_profile:
+        manifest['ge_profile'] = True
     # Keep the worktree outside the enclosing Cargo workspace; an excluded
     # ge-gxm checkout would otherwise discover the outer workspace.
     with tempfile.TemporaryDirectory(prefix='nativeres-build-') as temp:

@@ -161,6 +161,10 @@ extern "C" {
     fn ge_gxm_set_quick(backend: *mut c_void, quick: i32);
     fn ge_gxm_set_ahead(backend: *mut c_void, scenes: u32);
     fn ge_gxm_set_thread(backend: *mut c_void, cores: i32, priority: i32, queue_bytes: u32) -> i32;
+    #[cfg(feature = "ge-profile")]
+    fn ge_profile_clock(clock: Option<extern "C" fn() -> u32>);
+    #[cfg(feature = "ge-profile")]
+    fn ge_profile_frame();
     fn ge_gxm_quick_error(backend: *const c_void) -> i32;
     fn ge_gxm_create(
         out: *mut *mut c_void,
@@ -757,6 +761,8 @@ unsafe fn ensure_runtime(rt: &mut GeRuntime, patcher: *mut gxm::ShaderPatcher, s
     if rc != 0 {
         user_log::line(format_args!("WARNING: ge-gxm makes its draws without a thread of their own ({:08x})", rc));
     }
+    #[cfg(feature = "ge-profile")]
+    ge_profile_clock(Some(profile_clock));
     rt.ge = ge;
     rt.backend = backend;
     rt.notify_slot = notify;
@@ -1059,6 +1065,56 @@ static WORK_LOCK: AtomicBool = AtomicBool::new(false);
 static WORK_REQ: core::sync::atomic::AtomicI32 = core::sync::atomic::AtomicI32::new(-1);
 static WORK_DONE: core::sync::atomic::AtomicI32 = core::sync::atomic::AtomicI32::new(-1);
 
+/// What ge-gxm's profile sums up (ge.h, `ge_profile_take`).
+#[cfg(feature = "ge-profile")]
+const PROFILE: usize = 38;
+
+#[cfg(feature = "ge-profile")]
+extern "C" {
+    fn ge_profile_take(out: *mut [u32; PROFILE]);
+}
+
+#[cfg(feature = "ge-profile")]
+extern "C" fn profile_clock() -> u32 {
+    sys::now_us() as u32
+}
+
+/// The profile's sums, taken by the thread that makes them: after
+/// each frame, for the capture thread to log.
+#[cfg(feature = "ge-profile")]
+static PROFILE_SUMS: [AtomicU32; PROFILE] = [const { AtomicU32::new(0) }; PROFILE];
+
+#[cfg(feature = "ge-profile")]
+fn report_profile(frames: u32) {
+    let sums = PROFILE_SUMS.each_ref().map(|sum| sum.swap(0, Ordering::Relaxed));
+    let n = frames.max(1);
+    let t = |i: usize| sums[i] / n;
+    let started = sys::now_us();
+    for _ in 0..1000 {
+        core::hint::black_box(profile_clock());
+    }
+    let clock_ns = sys::now_us().wrapping_sub(started);
+    user_log::report(format_args!(
+        "OK: ge-gxm profile, us per frame: list {}, joining {}, indices {}, vertices {}, judging {}, triangles {}, state {}, meshes {}, textures {}, video memory {}, vertices on the CPU {}, giving draws away {}, this counting {}; {} changes of part, {} ns for each clock",
+        t(1), t(2), t(3), t(4), t(5), t(6), t(7), t(8), t(9), t(10), t(11), t(12), t(13), t(14), clock_ns
+    ));
+    user_log::report(format_args!(
+        "OK: ge-gxm profile, per frame: {} list words, {} PRIMs, {} meshes of {} triangles from {} PRIMs, {} other draws of {} vertices, {} draws given away",
+        t(15), t(16), t(17), t(18), t(19), t(20), t(21), t(22)
+    ));
+    let share = |i: usize, of: usize| (sums[i] as u64 * 100 / (sums[of] as u64).max(1)) as u32;
+    for (name, i) in [("vertices", 23), ("indices", 27), ("list", 31)] {
+        user_log::report(format_args!(
+            "OK: ge-gxm profile, {}: {} bytes per frame, {}% as before at the same address, {}% read before anywhere, {}% of them in this frame already",
+            name, t(i), share(i + 1, i), share(i + 2, i), share(i + 3, i)
+        ));
+    }
+    user_log::report(format_args!(
+        "OK: ge-gxm profile, states of meshes: {} per frame, {}% as before, {}% of them in this frame already",
+        t(35), share(36, 35), share(37, 35)
+    ));
+}
+
 #[inline(never)]
 unsafe fn worker_submit(
     rt: &mut GeRuntime,
@@ -1114,6 +1170,15 @@ unsafe fn worker_submit(
         &mut fence,
     );
     SUBMIT_TIMES.note(sys::now_us().wrapping_sub(started));
+    #[cfg(feature = "ge-profile")]
+    {
+        ge_profile_frame();
+        let mut sums = [0; PROFILE];
+        ge_profile_take(&mut sums);
+        for (sum, value) in PROFILE_SUMS.iter().zip(sums) {
+            sum.fetch_add(value, Ordering::Relaxed);
+        }
+    }
     let mut work: GeWork = [0; GE_WORK];
     ge_gxm_work(rt.backend, &mut work);
     QUICK_ERROR.store(ge_gxm_quick_error(rt.backend) as u32, Ordering::Relaxed);
@@ -1326,6 +1391,25 @@ fn wait_for_new_frame(limit_us: u32) {
     }
 }
 
+/// When the last new native picture was shown, and how many came more than
+/// 200 ms after the one before since the last report.
+static LAST_SHOWN_US: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
+static GAPS: AtomicU32 = AtomicU32::new(0);
+
+/// Notes a gap without a new native picture; one that a player takes for a
+/// hang is logged by itself.
+fn note_gap(now: u64) {
+    let before = LAST_SHOWN_US.swap(now, Ordering::Relaxed);
+    let gap = now.saturating_sub(before);
+    if before == 0 || gap < 200_000 {
+        return;
+    }
+    GAPS.fetch_add(1, Ordering::Relaxed);
+    if gap >= 500_000 {
+        user_log::report(format_args!("OK: ge-gxm no new native picture for {} ms, until {} ms", gap / 1000, now / 1000));
+    }
+}
+
 #[inline(never)]
 pub(crate) fn render() -> bool {
     SUBMITS.asked.fetch_add(1, Ordering::Relaxed);
@@ -1519,6 +1603,7 @@ pub(crate) fn render() -> bool {
     done_fence = unsafe { ge_gxm_fence_done(rt.backend) };
     if shown {
         SUBMITS.drawn.fetch_add(1, Ordering::Relaxed);
+        note_gap(now_done);
         let cap_age = (now_done as u32).wrapping_sub(FRAME_BUFFER.published_us(slot)) as u64;
         let cap_us = now_done.saturating_sub(cap_age);
         rt.presenter.commit_presented(present_slot, frame.frame_number, resp.fence, now_done, cap_us, done_fence);
@@ -1988,6 +2073,12 @@ unsafe extern "C" fn capture_thread(_args: u32, _argp: *mut c_void) -> i32 {
                 user_log::report(format_args!(
                     "OK: ge-gxm submit per frame: {} us in the backend's draws, waits included, beside the lists' walk, which waited {} us for them; the walk's thread ran {} us",
                     work[14], work[16], ran / submits.max(1)
+                ));
+                #[cfg(feature = "ge-profile")]
+                report_profile(submits);
+                user_log::report(format_args!(
+                    "OK: ge-gxm {} new native pictures came more than 200 ms after the one before",
+                    GAPS.swap(0, Ordering::Relaxed)
                 ));
                 // Where there is time for another thread. The game's own and
                 // the system's threads are in it.

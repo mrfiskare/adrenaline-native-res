@@ -24,6 +24,7 @@ if [ -n "${GE_ORACLE:-}" ] && [ "${GE_GXM:-0}" != 1 ]; then
   exit 1
 fi
 if [ "${GE_GXM:-0}" = 1 ]; then
+  if [ -n "${GE_PROFILE:-}" ]; then export GE_FEATURES=profile; fi
   python3 scripts/ge-gxm-dependency.py build
   GE_OBJECT=target/ge-gxm/source/build/vita/nativeres-ge-frame.plugin.o
 fi
@@ -33,6 +34,7 @@ fi
 cargo $NIGHTLY build --release -p nativeres-plugin --target $VITA_TARGET \
   ${GE_OBJECT:+--features ge-gxm} \
   ${GE_ORACLE:+--features ge-oracle} \
+  ${GE_PROFILE:+--features ge-profile} \
   ${BENCH_MEASURE:+--features bench-measure} \
   -Z build-std=core,compiler_builtins -Z build-std-features=compiler-builtins-mem
 
