@@ -5,7 +5,8 @@
 //! core most of its time and keeps the game waiting (`RingHeader::vita_handled`).
 //! So the capture only follows the GE's state in a frame if two more will
 //! surely be done before the renderer asks again: one of these is copied, as
-//! new as if all had been.
+//! new as if all had been. The same for a frame the game has already gone on
+//! from: following it is how the capture catches up.
 //!
 //! The renderer writes, the capture thread reads. Both only guess ahead: a
 //! wrong guess shows the picture before for a frame longer.
@@ -14,6 +15,9 @@ use core::sync::atomic::{AtomicU32, Ordering::Relaxed};
 
 /// Times looked back at. One that is out of line decides for as many.
 const TIMES: usize = 4;
+/// Frames in a row that are only followed to catch up with the game, at most:
+/// else one that is always ahead would never be drawn.
+const MOST_LATE: u32 = 3;
 
 /// How long the renderer is busy with a frame. All times are microseconds of
 /// one clock, wrapping.
@@ -68,6 +72,7 @@ pub struct GamePace {
     done_at: u32,
     times: [u32; TIMES],
     next: usize,
+    late: u32,
 }
 
 impl Default for GamePace {
@@ -78,18 +83,20 @@ impl Default for GamePace {
 
 impl GamePace {
     pub const fn new() -> Self {
-        Self { done_at: 0, times: [u32::MAX; TIMES], next: 0 }
+        Self { done_at: 0, times: [u32::MAX; TIMES], next: 0, late: 0 }
     }
 
     /// A frame of the game is done at `now`. Whether the capture need only
-    /// follow the one that begins.
-    pub fn frame_done(&mut self, now: u32, renderer: &RendererPace) -> bool {
+    /// follow the one that begins, which `is_over` if the game has started a
+    /// newer one.
+    pub fn frame_done(&mut self, now: u32, renderer: &RendererPace, is_over: bool) -> bool {
         self.times[self.next] = now.wrapping_sub(self.done_at);
         self.done_at = now;
         self.next = (self.next + 1) % TIMES;
         let longest = self.times.iter().copied().max().unwrap_or(u32::MAX);
+        self.late = if is_over && self.late < MOST_LATE { self.late + 1 } else { 0 };
         // Half a frame to spare.
-        longest.saturating_mul(2).saturating_add(longest / 2) <= renderer.busy_for(now)
+        self.late != 0 || longest.saturating_mul(2).saturating_add(longest / 2) <= renderer.busy_for(now)
     }
 }
 
@@ -109,7 +116,7 @@ mod tests {
                 if !only_follow {
                     newest = Some(now);
                 }
-                only_follow = game.frame_done(now * 1000, &renderer);
+                only_follow = game.frame_done(now * 1000, &renderer, false);
             }
             if now >= ready_at {
                 renderer.ask(now * 1000);
@@ -155,9 +162,9 @@ mod tests {
     #[test]
     fn nothing_is_left_out_before_enough_is_known_or_while_nobody_draws() {
         let (renderer, mut game) = (RendererPace::new(), GamePace::new());
-        assert!((1..100).all(|frame| !game.frame_done(frame * 33_000, &renderer)));
+        assert!((1..100).all(|frame| !game.frame_done(frame * 33_000, &renderer, false)));
         renderer.take(3_300_000);
-        assert!(!game.frame_done(3_300_000, &renderer));
+        assert!(!game.frame_done(3_300_000, &renderer, false));
     }
 
     #[test]
@@ -169,11 +176,23 @@ mod tests {
             renderer.ask(now.wrapping_add(200_000));
             for _ in 0..6 {
                 now = now.wrapping_add(33_000);
-                game.frame_done(now, &renderer);
+                game.frame_done(now, &renderer, false);
             }
         }
         renderer.take(now);
-        assert!(game.frame_done(now.wrapping_add(33_000), &renderer));
-        assert!(!game.frame_done(now.wrapping_add(150_000), &renderer));
+        assert!(game.frame_done(now.wrapping_add(33_000), &renderer, false));
+        assert!(!game.frame_done(now.wrapping_add(150_000), &renderer, false));
+    }
+
+    #[test]
+    fn frames_that_are_over_are_followed_but_not_all() {
+        let (renderer, mut game, mut now) = (RendererPace::new(), GamePace::new(), 0);
+        let mut followed = |is_over: bool| {
+            now += 33_000;
+            game.frame_done(now, &renderer, is_over)
+        };
+        assert_eq!([true, true, false, true].map(&mut followed), [true, true, false, true]);
+        assert_eq!([false; 2].map(&mut followed), [false; 2]);
+        assert_eq!([true; 9].map(&mut followed), [true, true, true, false, true, true, true, false, true]);
     }
 }

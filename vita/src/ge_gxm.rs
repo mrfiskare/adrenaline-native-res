@@ -1763,6 +1763,10 @@ unsafe extern "C" fn capture_thread(_args: u32, _argp: *mut c_void) -> i32 {
     let mut tally = FallbackTally::new();
     let mut frame_cpu_us = 0u64;
     let mut game_pace = GamePace::new();
+    // Since the last report: sync waits that gave up with whole frames behind,
+    // and their events left out; the longest event, its type, its place.
+    let mut catch_ups = [0u32; 2];
+    let mut longest_event = (0u64, 0u32, 0u32);
     let mut most_pages = 0usize;
     let mut run_before = 0;
     // Since the last report: frames whose copies were timed, their events and
@@ -1854,16 +1858,28 @@ unsafe extern "C" fn capture_thread(_args: u32, _argp: *mut c_void) -> i32 {
             timed_events += is_timed as u32;
             let completed = capture.handle_ring_event(event.event_type, event.args, frame, &mut source);
             ring.set_handled(reader.consumed());
-            frame_cpu_us = frame_cpu_us.saturating_add(sys::now_us().wrapping_sub(t0));
+            let took = sys::now_us().wrapping_sub(t0);
+            frame_cpu_us = frame_cpu_us.saturating_add(took);
+            if took > longest_event.0 {
+                longest_event = (took, event.event_type, frame.frame_number);
+            }
             if !completed {
                 continue;
             }
             if ring.sync_timeouts() != timeouts_at_start {
                 frame.reject(Reason::SyncTimeout);
                 capture.note_sync_timeout();
+                // The game went on: catch up, so that it waits again.
+                let skipped = reader.skip_finished_frames(&ring);
+                if skipped != 0 {
+                    capture.note_dropped_events(skipped);
+                    ring.set_handled(reader.consumed());
+                    catch_ups[0] += 1;
+                    catch_ups[1] += skipped;
+                }
             }
             let followed = capture.follows_only();
-            capture.follow_only(game_pace.frame_done(sys::now_us() as u32, &RENDERER_PACE));
+            capture.follow_only(game_pace.frame_done(sys::now_us() as u32, &RENDERER_PACE, reader.newer_frame_waiting(&ring)));
             if followed {
                 FOLLOWED_TIMES.note(frame_cpu_us);
             } else {
@@ -1915,7 +1931,7 @@ unsafe extern "C" fn capture_thread(_args: u32, _argp: *mut c_void) -> i32 {
                 let (followed, followed_us, followed_most) = FOLLOWED_TIMES.take();
                 if followed != 0 {
                     user_log::report(format_args!(
-                        "OK: ge-gxm {} of {} frames were not copied, the renderer was still busy: {} us each, {} the longest",
+                        "OK: ge-gxm {} of {} frames were not copied, the renderer was still busy or the game ahead: {} us each, {} the longest",
                         followed, followed + captures, followed_us, followed_most
                     ));
                 }
@@ -1926,6 +1942,11 @@ unsafe extern "C" fn capture_thread(_args: u32, _argp: *mut c_void) -> i32 {
                     run.wrapping_sub(core::mem::replace(&mut run_at_report, run)) / (captures + followed).max(1) as u64
                 ));
                 (timed_frames, timed_events, timed_us) = (0, 0, 0);
+                user_log::report(format_args!(
+                    "OK: ge-gxm capture caught up {} times, {} events left out; its longest event took {} us (type {}, frame #{})",
+                    catch_ups[0], catch_ups[1], longest_event.0, longest_event.1, longest_event.2
+                ));
+                (catch_ups, longest_event) = ([0; 2], (0, 0, 0));
                 let live = LIVE_READS.count.swap(0, Ordering::Relaxed);
                 if live != 0 {
                     user_log::report(format_args!(

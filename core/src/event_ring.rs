@@ -269,6 +269,28 @@ impl RingReader {
         })
     }
 
+    /// Gives up the frames the game has finished meanwhile: goes on after the
+    /// newest flip written. Returns how many events that leaves out.
+    ///
+    /// For after a sync wait that gave up. The game doesn't wait again until
+    /// the events of then are handled, and one wait is too short for a long
+    /// backlog: a capture nearly as slow as the game stayed almost a ring
+    /// behind for seconds, reading memory the game had long reused (Need for
+    /// Speed's race start, 2026-12-23).
+    pub fn skip_finished_frames(&mut self, ring: &impl RingSource) -> u32 {
+        self.write_count = ring.header().write_count;
+        let pending = self.write_count.wrapping_sub(self.read_count);
+        // Only the newest `CAPACITY` events are still in the ring.
+        let newest_flip = (1..=pending.min(CAPACITY)).map(|back| self.write_count.wrapping_sub(back)).find(|&sequence| {
+            let event = ring.event(sequence % CAPACITY);
+            event.sequence == sequence && event.event_type == EVENT_FRAMEBUFFER_FLIP
+        });
+        let Some(flip) = newest_flip else { return 0 };
+        let skipped = flip.wrapping_add(1).wrapping_sub(self.read_count);
+        self.read_count = flip.wrapping_add(1);
+        skipped
+    }
+
     pub fn next(&mut self, ring: &impl RingSource) -> Next {
         if self.read_count == self.write_count {
             return Next::Empty;
@@ -411,5 +433,94 @@ mod tests {
         assert_eq!(ring.header.write_count, 2);
         let (types, lost) = read_all(&mut reader, &ring);
         assert_eq!((types, lost), (vec![0, 1, 2, 3], 0));
+    }
+
+    #[test]
+    fn finished_frames_are_skipped_up_to_the_newest_flip() {
+        for start in [0, u32::MAX - 3] {
+            let mut ring = ring();
+            ring.header.write_count = start;
+            let mut reader = RingReader { read_count: start, write_count: start };
+            assert_eq!(reader.skip_finished_frames(&*ring), 0);
+            write(&mut ring, EVENT_LIST_ENQUEUE);
+            assert_eq!(reader.skip_finished_frames(&*ring), 0);
+            for _ in 0..3 {
+                write(&mut ring, EVENT_FRAMEBUFFER_FLIP);
+                write(&mut ring, EVENT_LIST_ENQUEUE_HEAD);
+            }
+            assert_eq!(reader.skip_finished_frames(&*ring), 6);
+            assert_eq!(read_all(&mut reader, &ring), (vec![EVENT_LIST_ENQUEUE_HEAD], 0));
+            // Also when more was written than the ring holds.
+            for _ in 0..CAPACITY {
+                write(&mut ring, EVENT_LIST_ENQUEUE);
+                write(&mut ring, EVENT_FRAMEBUFFER_FLIP);
+            }
+            assert_eq!(reader.skip_finished_frames(&*ring), 2 * CAPACITY);
+            assert_eq!(read_all(&mut reader, &ring), (vec![], 0));
+        }
+    }
+
+    /// A game of 33 ms per frame, 5 events in each, that waits for the
+    /// capture like the plugin does; the capture needs 32 ms per frame and
+    /// once `hang` ms more. Returns how many frames it was done with only
+    /// after the game had started the next but one, and whether events were
+    /// lost.
+    fn frames_behind_after(hang: u32, skips: bool) -> (u32, bool) {
+        const EVENTS: u32 = 5;
+        let (mut ring, mut reader, mut stall) = (ring(), RingReader::new(), crate::psp_copy::SyncStall::new());
+        let (mut handled, mut behind, mut lost, mut timeouts, mut seen) = (0u32, 0, false, 0, 0);
+        // What the game does next and when; since when it waits.
+        let (mut game_at, mut waits_since) = (0u32, None);
+        let (mut capture_at, mut frames) = (0u32, 0u32);
+        // In fifths of a ms: then the capture's time per event is a whole number.
+        for now in 0..30_000 * 5 {
+            if let Some((since, target)) = waits_since {
+                if crate::psp_copy::reached(handled, target) {
+                    (waits_since, game_at) = (None, now.max(game_at));
+                } else if now - since >= SYNC_TIMEOUT_US / 200 {
+                    timeouts += 1;
+                    stall.timed_out(ring.header.write_count);
+                    waits_since = None;
+                }
+            } else if now >= game_at {
+                for event in 0..EVENTS {
+                    write(&mut ring, if event == 0 { EVENT_FRAMEBUFFER_FLIP } else { EVENT_LIST_ENQUEUE });
+                }
+                game_at = now + 33 * 5;
+                if stall.should_wait(handled, ring.header.write_count) {
+                    waits_since = Some((now, ring.header.write_count));
+                }
+            }
+            if now < capture_at {
+                continue;
+            }
+            handled = reader.consumed();
+            lost |= reader.catch_up(ring.header.write_count) != 0;
+            if let Next::Event(event) = reader.next(&*ring) {
+                capture_at = now + 32;
+                if event.event_type == EVENT_FRAMEBUFFER_FLIP {
+                    frames += 1;
+                    behind += reader.newer_frame_waiting(&*ring) as u32;
+                    if frames == 100 {
+                        capture_at = now + hang * 5;
+                    }
+                    if skips && timeouts != seen {
+                        reader.skip_finished_frames(&*ring);
+                    }
+                    seen = timeouts;
+                }
+            }
+        }
+        (behind, lost)
+    }
+
+    #[test]
+    fn skipping_finished_frames_ends_a_backlog_at_once() {
+        assert_eq!(frames_behind_after(0, false).0, 0);
+        let (behind, _) = frames_behind_after(450, false);
+        assert!(behind > 60, "{behind}");
+        let (behind, lost) = frames_behind_after(450, true);
+        assert!(behind <= 3 && !lost, "{behind} {lost}");
+        assert!(frames_behind_after(900, false).1);
     }
 }

@@ -2499,6 +2499,8 @@ impl GeCapture {
     pub fn note_dropped_events(&mut self, count: u32) {
         self.dropped_events = self.dropped_events.saturating_add(count);
         self.state_lost = true;
+        // The answer asked for last may be among them.
+        self.state_answered = true;
         self.queue_len = 0;
     }
 
