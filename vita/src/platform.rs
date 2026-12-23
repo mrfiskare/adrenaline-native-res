@@ -43,6 +43,9 @@ pub fn psp_memory(address: u32, size: u32) -> *const u8 {
     }
 }
 
+/// Copies of at least this many bytes are DMAs (`psp_copy`).
+pub const DMA_BYTES: u32 = 16 * 1024;
+
 /// Copies `size` bytes out of (uncached) PSP memory. Measured on the Vita
 /// for 64 KiB: word by word 2.2 ms, memcpy 0.7 ms, VLDM bursts ~0.4 ms, one
 /// DMA 0.18 ms, but 64 DMAs of 1 KiB 4.5-9 ms (each DMA call has a high
@@ -51,7 +54,7 @@ pub fn psp_memory(address: u32, size: u32) -> *const u8 {
 /// # Safety
 /// `target` and `source` must hold `size` bytes and not overlap.
 pub unsafe fn psp_copy(target: *mut u8, source: *const u8, size: u32) {
-    if size >= 16 * 1024 {
+    if size >= DMA_BYTES {
         sys::sceDmacMemcpy(target as *mut c_void, source as *const c_void, size);
     } else {
         copy_uncached(target, source, size as usize);

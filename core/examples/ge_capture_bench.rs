@@ -2,12 +2,12 @@
 //! Times the ge-gxm capture (`ge_capture`) on the PC and shows that a change
 //! left its output alone.
 //!
-//!     cargo run --release -p nativeres-core --example ge_capture_bench [frames] [scene]
+//!     cargo run --release -p nativeres-core --example ge_capture_bench [frames] [scene [time]]
 //!     cargo run --release -p nativeres-core --example ge_capture_bench fuzz [seeds] [first]
 //!
 //! The scenes are made up here; their draws, vertices and textures per frame
 //! are near what the fork logged on a Vita ("work per frame"). They hold no
-//! game data. Each line gives the capture's own time, what it copied out of
+//! game data. With `time` the digest is left out. Each line gives the capture's own time, what it copied out of
 //! PSP memory, and a digest of every sealed frame: two revisions that print
 //! the same digest captured the same bytes, steps and state.
 //!
@@ -20,6 +20,7 @@ use std::time::Instant;
 
 use nativeres_core::command::op;
 use nativeres_core::event_ring::{EVENT_FRAMEBUFFER_FLIP, EVENT_LIST_ENQUEUE, EVENT_STALL_UPDATE};
+use nativeres_core::fallback_reasons::Reason;
 use nativeres_core::ge_capture::{GeCapture, HarvestSource, SealedFrame, PAGE_SIZE};
 use nativeres_core::sha256::Sha256;
 
@@ -44,9 +45,13 @@ struct Memory {
 }
 
 impl Memory {
-    fn new() -> Self {
+    /// `filled` with random bytes, else zeros.
+    fn new(filled: bool) -> Self {
         let mut random = Random(1);
-        let mut fill = |bytes: usize| (0..bytes / 8).flat_map(|_| random.next().to_le_bytes()).collect::<Vec<u8>>();
+        let mut fill = |bytes: usize| match filled {
+            true => (0..bytes / 8).flat_map(|_| random.next().to_le_bytes()).collect::<Vec<u8>>(),
+            false => vec![0; bytes],
+        };
         Self { ram: fill(64 << 20), vram: fill(2 << 20), written: 0, handled: 0, copies: 0, bytes: 0, vita_us: 0.0 }
     }
 
@@ -281,7 +286,60 @@ fn level(frame: u32) -> Vec<u32> {
     list.end()
 }
 
-const SCENES: &[Scene] = &[("heavy", heavy, 1), ("stalls", heavy, 40), ("strips", strips, 1), ("title", title, 1), ("text", title, 91), ("reuse", reuse, 91), ("level", level, 1)];
+/// An action game's scene: thousands of short strips, each with its address,
+/// of models that lie packed in RAM, with small textures and palettes. Now
+/// and then a list and a strip's vertices are uploaded to one place in VRAM
+/// and called there.
+fn models(frame: u32) -> Vec<u32> {
+    const SCRATCH: u32 = 0x0410_0000;
+    /// Texture coordinates of 16 bits, colour, normal of 8, position.
+    const TYPE: u32 = 2 | 7 << 2 | 1 << 5 | 3 << 7;
+    const BYTES: u32 = 24;
+    let mut list = List::start();
+    list.put(op::VERTEX_TYPE, TYPE);
+    for object in 0..400 {
+        if object % 3 == 0 {
+            let from = PALETTES + 0x4_0000 + object / 3 * 512;
+            list.put(op::TRANSFER_SOURCE, from);
+            list.put(op::TRANSFER_SOURCE_WIDTH, from >> 8 & 0xFF_0000 | 256);
+            list.put(op::TRANSFER_DESTINATION, SCRATCH + object % 9 * 512);
+            list.put(op::TRANSFER_DESTINATION_WIDTH, SCRATCH >> 8 & 0xFF_0000 | 256);
+            list.put(op::TRANSFER_SOURCE_POSITION, 0);
+            list.put(0xEC, 0);
+            list.put(op::TRANSFER_SIZE, 127);
+            list.put(op::TRANSFER_START, 1);
+            list.put(op::BASE, SCRATCH >> 8 & 0x0F_0000);
+            list.put(op::CALL, SCRATCH + object % 9 * 512);
+        }
+        if object % 2 == 0 {
+            list.texture(TEXTURES + object / 2 * 0x1000, 6, 5);
+            list.palette(PALETTES + object / 2 * 1024, 32);
+        }
+        list.object(object + frame);
+        // A third of a model's strips are out of sight.
+        let mut vertices = VERTICES + object * 4096;
+        for strip in 0..23 {
+            if (strip + object) % 3 != 0 {
+                list.vertices(vertices);
+                list.prim(4 + strip % 5);
+            }
+            vertices += (4 + strip % 5) * BYTES;
+        }
+    }
+    list.end()
+}
+
+/// The lists `models` uploads: a matrix each.
+fn write_uploads(memory: &mut Memory) {
+    for upload in 0..134u32 {
+        let mut words = vec![cmd(op::BONE_MATRIX_NUMBER, 0)];
+        words.extend((0..48).map(|i| cmd(op::BONE_MATRIX_DATA, ((upload + i) as f32).to_bits() >> 8)));
+        words.push(cmd(op::RET, 0));
+        memory.write(PALETTES + 0x4_0000 + upload * 512, &words);
+    }
+}
+
+const SCENES: &[Scene] = &[("models", models, 1), ("heavy", heavy, 1), ("stalls", heavy, 40), ("strips", strips, 1), ("title", title, 1), ("text", title, 91), ("reuse", reuse, 91), ("level", level, 1)];
 
 /// Indices below 300 for `level`.
 fn write_indices(memory: &mut Memory) {
@@ -330,7 +388,11 @@ impl Capture {
             self.digest.update(b"full");
             return self.frame.clear();
         }
-        self.digest.update(&frame.canonical_input_sha256());
+        // What the draws read, not all that was copied: that depends on when
+        // it was. A frame that lacks some of its memory is never drawn.
+        if frame.rejected & Reason::ReadFailed.bit() == 0 {
+            self.digest.update(&frame.canonical_render_input_sha256());
+        }
         for word in [frame.rejected, frame.draw_count, frame.first_draw_fb, frame.needs_state_sync as u32] {
             self.digest.update(&word.to_le_bytes());
         }
@@ -346,10 +408,11 @@ impl Capture {
     }
 }
 
-fn bench(scene: &Scene, frames: u32) {
+fn bench(scene: &Scene, frames: u32, only_time: bool) {
     let (name, list, parts) = *scene;
-    let mut memory = Memory::new();
+    let mut memory = Memory::new(!only_time);
     write_indices(&mut memory);
+    write_uploads(&mut memory);
     let mut capture = Capture::new();
     let mut times = Vec::new();
     let (mut pages, mut commands) = (0, 0);
@@ -378,7 +441,11 @@ fn bench(scene: &Scene, frames: u32) {
         assert_eq!(capture.frame.rejected, 0, "{name}");
         pages = capture.frame.snapshot.page_count();
         commands = words.len();
-        capture.seal();
+        if only_time {
+            capture.frame.clear();
+        } else {
+            capture.seal();
+        }
     }
     times.sort_by(f64::total_cmp);
     let n = frames as f64;
@@ -395,22 +462,28 @@ fn bench(scene: &Scene, frames: u32) {
 
 /// Random lists over little memory, sent in random parts while the game
 /// writes on: uploads that are drawn from, buffers past the end of VRAM,
-/// addresses that aren't memory, vertex types of every kind. Returns the
-/// digest and how many of the six frames were too large to be compared.
+/// for every fourth seed addresses that aren't memory, vertex types of every kind. Returns the
+/// digest and how many of the ten frames were too large to be compared.
 fn fuzz(seed: u64, memory: &mut Memory) -> (String, u32) {
     let mut random = Random(seed);
     (memory.written, memory.handled) = (0, 0);
     let mut capture = Capture::new();
-    for number in 0..6 {
+    let leaves_memory = seed % 4 == 0;
+    // Games draw nearly the same every frame: half of the seeds do too.
+    let mut before: [Option<Vec<u32>>; 2] = [None, None];
+    for number in 0..10 {
         let mut list = List::start();
         let place = |random: &mut Random| match random.below(12) {
             0 => 0x041F_F000 + random.below(1024) * 4,
             1 => 0x0420_0000 + random.below(4096) * 16,
-            2 => 0x0C00_0000 - random.below(2048) * 16,
-            3 => 0x0700_0000,
+            2 if leaves_memory => 0x0C00_0000 - random.below(2048) * 16,
+            3 if leaves_memory => 0x0700_0000,
             4..=6 => 0x0416_0000 + random.below(512) * 16,
             _ => VERTICES + random.below(8192) * 4,
         };
+        // The digest's walk doesn't know where the last frame's draws ended.
+        list.vertices(VERTICES);
+        list.indices(VERTICES);
         for _ in 0..random.below(120) {
             match random.below(10) {
                 0 => list.put(op::VERTEX_TYPE, random.next() as u32 & 0x9F_FFFF),
@@ -452,25 +525,31 @@ fn fuzz(seed: u64, memory: &mut Memory) -> (String, u32) {
                 }
             }
         }
-        let words = list.end();
+        let words = before[number as usize % 2].take().filter(|_| seed % 8 >= 4 && random.below(8) != 0).unwrap_or(list.end());
+        before[number as usize % 2] = Some(words.clone());
         let pc = LISTS + number % 2 * 0x1_0000;
         let mut from = 0;
         while from < words.len() {
-            let to = (from + 1 + random.below(words.len() as u32) as usize).min(words.len());
-            memory.write(pc + 4 * from as u32, &words[from..to]);
-            for _ in 0..random.below(4) {
-                let at = VERTICES + random.below(8192) * 4;
-                memory.write(at, &[random.next() as u32; 16]);
-            }
             // Now and then the capture is a few events behind the game.
-            memory.written = memory.written.max(memory.handled + 1 + random.below(3));
-            let stall = if to == words.len() { 0 } else { pc + 4 * to as u32 };
-            if from == 0 {
-                capture.event(memory, EVENT_LIST_ENQUEUE, [pc, stall, 1, 0]);
-            } else {
-                capture.event(memory, EVENT_STALL_UPDATE, [1, stall, 0, 0]);
+            let mut events = Vec::new();
+            for _ in 0..1 + random.below(3) {
+                if from == words.len() {
+                    break;
+                }
+                let to = (from + 1 + random.below(words.len() as u32) as usize).min(words.len());
+                memory.write(pc + 4 * from as u32, &words[from..to]);
+                for _ in 0..random.below(4) {
+                    let at = VERTICES + random.below(8192) * 4;
+                    memory.write(at, &[random.next() as u32; 16]);
+                }
+                memory.written += 1;
+                let stall = if to == words.len() { 0 } else { pc + 4 * to as u32 };
+                events.push(if from == 0 { (EVENT_LIST_ENQUEUE, [pc, stall, 1, 0]) } else { (EVENT_STALL_UPDATE, [1, stall, 0, 0]) });
+                from = to;
             }
-            from = to;
+            for (event_type, args) in events {
+                capture.event(memory, event_type, args);
+            }
         }
         capture.event(memory, EVENT_FRAMEBUFFER_FLIP, [VRAM + random.below(4) * 0x4_4000, 512, 3, 1]);
         capture.seal();
@@ -483,7 +562,7 @@ fn main() {
     let arguments: Vec<String> = std::env::args().skip(1).collect();
     let number = |index: usize, default| arguments.get(index).and_then(|text| text.parse().ok()).unwrap_or(default);
     if arguments.first().is_some_and(|mode| mode == "fuzz") {
-        let (first, mut memory) = (number(2, 0), Memory::new());
+        let (first, mut memory) = (number(2, 0), Memory::new(true));
         for seed in first..first + number(1, 200) {
             let (digest, full) = fuzz(seed as u64, &mut memory);
             println!("{seed} {digest} {full}");
@@ -492,7 +571,7 @@ fn main() {
     }
     for scene in SCENES {
         if arguments.get(1).is_none_or(|name| name == scene.0) {
-            bench(scene, number(0, 300));
+            bench(scene, number(0, 300), arguments.get(2).is_some_and(|mode| mode == "time"));
         }
     }
 }

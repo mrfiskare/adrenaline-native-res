@@ -53,10 +53,15 @@ OK: ge-gxm renderer asked=1200 drawn=700 failed=0 not_shown=0 last_failure: rc=0
 OK: ge-gxm times since the last report, average/longest us: submit 9000/21000 (560), GPU wait 2000/9000 (300), capture 3000/8000, most pages 700
 OK: ge-gxm work per frame: 900 draws (12.0 loads) in 300 submissions, 9.0 scenes, 0.0 copies, 0.0 readbacks (0.0 of depth) of 0 pixels, 0.0 waits of 0 us in all, 200 KB vertices, 900 KB textures (3.5 decoded), 0.0 buffers made room
 OK: ge-gxm submit per frame: 9000 us in the backend's draws, waits included; its thread ran 41000 us
+OK: ge-gxm capture per frame: 20 copies of pages by the CPU (90 KB), 6 by DMA (400 KB), 30 of lines (4 KB), 0 us waiting for video memory
 OK: ge-gxm GE state: 3 answers from the PSP, the last corrected 0 registers
 OK: ge-gxm read what the capture lacked 2 times, 150 KB in all, last at 0893f100
 OK: ge-gxm memory rewritten between draws in 40 frames: 900 times, 0 changes left out
 ```
+
+`capture per frame` says how the capture got a frame's memory. Pages that a frame used side by side are
+copied at once two frames later (`UsedPages` in `core/src/ge_capture.rs`), by DMA from 16 KB on: many
+small copies by the CPU mean that the frames differ too much for that, or hold nearly as much as fits.
 
 A frame with several reasons counts for each; the six most frequent are named
 (`core/src/fallback_reasons.rs` lists them all). `no draws` is normal for CPU-drawn pictures such as

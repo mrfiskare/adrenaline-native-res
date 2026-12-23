@@ -1592,6 +1592,20 @@ unsafe fn publish_vram_requests(vram: &mut VramRequests, mid_frame: bool) -> boo
     true
 }
 
+/// What the capture copied and waited for since the last report, for the log:
+/// copies of pages by the CPU and by DMA, copies of lines, and the KB of each
+/// kind; then the time waited for video memory.
+static CAPTURE_COPIES: [AtomicU32; 3] = [const { AtomicU32::new(0) }; 3];
+static CAPTURE_COPIED: [AtomicU32; 3] = [const { AtomicU32::new(0) }; 3];
+static CAPTURE_VRAM_WAIT: AtomicU32 = AtomicU32::new(0);
+
+fn note_capture_copy(kind: usize, bytes: u32) {
+    // Only the capture thread writes them, so no read-modify-write is needed.
+    for (sum, more) in [(&CAPTURE_COPIES[kind], 1), (&CAPTURE_COPIED[kind], bytes)] {
+        sum.store(sum.load(Ordering::Relaxed).wrapping_add(more), Ordering::Relaxed);
+    }
+}
+
 struct LiveSource<'a> {
     vram: &'a mut VramRequests,
     ring: &'a SharedRing,
@@ -1625,6 +1639,7 @@ impl LiveSource<'_> {
                 }
                 unsafe { sys::sceKernelDelayThread(50) };
             }
+            CAPTURE_VRAM_WAIT.fetch_add(sys::now_us().wrapping_sub(start) as u32, Ordering::Relaxed);
         }
         self.vram.block_ready(page_addr)
     }
@@ -1644,6 +1659,7 @@ impl HarvestSource for LiveSource<'_> {
             return 0;
         }
         unsafe { platform::psp_copy(out.as_mut_ptr().cast(), src, bytes) };
+        note_capture_copy((bytes >= platform::DMA_BYTES) as usize, bytes);
         ready
     }
 
@@ -1658,6 +1674,7 @@ impl HarvestSource for LiveSource<'_> {
             return false;
         }
         unsafe { platform::psp_copy(out.as_mut_ptr(), src, out.len() as u32) };
+        note_capture_copy(2, out.len() as u32);
         true
     }
 
@@ -1838,10 +1855,17 @@ unsafe extern "C" fn capture_thread(_args: u32, _argp: *mut c_void) -> i32 {
                 ));
                 let (submits, submit_us, submit_most) = SUBMIT_TIMES.take();
                 let (waits, wait_us, wait_most) = GPU_WAITS.take();
-                let (_, capture_us, capture_most) = CAPTURE_TIMES.take();
+                let (captures, capture_us, capture_most) = CAPTURE_TIMES.take();
                 user_log::report(format_args!(
                     "OK: ge-gxm times since the last report, average/longest us: submit {}/{} ({}), GPU wait {}/{} ({}), capture {}/{}, most pages {}",
                     submit_us, submit_most, submits, wait_us, wait_most, waits, capture_us, capture_most, most_pages
+                ));
+                let frames = captures.max(1);
+                let [cpu, dma, lines] = CAPTURE_COPIES.each_ref().map(|sum| sum.swap(0, Ordering::Relaxed) / frames);
+                let [cpu_kb, dma_kb, lines_kb] = CAPTURE_COPIED.each_ref().map(|sum| sum.swap(0, Ordering::Relaxed) / 1024 / frames);
+                user_log::report(format_args!(
+                    "OK: ge-gxm capture per frame: {} copies of pages by the CPU ({} KB), {} by DMA ({} KB), {} of lines ({} KB), {} us waiting for video memory",
+                    cpu, cpu_kb, dma, dma_kb, lines, lines_kb, CAPTURE_VRAM_WAIT.swap(0, Ordering::Relaxed) / frames
                 ));
                 let live = LIVE_READS.count.swap(0, Ordering::Relaxed);
                 if live != 0 {
