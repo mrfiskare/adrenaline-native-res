@@ -405,11 +405,26 @@ impl PageSnapshot {
 
     /// The page as it was in `version`.
     pub fn find_page_in(&self, page_addr: u32, version: u32) -> Option<&[u8; PAGE_SIZE]> {
+        self.index_in_version(page_addr, version).map(|index| &self.pages[index])
+    }
+
+    fn index_in_version(&self, page_addr: u32, version: u32) -> Option<usize> {
         let mut index = self.index_of(page_addr)?;
         while self.since[index] as u32 > version && self.older[index] != NO_PAGE {
             index = self.older[index] as usize;
         }
-        Some(&self.pages[index])
+        Some(index)
+    }
+
+    /// Whether `count` pages from `page_addr` on, as they were in `version`,
+    /// lie one after the other from the first one's place `index` on.
+    fn are_side_by_side(&self, page_addr: u32, index: usize, count: usize, version: u32) -> bool {
+        index + count <= self.count as usize
+            && (1..count).all(|page| {
+                let address = page_addr + (page * PAGE_SIZE) as u32;
+                // Without versions a page is here once.
+                self.addresses[index + page] == address && (self.version == 0 || self.index_in_version(address, version) == Some(index + page))
+            })
     }
 
     /// False: copied ahead for the draws to come (`UsedPages`), or in video
@@ -623,6 +638,7 @@ impl PageSnapshot {
     /// Reads `len` contiguous bytes starting at physical address `phys`.
     ///
     /// Returns `(ptr, used_staging)`: when the range fits inside a single page,
+    /// or its pages lie one after the other here (those copied together do),
     /// returns a direct pointer into `self.pages` with `used_staging = false`;
     /// otherwise copies across pages into `staging` and returns `(staging.as_ptr(), true)`.
     /// The bytes are those of `version`.
@@ -637,6 +653,11 @@ impl PageSnapshot {
             let page = self.find_page_in(first_page, version)?;
             let off = (phys & (PAGE_SIZE as u32 - 1)) as usize;
             return Some((page[off..].as_ptr(), false));
+        }
+        let index = self.index_in_version(first_page, version)?;
+        let count = (last_page - first_page) as usize / PAGE_SIZE + 1;
+        if self.are_side_by_side(first_page, index, count, version) {
+            return Some((self.pages.as_flattened()[index * PAGE_SIZE + (phys - first_page) as usize..].as_ptr(), false));
         }
         if len > staging.len() {
             return None;
@@ -3604,8 +3625,9 @@ mod tests {
         let mut p1 = [0u8; PAGE_SIZE];
         p0[PAGE_SIZE - 4..].copy_from_slice(&0x1122_3344u32.to_le_bytes());
         p1[..4].copy_from_slice(&0x5566_7788u32.to_le_bytes());
-        assert!(snap.insert_page(0x0880_0000, &p0));
+        // Not side by side: those are read in place.
         assert!(snap.insert_page(0x0880_0400, &p1));
+        assert!(snap.insert_page(0x0880_0000, &p0));
         let mut staging = [0u8; 16];
         let (ptr, used) = snap.read_range(0, 0x0880_03FC, 8, &mut staging).unwrap();
         assert!(used);
@@ -3924,6 +3946,36 @@ mod tests {
         // The third frame knows the first one's pages: games often change
         // between two places.
         assert_eq!(copies, [24, 24, 9, 9, 9]);
+    }
+
+    #[test]
+    fn pages_side_by_side_are_read_where_they_are() {
+        let (mut snapshot, mut source) = (Box::new(PageSnapshot::new()), MemSource::new());
+        let words: Vec<u32> = (0..2048).collect();
+        source.write_words(0x0890_0000, &words);
+        let mut memory = harvest(&mut snapshot, &mut source);
+        // Pages 0 to 2 in one piece, 3 behind another one.
+        memory.hold(0x0890_0000, 0xC00);
+        memory.hold(0x08A0_0000, 4);
+        memory.hold(0x0890_0C00, 0x400);
+        let read = |snapshot: &PageSnapshot, version: u32, from: u32, words: u32| {
+            let mut staging = [0u8; 0x1000];
+            let (bytes, is_copy) = snapshot.read_range(version, 0x0890_0000 + 4 * from, 4 * words as usize, &mut staging).unwrap();
+            let bytes = unsafe { core::slice::from_raw_parts(bytes, 4 * words as usize) };
+            let read: Vec<u32> = bytes.chunks(4).map(|word| u32::from_le_bytes(word.try_into().unwrap())).collect();
+            (read, is_copy)
+        };
+        assert_eq!(read(&snapshot, 0, 3, 765), ((3..768).collect(), false));
+        assert_eq!(read(&snapshot, 0, 3, 766), ((3..769).collect(), true));
+        assert_eq!(snapshot.read_range(0, 0x0890_0000, 0x1400, &mut [0u8; 0x1400]), None);
+        // A new version of page 1: only the reads before it find it in place.
+        snapshot.start_event(true);
+        let index = snapshot.index_of(0x0890_0400).unwrap();
+        snapshot.store(index, 0, &7u32.to_le_bytes(), 0);
+        assert_eq!(read(&snapshot, 0, 0, 768), ((0..768).collect(), false));
+        let mut newer: Vec<u32> = (0..768).collect();
+        newer[256] = 7;
+        assert_eq!(read(&snapshot, 1, 0, 768), (newer, true));
     }
 
     #[test]
