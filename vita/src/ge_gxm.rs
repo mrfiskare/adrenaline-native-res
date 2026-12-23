@@ -1154,6 +1154,54 @@ const PROFILE: usize = 39;
 #[cfg(feature = "ge-profile")]
 extern "C" {
     fn ge_profile_take(out: *mut [u32; PROFILE]);
+    fn ge_profile_kinds(out: *mut [[u32; 5]; KINDS]);
+}
+
+/// Kinds of draws with their vertices on the CPU (ge.h, `ge_profile_kinds`).
+#[cfg(feature = "ge-profile")]
+const KINDS: usize = 16;
+
+/// The kinds and how many frames they are of: the drawing thread puts them
+/// here when none are left, the capture thread logs them.
+#[cfg(feature = "ge-profile")]
+static KIND_SUMS: [[AtomicU32; 5]; KINDS] = [const { [const { AtomicU32::new(0) }; 5] }; KINDS];
+#[cfg(feature = "ge-profile")]
+static KIND_FRAMES: AtomicU32 = AtomicU32::new(0);
+#[cfg(feature = "ge-profile")]
+static KINDS_SINCE: AtomicU32 = AtomicU32::new(0);
+
+/// By the thread that draws, after each frame.
+#[cfg(feature = "ge-profile")]
+unsafe fn note_kinds() {
+    let frames = KINDS_SINCE.fetch_add(1, Ordering::Relaxed) + 1;
+    if frames < 64 || KIND_FRAMES.load(Ordering::Acquire) != 0 {
+        return;
+    }
+    let mut kinds = [[0; 5]; KINDS];
+    ge_profile_kinds(&mut kinds);
+    for (sum, value) in KIND_SUMS.iter().flatten().zip(kinds.iter().flatten()) {
+        sum.store(*value, Ordering::Relaxed);
+    }
+    KINDS_SINCE.store(0, Ordering::Relaxed);
+    KIND_FRAMES.store(frames, Ordering::Release);
+}
+
+#[cfg(feature = "ge-profile")]
+fn report_kinds() {
+    let frames = KIND_FRAMES.load(Ordering::Acquire);
+    if frames == 0 {
+        return;
+    }
+    for sums in &KIND_SUMS {
+        let [key, draws, vertices, calls, us] = sums.each_ref().map(|sum| sum.load(Ordering::Relaxed));
+        if key != 0 {
+            user_log::report(format_args!(
+                "OK: ge-gxm profile, kind {:#x} on the CPU, in {} frames: {} draws, {} vertices, {} given away, {} us",
+                key - 1, frames, draws, vertices, calls, us
+            ));
+        }
+    }
+    KIND_FRAMES.store(0, Ordering::Release);
 }
 
 #[cfg(feature = "ge-profile")]
@@ -1195,6 +1243,7 @@ fn report_profile(frames: u32) {
         "OK: ge-gxm profile, states of meshes: {} per frame, {}% as before, {}% of them in this frame already; {} drawn with a stored one",
         t(35), share(36, 35), share(37, 35), t(38)
     ));
+    report_kinds();
 }
 
 #[inline(never)]
@@ -1257,6 +1306,7 @@ unsafe fn worker_submit(
         ge_profile_frame();
         let mut sums = [0; PROFILE];
         ge_profile_take(&mut sums);
+        note_kinds();
         for (sum, value) in PROFILE_SUMS.iter().zip(sums) {
             sum.fetch_add(value, Ordering::Relaxed);
         }
