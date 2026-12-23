@@ -774,6 +774,15 @@ fn run_plain_commands(
                         stopped_at = Some(command.0);
                         break;
                     }
+                    // By itself in most 3D scenes: nothing to gather then.
+                    if count == 1 && command.data() & 0xFFFF < HEAVY_PRIM_VERTICES {
+                        ge.set_register(command);
+                        visitor.visit_prims(&[command], ge, memory);
+                        crate::phase::enter(crate::phase::PLAIN);
+                        ge.advance_after_draw(command.data() & 0xFFFF);
+                        done += 1;
+                        continue;
+                    }
                     let mut batch = [command; MAX_PRIM_BATCH];
                     for (slot, &word) in batch.iter_mut().zip(&rest[..count]) {
                         *slot = Command(word);

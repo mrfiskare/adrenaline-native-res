@@ -1603,6 +1603,23 @@ unsafe fn publish_vram_requests(vram: &mut VramRequests, mid_frame: bool) -> boo
 static CAPTURE_COPIES: [AtomicU32; 3] = [const { AtomicU32::new(0) }; 3];
 static CAPTURE_COPIED: [AtomicU32; 3] = [const { AtomicU32::new(0) }; 3];
 static CAPTURE_VRAM_WAIT: AtomicU32 = AtomicU32::new(0);
+/// Of one frame in `TIMED_FRAMES` (asking the clock twice per copy costs time
+/// itself): how long the copies of each kind took.
+static CAPTURE_COPY_US: [AtomicU32; 3] = [const { AtomicU32::new(0) }; 3];
+const TIMED_FRAMES: u32 = 8;
+
+/// `psp_copy` for the capture, counted as `kind` and timed if `is_timed`.
+///
+/// # Safety
+/// As `psp_copy`.
+unsafe fn capture_copy(kind: usize, target: *mut u8, source: *const u8, bytes: u32, is_timed: bool) {
+    let started = if is_timed { sys::now_us() } else { 0 };
+    platform::psp_copy(target, source, bytes);
+    if is_timed {
+        CAPTURE_COPY_US[kind].fetch_add(sys::now_us().wrapping_sub(started) as u32, Ordering::Relaxed);
+    }
+    note_capture_copy(kind, bytes);
+}
 
 fn note_capture_copy(kind: usize, bytes: u32) {
     // Only the capture thread writes them, so no read-modify-write is needed.
@@ -1619,6 +1636,8 @@ struct LiveSource<'a> {
     timeouts: u32,
     sync_wanted: bool,
     first_wait_us: u64,
+    /// Whether this frame's copies are timed.
+    is_timed: bool,
 }
 
 impl LiveSource<'_> {
@@ -1663,8 +1682,7 @@ impl HarvestSource for LiveSource<'_> {
         if src.is_null() {
             return 0;
         }
-        unsafe { platform::psp_copy(out.as_mut_ptr().cast(), src, bytes) };
-        note_capture_copy((bytes >= platform::DMA_BYTES) as usize, bytes);
+        unsafe { capture_copy((bytes >= platform::DMA_BYTES) as usize, out.as_mut_ptr().cast(), src, bytes, self.is_timed) };
         ready
     }
 
@@ -1678,8 +1696,7 @@ impl HarvestSource for LiveSource<'_> {
         if src.is_null() {
             return false;
         }
-        unsafe { platform::psp_copy(out.as_mut_ptr(), src, out.len() as u32) };
-        note_capture_copy(2, out.len() as u32);
+        unsafe { capture_copy(2, out.as_mut_ptr(), src, out.len() as u32, self.is_timed) };
         true
     }
 
@@ -1745,6 +1762,10 @@ unsafe extern "C" fn capture_thread(_args: u32, _argp: *mut c_void) -> i32 {
     let mut frame_cpu_us = 0u64;
     let mut most_pages = 0usize;
     let mut run_before = 0;
+    // Since the last report: frames whose copies were timed, their events and
+    // time in all; and the time this thread had run by then.
+    let (mut timed_frames, mut timed_events, mut timed_us) = (0u32, 0u32, 0u64);
+    let mut run_at_report = crate::threads::run_us();
     let mut memory_changes = [0u32; 3];
     let (mut target_logs, mut target_wait) = (0u32, 0u32);
     let mut last_run_us = crate::threads::run_us();
@@ -1817,6 +1838,7 @@ unsafe extern "C" fn capture_thread(_args: u32, _argp: *mut c_void) -> i32 {
             let t0 = sys::now_us();
             let slot_ptr = FRAME_SLOTS.load(Ordering::Acquire).add(producer.building());
             let frame = &mut *slot_ptr;
+            let is_timed = capture.frames_completed() % TIMED_FRAMES == 0;
             let mut source = LiveSource {
                 vram,
                 ring: &ring,
@@ -1824,7 +1846,9 @@ unsafe extern "C" fn capture_thread(_args: u32, _argp: *mut c_void) -> i32 {
                 timeouts: timeouts_at_start,
                 sync_wanted,
                 first_wait_us: 0,
+                is_timed,
             };
+            timed_events += is_timed as u32;
             let completed = capture.handle_ring_event(event.event_type, event.args, frame, &mut source);
             ring.set_handled(reader.consumed());
             frame_cpu_us = frame_cpu_us.saturating_add(sys::now_us().wrapping_sub(t0));
@@ -1836,6 +1860,10 @@ unsafe extern "C" fn capture_thread(_args: u32, _argp: *mut c_void) -> i32 {
                 capture.note_sync_timeout();
             }
             CAPTURE_TIMES.note(frame_cpu_us);
+            if is_timed {
+                timed_frames += 1;
+                timed_us += frame_cpu_us;
+            }
             most_pages = most_pages.max(frame.snapshot.page_count());
             let (versions, overwritten) = frame.snapshot.versions();
             if versions | overwritten != 0 {
@@ -1872,6 +1900,16 @@ unsafe extern "C" fn capture_thread(_args: u32, _argp: *mut c_void) -> i32 {
                     "OK: ge-gxm capture per frame: {} copies of pages by the CPU ({} KB), {} by DMA ({} KB), {} of lines ({} KB), {} us waiting for video memory",
                     cpu, cpu_kb, dma, dma_kb, lines, lines_kb, CAPTURE_VRAM_WAIT.swap(0, Ordering::Relaxed) / frames
                 ));
+                // What isn't copying, nor another thread's turn, is the walk.
+                let timed = timed_frames.max(1);
+                let [cpu_us, dma_us, lines_us] = CAPTURE_COPY_US.each_ref().map(|sum| sum.swap(0, Ordering::Relaxed) / timed);
+                let run = crate::threads::run_us();
+                user_log::report(format_args!(
+                    "OK: ge-gxm capture of one frame in {}: {} us for {} events; {} us copying by the CPU, {} us by DMA, {} us lines; its thread ran {} us per frame",
+                    TIMED_FRAMES, timed_us / timed as u64, timed_events / timed, cpu_us, dma_us, lines_us,
+                    run.wrapping_sub(core::mem::replace(&mut run_at_report, run)) / frames as u64
+                ));
+                (timed_frames, timed_events, timed_us) = (0, 0, 0);
                 let live = LIVE_READS.count.swap(0, Ordering::Relaxed);
                 if live != 0 {
                     user_log::report(format_args!(
