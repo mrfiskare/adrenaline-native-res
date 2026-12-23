@@ -1151,7 +1151,7 @@ static WORK_DONE: core::sync::atomic::AtomicI32 = core::sync::atomic::AtomicI32:
 
 /// What ge-gxm's profile sums up (ge.h, `ge_profile_take`).
 #[cfg(feature = "ge-profile")]
-const PROFILE: usize = 39;
+const PROFILE: usize = 42;
 
 #[cfg(feature = "ge-profile")]
 extern "C" {
@@ -1227,23 +1227,23 @@ fn report_profile(frames: u32) {
     }
     let clock_ns = sys::now_us().wrapping_sub(started);
     user_log::report(format_args!(
-        "OK: ge-gxm profile, us per frame: list {}, joining {}, indices {}, vertices {}, judging {}, triangles {}, state {}, meshes {}, textures {}, video memory {}, vertices on the CPU {}, giving draws away {}, this counting {}; {} changes of part, {} ns for each clock",
-        t(1), t(2), t(3), t(4), t(5), t(6), t(7), t(8), t(9), t(10), t(11), t(12), t(13), t(14), clock_ns
+        "OK: ge-gxm profile, us per frame: list {}, joining {}, indices {}, vertices {}, judging {}, triangles {}, state {}, meshes {}, textures {}, video memory {}, vertices on the CPU {}, giving draws away {}, this counting {}, room for copies {}; {} changes of part, {} ns for each clock",
+        t(1), t(2), t(3), t(4), t(5), t(6), t(7), t(8), t(9), t(10), t(11), t(12), t(13), t(14), t(15), clock_ns
     ));
     user_log::report(format_args!(
         "OK: ge-gxm profile, per frame: {} list words, {} PRIMs, {} meshes of {} triangles from {} PRIMs, {} other draws of {} vertices, {} draws given away",
-        t(15), t(16), t(17), t(18), t(19), t(20), t(21), t(22)
+        t(16), t(17), t(18), t(19), t(20), t(21), t(22), t(23)
     ));
     let share = |i: usize, of: usize| (sums[i] as u64 * 100 / (sums[of] as u64).max(1)) as u32;
-    for (name, i) in [("vertices", 23), ("indices", 27), ("list", 31)] {
+    for (name, i) in [("vertices", 24), ("indices", 28), ("list", 32)] {
         user_log::report(format_args!(
             "OK: ge-gxm profile, {}: {} bytes per frame, {}% as before at the same address, {}% read before anywhere, {}% of them in this frame already",
             name, t(i), share(i + 1, i), share(i + 2, i), share(i + 3, i)
         ));
     }
     user_log::report(format_args!(
-        "OK: ge-gxm profile, states of meshes: {} per frame, {}% as before, {}% of them in this frame already; {} drawn with a stored one",
-        t(35), share(36, 35), share(37, 35), t(38)
+        "OK: ge-gxm profile, states of meshes: {} per frame, {}% as before, {}% of them in this frame already; {} drawn with a stored one; {} KB of {} textures looked through for changes",
+        t(36), share(37, 36), share(38, 36), t(39), t(41) / 1024, t(40)
     ));
     report_kinds();
 }

@@ -96,6 +96,9 @@ static int run_steps(GeGxm *backend, Ge *ge, const NativeresGeStep *steps, uint3
                 /* Textures among it: those kept need another look. */
                 if (!++name) name = 1;
                 ge_memory(ge, name);
+            } else {
+                /* Models that are kept by their place need another look. */
+                ge_memory_changed(ge);
             }
         } else {
             rc = -1;

@@ -53,6 +53,8 @@ static int saves, restores, shows, show_result;
 static uint32_t memory_name;
 static int names;
 void ge_memory(Ge *g, uint32_t name) { assert(g == &ge && name && name != memory_name); memory_name = name; ++names; }
+static int changes;
+void ge_memory_changed(Ge *g) { assert(g == &ge); ++changes; }
 int ge_save_state(Ge *g, uint32_t slot) { assert(g == &ge && slot == 2 && starts == 1); ++saves; return 0; }
 int ge_restore_state(Ge *g, uint32_t slot) { assert(g == &ge && slot == 2 && starts == 2 && saves == 1); ++restores; return 0; }
 int ge_gxm_show(GeGxm *g, Ge *front, uint32_t address, uint32_t stride, uint32_t format, GeRead read, GeWrite write, void *memory) {
@@ -280,6 +282,6 @@ int main(void) {
     versions_seen = names = 0;
     assert(!nativeres_ge_submit_present(&backend, &ge, changing, 5, 0, 0, 0x04000000, 512, 3,
         read_guest, write_guest, (void *)pcs, &surface, &w, &h, &s, &fence));
-    assert(runs == 3 && versions_seen == 012 && names == 2 && nativeres_ge_memory_version() == 2);
+    assert(runs == 3 && versions_seen == 012 && names == 2 && changes == 1 && nativeres_ge_memory_version() == 2);
     return 0;
 }
