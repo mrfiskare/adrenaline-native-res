@@ -118,6 +118,8 @@ const MAX_AHEAD: usize = 128;
 /// Pages between two wanted ones that are copied along rather than ending the
 /// copy: they cost less than another copy's start.
 const MAX_GAP: usize = 4;
+const LAST_EVENT: u8 = 0x7F;
+const IN_RUN: u8 = 0x80;
 /// Pages a frame may need more than the one two before it.
 const SPARE_PAGES: usize = 128;
 
@@ -128,7 +130,8 @@ const SPARE_PAGES: usize = 128;
 /// the capture's time. Where a frame used pages side by side, a later one
 /// that needs the first of them probably needs the others as well.
 struct UsedPages {
-    /// By page: the event, counted from 1 (255: that or a later one), 0: none.
+    /// By page: the event, counted from 1 (`LAST_EVENT`: that or a later
+    /// one), 0: none. With `IN_RUN` if enough pages around it are of the same.
     events: [u8; RAM_PAGES],
     count: usize,
     /// The frame used nearly the same pages as the one two before it, and so
@@ -164,6 +167,47 @@ impl UsedPages {
         for (page, event) in used() {
             self.events[page] = event;
         }
+        if self.is_steady {
+            self.mark_runs();
+        }
+    }
+
+    /// Most pages looked for later are in none: that is then known at once.
+    fn mark_runs(&mut self) {
+        // By event: the first and last page of its run, if it has one.
+        let mut runs = [None::<(usize, usize)>; LAST_EVENT as usize + 1];
+        for chunk in 0..RAM_PAGES / 8 {
+            if self.events[8 * chunk..8 * chunk + 8] == [0; 8] {
+                continue;
+            }
+            for page in 8 * chunk..8 * chunk + 8 {
+                let event = self.events[page];
+                if event == 0 {
+                    continue;
+                }
+                runs[event as usize] = match runs[event as usize] {
+                    Some((first, last)) if page - last <= MAX_GAP + 1 => Some((first, page)),
+                    ended => {
+                        self.mark_run(event, ended);
+                        Some((page, page))
+                    }
+                };
+            }
+        }
+        for (event, run) in runs.into_iter().enumerate() {
+            self.mark_run(event as u8, run);
+        }
+    }
+
+    fn mark_run(&mut self, event: u8, run: Option<(usize, usize)>) {
+        let Some((first, last)) = run else { return };
+        if last - first + 1 >= DMA_PAGES {
+            for of_page in &mut self.events[first..=last] {
+                if *of_page == event {
+                    *of_page |= IN_RUN;
+                }
+            }
+        }
     }
 
     /// The pages used in the same event as the one at `address`, around it:
@@ -171,7 +215,7 @@ impl UsedPages {
     fn around(&self, address: u32, is_held: impl Fn(u32) -> bool) -> Option<(u32, usize)> {
         let page = Self::page(address)?;
         let event = self.events[page];
-        if event == 0 || !self.is_steady {
+        if event & IN_RUN == 0 {
             return None;
         }
         let address_of = |page: usize| RAM_START + (page * PAGE_SIZE) as u32;
@@ -353,7 +397,7 @@ impl PageSnapshot {
     }
 
     fn start_event(&mut self, may_add_version: bool) {
-        self.event = self.event.saturating_add(1);
+        self.event = (self.event + 1).min(LAST_EVENT);
         self.may_add_version = may_add_version;
         self.is_new_version = false;
         self.texture_changed = false;
@@ -2155,6 +2199,10 @@ impl CommandVisitor for SyncVisitor<'_> {
     /// PRIMs in a row share texture and target, and their vertices or indices
     /// follow each other: held at once, as long as nothing is odd about them.
     fn visit_prims<M: PspMemory>(&mut self, prims: &[Command], ge: &GeState, memory: &mut M) {
+        if let [prim] = prims {
+            harvest_vertices(ge, 0, prim.data() & 0xFFFF, memory);
+            return self.harvest_state(ge, 1, memory);
+        }
         let count = prims.iter().map(|prim| prim.data() & 0xFFFF).sum::<u32>();
         let (address, size) = match ge.vertex_format().index_format() {
             IndexFormat::None => (ge.vertex_address, ge.vertex_layout().size),
