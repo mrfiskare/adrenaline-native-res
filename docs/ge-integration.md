@@ -53,10 +53,35 @@ OK: ge-gxm renderer asked=1200 drawn=700 failed=0 not_shown=0 last_failure: rc=0
 OK: ge-gxm times since the last report, average/longest us: submit 9000/21000 (560), GPU wait 2000/9000 (300), capture 3000/8000, most pages 700
 OK: ge-gxm work per frame: 900 draws (12.0 loads) in 300 submissions, 9.0 scenes, 0.0 copies, 0.0 readbacks (0.0 of depth) of 0 pixels, 0.0 waits of 0 us in all, 200 KB vertices, 900 KB textures (3.5 decoded), 0.0 buffers made room
 OK: ge-gxm submit per frame: 9000 us in the backend's draws, waits included; its thread ran 41000 us
+OK: ge-gxm capture per frame: 20 copies of pages by the CPU (90 KB), 6 by DMA (400 KB), 30 of lines (4 KB), 0 us waiting for video memory
+OK: ge-gxm capture of one frame in 8: 3000 us for 12 events; 500 us copying by the CPU, 900 us by DMA, 20 us lines; its thread ran 2500 us per frame of the game
 OK: ge-gxm GE state: 3 answers from the PSP, the last corrected 0 registers
 OK: ge-gxm read what the capture lacked 2 times, 150 KB in all, last at 0893f100
 OK: ge-gxm memory rewritten between draws in 40 frames: 900 times, 0 changes left out
 ```
+
+`capture per frame` says how the capture got a frame's memory. Pages that a frame used side by side are
+copied at once two frames later (`UsedPages` in `core/src/ge_capture.rs`), by DMA from 16 KB on: many
+small copies by the CPU mean that the frames differ too much for that, or hold nearly as much as fits.
+While the renderer needs longer for a frame than the game for several, those it can't draw are not copied:
+the capture only follows the GE's state in them, and copies whole frames again before the renderer asks
+(`core/src/capture_pacing.rs`). The log then says how many of the frames that were.
+The same goes for frames that the game has already gone on from.
+If the renderer asks sooner than expected, it leaves the old frame that waits and draws the next one instead,
+two or three frames of the game later (`display passes waited for a newer frame`).
+
+The game waits for the capture at most 50 ms. If a frame takes longer (`sync timeout`), the capture leaves
+out the frames finished meanwhile and goes on with the game's current one (`caught up`), at the cost of a
+frame or two until the GE's state is known again. Without that, one long hang kept it behind for seconds.
+`its longest event` says what took longest, by the types in `core/src/event_ring.rs`.
+
+`memory as in the frame drawn before` looks at one of 64 drawn frames: how much of the memory it used held
+the same bytes as in the one drawn before, wherever they lay. That is what caches of prepared models can
+save. The keys for such caches (`core/src/content_keys.rs`, `mem_same`) are made from the bytes, 128 bits
+long; what is reused by them should still be compared with the bytes now and then, and logged if it differs.
+
+The next line times the copies in every eighth frame. The rest of its time is reading the lists, or other
+threads' turns: much less run than taken means that the capture waited for a core.
 
 A frame with several reasons counts for each; the six most frequent are named
 (`core/src/fallback_reasons.rs` lists them all). `no draws` is normal for CPU-drawn pictures such as

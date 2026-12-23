@@ -10,6 +10,7 @@ use core::ptr::{addr_of, addr_of_mut, null, null_mut, read_volatile, write_volat
 use core::sync::atomic::{AtomicBool, AtomicPtr, AtomicU32, AtomicU64, Ordering};
 
 use nativeres_core::command::op;
+use nativeres_core::content_keys::{ContentKeys, Repeats};
 use nativeres_core::event_ring::{self, Next, RawEvent, Ring, RingHeader, RingReader, RingSource};
 use nativeres_core::fallback_reasons::{FallbackTally, Reason};
 use nativeres_core::ge_capture::{
@@ -18,6 +19,7 @@ use nativeres_core::ge_capture::{
 use nativeres_core::ge_present::{Acquire, Mode as PresentMode, PacingConfig, Presenter};
 use nativeres_core::memory::{physical, RAM_START};
 use nativeres_core::psp_link::{VramRequestTable, VRAM_REQUESTS_ADDRESS};
+use nativeres_core::capture_pacing::{GamePace, RendererPace};
 use nativeres_core::triple_buffer::{Consumer, Producer, TripleBuffer, SLOTS};
 use nativeres_core::vram_requests::{VramRange, VramRequests, MAX_RANGES, VRAM_SIZE, VRAM_START};
 
@@ -210,6 +212,10 @@ extern "C" {
 // ------------------------------------------------------------ triple-buffered frame handoff
 
 static FRAME_BUFFER: TripleBuffer = TripleBuffer::new();
+/// How long a frame keeps the display thread, for the capture.
+static RENDERER_PACE: RendererPace = RendererPace::new();
+/// Passes of the display that waited for a newer frame than the one there.
+static LEFT_WAITING: AtomicU32 = AtomicU32::new(0);
 static FRAME_SLOTS: AtomicPtr<CapturedFrame> = AtomicPtr::new(null_mut());
 static FRAMES_READY: AtomicBool = AtomicBool::new(false);
 static PRODUCER: SingleThreaded<Producer> = SingleThreaded::new(TripleBuffer::sides().0);
@@ -298,6 +304,8 @@ static SUBMIT_RUN: AtomicU32 = AtomicU32::new(0);
 static GPU_WAITS: Times = Times::new();
 /// The capture thread's work for a frame.
 static CAPTURE_TIMES: Times = Times::new();
+/// The same for frames whose state was only followed (`capture_pacing`).
+static FOLLOWED_TIMES: Times = Times::new();
 
 impl SubmitCounts {
     fn reset(&self) {
@@ -428,6 +436,62 @@ unsafe extern "C" fn mem_read(user: *mut c_void, addr: u32, bytes: u32) -> *cons
         view.miss_bytes = 0;
     }
     held
+}
+
+static CONTENT_KEYS: SingleThreaded<ContentKeys> = SingleThreaded::new(ContentKeys::new());
+
+/// For ge-gxm, beside `mem_read` (same thread, same `user`): a key for what
+/// the current draw sees in these bytes, in `key`'s two words. Equal keys mean
+/// equal bytes, as many, from the same place within 1 KB on, across frames
+/// and addresses. Returns 0 and leaves `key` alone if there is none: always so
+/// for video memory, where ge-gxm itself writes.
+#[allow(dead_code)] // Until ge-gxm takes it.
+unsafe extern "C" fn mem_same(user: *mut c_void, addr: u32, bytes: u32, key: *mut u64) -> i32 {
+    if user.is_null() || key.is_null() {
+        return 0;
+    }
+    let frame = &*(*user.cast::<FrameView>()).frame;
+    let phys = physical(addr);
+    if phys < RAM_START {
+        return 0;
+    }
+    let Some(words) = CONTENT_KEYS.get().of_range(&frame.snapshot, nativeres_ge_memory_version(), phys, bytes) else { return 0 };
+    key.cast::<[u64; 2]>().write(words);
+    1
+}
+
+/// How much of a drawn frame's memory was the same in the one drawn before:
+/// measured in the second of every `REPEATS_EVERY` frames, which it makes
+/// some 10 ms longer. For the log.
+struct RepeatsLog {
+    noted: Repeats,
+    /// Frames since the last measured one began.
+    frames: u32,
+}
+
+const REPEATS_EVERY: u32 = 64;
+static REPEATS: SingleThreaded<RepeatsLog> = SingleThreaded::new(RepeatsLog { noted: Repeats::new(), frames: 0 });
+/// Of the measured frames since the last report: their number, `Repeated`'s
+/// KB, and the time it took.
+static REPEATED: [AtomicU32; 7] = [const { AtomicU32::new(0) }; 7];
+
+fn measure_repeats(frame: &CapturedFrame) {
+    // Safe: on ge-gxm's worker thread only.
+    let log = unsafe { REPEATS.get() };
+    match log.frames {
+        0 => log.noted.note(&frame.snapshot),
+        1 => {
+            let started = sys::now_us();
+            let found = log.noted.compare(&frame.snapshot);
+            let took = sys::now_us().wrapping_sub(started) as u32;
+            let all = [1, found.textures[0], found.textures[1], found.others[0], found.others[1], log.noted.compare_blocks(&frame.snapshot), took];
+            for (sum, more) in REPEATED.iter().zip(all) {
+                sum.fetch_add(more, Ordering::Relaxed);
+            }
+        }
+        _ => {}
+    }
+    log.frames = (log.frames + 1) % REPEATS_EVERY;
 }
 
 /// Reads PSP RAM the capture doesn't hold all of: the pages it holds from
@@ -1093,6 +1157,8 @@ unsafe fn worker_submit(
         &mut fence,
     );
     SUBMIT_TIMES.note(sys::now_us().wrapping_sub(started));
+    measure_repeats(frame);
+    CONTENT_KEYS.get().start_frame();
     let mut work: GeWork = [0; GE_WORK];
     ge_gxm_work(rt.backend, &mut work);
     QUICK_ERROR.store(ge_gxm_quick_error(rt.backend) as u32, Ordering::Relaxed);
@@ -1308,6 +1374,7 @@ fn wait_for_new_frame(limit_us: u32) {
 #[inline(never)]
 pub(crate) fn render() -> bool {
     SUBMITS.asked.fetch_add(1, Ordering::Relaxed);
+    RENDERER_PACE.ask(sys::now_us() as u32);
     let rt = unsafe { RUNTIME.get() };
     let done_fence = if !rt.backend.is_null() { unsafe { ge_gxm_fence_done(rt.backend) } } else { 0 };
     if options::renderer_enabled() == 0 {
@@ -1384,6 +1451,14 @@ pub(crate) fn render() -> bool {
         done_fence = unsafe { ge_gxm_fence_done(rt.backend) };
     }
 
+    // The one drawn last again, if the one that waits is too old by now.
+    if FRAME_BUFFER.has_new() && RENDERER_PACE.should_wait(sys::now_us() as u32) {
+        let is_shown = rt.last_disposition == FrameDisposition::Render && rt.presenter.repeat_or_fallback(done_fence);
+        if is_shown && targets::hold_ge_shown() {
+            LEFT_WAITING.fetch_add(1, Ordering::Relaxed);
+            return true;
+        }
+    }
     let Some((slot, is_new)) = FRAME_BUFFER.take(consumer) else {
         return false;
     };
@@ -1422,6 +1497,7 @@ pub(crate) fn render() -> bool {
         return false;
     }
 
+    RENDERER_PACE.take(sys::now_us() as u32);
     let present_slot = match rt.presenter.acquire_for_submit(frame.frame_number, done_fence) {
         Some(Acquire::Slot(s)) => s,
         Some(Acquire::WaitFence(fence)) => {
@@ -1592,6 +1668,37 @@ unsafe fn publish_vram_requests(vram: &mut VramRequests, mid_frame: bool) -> boo
     true
 }
 
+/// What the capture copied and waited for since the last report, for the log:
+/// copies of pages by the CPU and by DMA, copies of lines, and the KB of each
+/// kind; then the time waited for video memory.
+static CAPTURE_COPIES: [AtomicU32; 3] = [const { AtomicU32::new(0) }; 3];
+static CAPTURE_COPIED: [AtomicU32; 3] = [const { AtomicU32::new(0) }; 3];
+static CAPTURE_VRAM_WAIT: AtomicU32 = AtomicU32::new(0);
+/// Of one frame in `TIMED_FRAMES` (asking the clock twice per copy costs time
+/// itself): how long the copies of each kind took.
+static CAPTURE_COPY_US: [AtomicU32; 3] = [const { AtomicU32::new(0) }; 3];
+const TIMED_FRAMES: u32 = 8;
+
+/// `psp_copy` for the capture, counted as `kind` and timed if `is_timed`.
+///
+/// # Safety
+/// As `psp_copy`.
+unsafe fn capture_copy(kind: usize, target: *mut u8, source: *const u8, bytes: u32, is_timed: bool) {
+    let started = if is_timed { sys::now_us() } else { 0 };
+    platform::psp_copy(target, source, bytes);
+    if is_timed {
+        CAPTURE_COPY_US[kind].fetch_add(sys::now_us().wrapping_sub(started) as u32, Ordering::Relaxed);
+    }
+    note_capture_copy(kind, bytes);
+}
+
+fn note_capture_copy(kind: usize, bytes: u32) {
+    // Only the capture thread writes them, so no read-modify-write is needed.
+    for (sum, more) in [(&CAPTURE_COPIES[kind], 1), (&CAPTURE_COPIED[kind], bytes)] {
+        sum.store(sum.load(Ordering::Relaxed).wrapping_add(more), Ordering::Relaxed);
+    }
+}
+
 struct LiveSource<'a> {
     vram: &'a mut VramRequests,
     ring: &'a SharedRing,
@@ -1600,6 +1707,8 @@ struct LiveSource<'a> {
     timeouts: u32,
     sync_wanted: bool,
     first_wait_us: u64,
+    /// Whether this frame's copies are timed.
+    is_timed: bool,
 }
 
 impl LiveSource<'_> {
@@ -1625,6 +1734,7 @@ impl LiveSource<'_> {
                 }
                 unsafe { sys::sceKernelDelayThread(50) };
             }
+            CAPTURE_VRAM_WAIT.fetch_add(sys::now_us().wrapping_sub(start) as u32, Ordering::Relaxed);
         }
         self.vram.block_ready(page_addr)
     }
@@ -1643,7 +1753,7 @@ impl HarvestSource for LiveSource<'_> {
         if src.is_null() {
             return 0;
         }
-        unsafe { platform::psp_copy(out.as_mut_ptr().cast(), src, bytes) };
+        unsafe { capture_copy((bytes >= platform::DMA_BYTES) as usize, out.as_mut_ptr().cast(), src, bytes, self.is_timed) };
         ready
     }
 
@@ -1657,7 +1767,7 @@ impl HarvestSource for LiveSource<'_> {
         if src.is_null() {
             return false;
         }
-        unsafe { platform::psp_copy(out.as_mut_ptr(), src, out.len() as u32) };
+        unsafe { capture_copy(2, out.as_mut_ptr(), src, out.len() as u32, self.is_timed) };
         true
     }
 
@@ -1721,8 +1831,17 @@ unsafe extern "C" fn capture_thread(_args: u32, _argp: *mut c_void) -> i32 {
     let mut dropped_this_frame = 0u32;
     let mut tally = FallbackTally::new();
     let mut frame_cpu_us = 0u64;
+    let mut game_pace = GamePace::new();
+    // Since the last report: sync waits that gave up with whole frames behind,
+    // and their events left out; the longest event, its type, its place.
+    let mut catch_ups = [0u32; 2];
+    let mut longest_event = (0u64, 0u32, 0u32);
     let mut most_pages = 0usize;
     let mut run_before = 0;
+    // Since the last report: frames whose copies were timed, their events and
+    // time in all; and the time this thread had run by then.
+    let (mut timed_frames, mut timed_events, mut timed_us) = (0u32, 0u32, 0u64);
+    let mut run_at_report = crate::threads::run_us();
     let mut memory_changes = [0u32; 3];
     let (mut target_logs, mut target_wait) = (0u32, 0u32);
     let mut last_run_us = crate::threads::run_us();
@@ -1795,6 +1914,7 @@ unsafe extern "C" fn capture_thread(_args: u32, _argp: *mut c_void) -> i32 {
             let t0 = sys::now_us();
             let slot_ptr = FRAME_SLOTS.load(Ordering::Acquire).add(producer.building());
             let frame = &mut *slot_ptr;
+            let is_timed = capture.frames_completed() % TIMED_FRAMES == 0 && !capture.follows_only();
             let mut source = LiveSource {
                 vram,
                 ring: &ring,
@@ -1802,18 +1922,42 @@ unsafe extern "C" fn capture_thread(_args: u32, _argp: *mut c_void) -> i32 {
                 timeouts: timeouts_at_start,
                 sync_wanted,
                 first_wait_us: 0,
+                is_timed,
             };
+            timed_events += is_timed as u32;
             let completed = capture.handle_ring_event(event.event_type, event.args, frame, &mut source);
             ring.set_handled(reader.consumed());
-            frame_cpu_us = frame_cpu_us.saturating_add(sys::now_us().wrapping_sub(t0));
+            let took = sys::now_us().wrapping_sub(t0);
+            frame_cpu_us = frame_cpu_us.saturating_add(took);
+            if took > longest_event.0 {
+                longest_event = (took, event.event_type, frame.frame_number);
+            }
             if !completed {
                 continue;
             }
             if ring.sync_timeouts() != timeouts_at_start {
                 frame.reject(Reason::SyncTimeout);
                 capture.note_sync_timeout();
+                // The game went on: catch up, so that it waits again.
+                let skipped = reader.skip_finished_frames(&ring);
+                if skipped != 0 {
+                    capture.note_dropped_events(skipped);
+                    ring.set_handled(reader.consumed());
+                    catch_ups[0] += 1;
+                    catch_ups[1] += skipped;
+                }
             }
-            CAPTURE_TIMES.note(frame_cpu_us);
+            let followed = capture.follows_only();
+            capture.follow_only(game_pace.frame_done(sys::now_us() as u32, &RENDERER_PACE, reader.newer_frame_waiting(&ring)));
+            if followed {
+                FOLLOWED_TIMES.note(frame_cpu_us);
+            } else {
+                CAPTURE_TIMES.note(frame_cpu_us);
+            }
+            if is_timed {
+                timed_frames += 1;
+                timed_us += frame_cpu_us;
+            }
             most_pages = most_pages.max(frame.snapshot.page_count());
             let (versions, overwritten) = frame.snapshot.versions();
             if versions | overwritten != 0 {
@@ -1838,11 +1982,40 @@ unsafe extern "C" fn capture_thread(_args: u32, _argp: *mut c_void) -> i32 {
                 ));
                 let (submits, submit_us, submit_most) = SUBMIT_TIMES.take();
                 let (waits, wait_us, wait_most) = GPU_WAITS.take();
-                let (_, capture_us, capture_most) = CAPTURE_TIMES.take();
+                let (captures, capture_us, capture_most) = CAPTURE_TIMES.take();
                 user_log::report(format_args!(
                     "OK: ge-gxm times since the last report, average/longest us: submit {}/{} ({}), GPU wait {}/{} ({}), capture {}/{}, most pages {}",
                     submit_us, submit_most, submits, wait_us, wait_most, waits, capture_us, capture_most, most_pages
                 ));
+                let frames = captures.max(1);
+                let [cpu, dma, lines] = CAPTURE_COPIES.each_ref().map(|sum| sum.swap(0, Ordering::Relaxed) / frames);
+                let [cpu_kb, dma_kb, lines_kb] = CAPTURE_COPIED.each_ref().map(|sum| sum.swap(0, Ordering::Relaxed) / 1024 / frames);
+                user_log::report(format_args!(
+                    "OK: ge-gxm capture per frame: {} copies of pages by the CPU ({} KB), {} by DMA ({} KB), {} of lines ({} KB), {} us waiting for video memory",
+                    cpu, cpu_kb, dma, dma_kb, lines, lines_kb, CAPTURE_VRAM_WAIT.swap(0, Ordering::Relaxed) / frames
+                ));
+                // What isn't copying, nor another thread's turn, is the walk.
+                let timed = timed_frames.max(1);
+                let [cpu_us, dma_us, lines_us] = CAPTURE_COPY_US.each_ref().map(|sum| sum.swap(0, Ordering::Relaxed) / timed);
+                let (followed, followed_us, followed_most) = FOLLOWED_TIMES.take();
+                if followed != 0 {
+                    user_log::report(format_args!(
+                        "OK: ge-gxm {} of {} frames were not copied, the renderer was still busy or the game ahead: {} us each, {} the longest; {} display passes waited for a newer frame",
+                        followed, followed + captures, followed_us, followed_most, LEFT_WAITING.swap(0, Ordering::Relaxed)
+                    ));
+                }
+                let run = crate::threads::run_us();
+                user_log::report(format_args!(
+                    "OK: ge-gxm capture of one frame in {}: {} us for {} events; {} us copying by the CPU, {} us by DMA, {} us lines; its thread ran {} us per frame of the game",
+                    TIMED_FRAMES, timed_us / timed as u64, timed_events / timed, cpu_us, dma_us, lines_us,
+                    run.wrapping_sub(core::mem::replace(&mut run_at_report, run)) / (captures + followed).max(1) as u64
+                ));
+                (timed_frames, timed_events, timed_us) = (0, 0, 0);
+                user_log::report(format_args!(
+                    "OK: ge-gxm capture caught up {} times, {} events left out; its longest event took {} us (type {}, frame #{})",
+                    catch_ups[0], catch_ups[1], longest_event.0, longest_event.1, longest_event.2
+                ));
+                (catch_ups, longest_event) = ([0; 2], (0, 0, 0));
                 let live = LIVE_READS.count.swap(0, Ordering::Relaxed);
                 if live != 0 {
                     user_log::report(format_args!(
@@ -1867,6 +2040,14 @@ unsafe extern "C" fn capture_thread(_args: u32, _argp: *mut c_void) -> i32 {
                     "OK: ge-gxm submit per frame: {} us in the backend's draws, waits included; its thread ran {} us",
                     work[14], ran / submits.max(1)
                 ));
+                let [measured, repeated @ ..] = REPEATED.each_ref().map(|sum| sum.swap(0, Ordering::Relaxed));
+                if measured != 0 {
+                    let [textures, same_textures, others, same_others, by_blocks, took] = repeated.map(|sum| sum / measured);
+                    user_log::report(format_args!(
+                        "OK: ge-gxm memory as in the frame drawn before, in {} looked at: {} of {} KB textures; {} of {} KB lists and vertices, {} KB by 256 bytes; {} us to hash the pages",
+                        measured, same_textures, textures, same_others, others, by_blocks, took
+                    ));
+                }
                 let quick_error = QUICK_ERROR.load(Ordering::Relaxed);
                 if quick_error != 0 {
                     user_log::report(format_args!(
@@ -1934,11 +2115,15 @@ unsafe extern "C" fn capture_thread(_args: u32, _argp: *mut c_void) -> i32 {
                     ],
                 );
             }
+            // One left to Sony's picture has to be told, copied or not.
+            let is_drawable = !followed || frame.rejected != 0;
             #[cfg(feature = "ge-oracle")]
-            record_frame(frame);
+            if is_drawable {
+                record_frame(frame);
+            }
             publish_vram_requests(vram, false);
             let completed_frame_num = frame.frame_number;
-            let next_slot = FRAME_BUFFER.publish(producer, now as u32);
+            let next_slot = if is_drawable { FRAME_BUFFER.publish(producer, now as u32) } else { producer.building() };
             (*FRAME_SLOTS.load(Ordering::Acquire).add(next_slot)).clear();
             if completed_frame_num % 30 == 0 {
                 log::flush();
