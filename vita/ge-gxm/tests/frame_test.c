@@ -238,6 +238,17 @@ int main(void) {
     assert(nativeres_ge_failure()->at == NATIVERES_GE_AT_SHOW && shows == 1);
     assert(!surface && !fence && ends == 1 && async_ends == 0 && presents == 0 && resets == 1 && forgets == 1);
 
+    /* A screen that is switched off, or lies in main memory: the frame counts */
+    static const uint32_t screens[3][3] = {{0x04000000, 0, 3}, {0, 512, 3}, {0x08800000, 512, 3}};
+    for (unsigned i = 0; i < 3; ++i) {
+        reset_counters();
+        expected_pcs[0] = direct.pc;
+        assert(nativeres_ge_submit_present(&backend, &ge, &direct, 1, 0, 0, screens[i][0], screens[i][1], screens[i][2],
+            read_guest, write_guest, (void *)pcs, &surface, &w, &h, &s, &fence) == NATIVERES_GE_NOT_SHOWN);
+        assert(nativeres_ge_failure()->at == NATIVERES_GE_AT_NOTHING);
+        assert(!surface && !fence && !shows && async_ends == 1 && !ends && !presents && !resets && !forgets);
+    }
+
     /* The state put aside between two lists and back after them */
     reset_counters();
     expected_pcs[0] = 0x08800400;

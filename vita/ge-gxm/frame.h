@@ -59,10 +59,15 @@ int nativeres_ge_submit(GeGxm *backend, Ge *ge, const NativeresGeStep *steps, ui
     int reset_first, uint32_t sync_pc, GeRead read, GeWrite write, void *memory,
     const uint32_t **pixels, uint32_t *pitch);
 
+/* The frame is drawn, and what the next ones build on is right, but the screen
+ * it was for is none: switched off, or not in video memory. */
+enum { NATIVERES_GE_NOT_SHOWN = 1 };
+
 /* Submits one sealed frame for direct GPU presentation with nonblocking
  * fragment notification (no readback pass, no TransferCopy, no CPU wait).
  *
- * On return 0, `*surface` points to the GPU-mapped linear A8B8G8R8 surface
+ * Returns 0, NATIVERES_GE_NOT_SHOWN, or the error of a frame that was given
+ * up. On return 0, `*surface` points to the GPU-mapped linear A8B8G8R8 surface
  * backing `display_address`, which holds what the PSP's screen would show
  * (`display_stride` and `display_format` as in sceDisplaySetFrameBuf), with dimensions
  * `*width` x `*height` and row pitch `*stride` (pixels), and `*fence_out`

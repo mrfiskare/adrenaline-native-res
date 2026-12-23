@@ -96,6 +96,10 @@ struct GeFailure {
     stage: u32,
 }
 
+/// `NATIVERES_GE_NOT_SHOWN` (frame.h): drawn, but no screen shows it.
+const NOT_SHOWN: i32 = 1;
+static NOT_SHOWN_FRAMES: AtomicU32 = AtomicU32::new(0);
+
 /// The GE's REGION2: the last column and row drawn in.
 const REGION_2: u8 = 0x16;
 
@@ -1265,6 +1269,16 @@ unsafe fn worker_submit(
     for (sum, value) in WORK.iter().zip(work) {
         sum.fetch_add(value, Ordering::Relaxed);
     }
+    if rc == NOT_SHOWN {
+        // Once in a while a game shows nothing: worth a line, no more.
+        if NOT_SHOWN_FRAMES.fetch_add(1, Ordering::Relaxed) < 5 {
+            user_log::line(format_args!(
+                "note: ge-gxm frame #{} is for no screen: {:08x}, {} pixels a row, format {}",
+                frame.frame_number, display_address, frame.display_stride, frame.display_format
+            ));
+        }
+        return WorkResponse { ready: true, rc, surface: null(), width: 0, height: 0, pitch: 0, fence };
+    }
     if rc != 0 {
         let failure = &*nativeres_ge_failure();
         SUBMITS.last_rc.store(rc as u32, Ordering::Relaxed);
@@ -1663,6 +1677,18 @@ pub(crate) fn render() -> bool {
         targets::clear_ge_shown();
         return false;
     };
+    if resp.rc == NOT_SHOWN {
+        // Its lists ran, so the next frame goes on from here.
+        SUBMITS.not_shown.fetch_add(1, Ordering::Relaxed);
+        rt.presenter.abort_submit(present_slot, done_fence);
+        rt.last_rendered = frame.frame_number;
+        rt.session_needs_reset = false;
+        rt.last_failed = false;
+        rt.needs_resync = false;
+        rt.last_disposition = FrameDisposition::Fallback;
+        targets::clear_ge_shown();
+        return false;
+    }
     if resp.rc != 0 {
         SUBMITS.failed.fetch_add(1, Ordering::Relaxed);
         rt.presenter.abort_submit(present_slot, done_fence);

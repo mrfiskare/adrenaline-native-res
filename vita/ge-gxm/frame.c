@@ -152,7 +152,9 @@ int nativeres_ge_submit_present(GeGxm *backend, Ge *ge, const NativeresGeStep *s
     if (!backend || !ge || !steps || !count || count > MAX_SUBMIT_STEPS || !read || !write) return -1;
     int rc = run_steps(backend, ge, steps, count, reset_first, sync_pc, read, write, memory);
     uint32_t fence = 0;
-    if (!rc) {
+    /* What ge_show takes. */
+    int shown = (display_address & 0x3f800000u) == 0x04000000u && display_stride - 1u < 1024u && display_format <= 3;
+    if (!rc && shown) {
         failure.at = NATIVERES_GE_AT_SHOW;
         rc = ge_gxm_show(backend, ge, display_address, display_stride, display_format, read, write, memory);
     }
@@ -161,6 +163,10 @@ int nativeres_ge_submit_present(GeGxm *backend, Ge *ge, const NativeresGeStep *s
         rc = ge_gxm_end_async(backend, &fence);
     } else {
         (void)ge_gxm_end(backend);
+    }
+    if (!rc && !shown) {
+        failure.at = NATIVERES_GE_AT_NOTHING;
+        return NATIVERES_GE_NOT_SHOWN;
     }
     if (!rc) {
         failure.at = NATIVERES_GE_AT_SURFACE;
