@@ -2005,6 +2005,8 @@ pub(crate) fn start_capture() {
 /// Freed blocks for the next request: ge-gxm asks for one each time it brings
 /// a part of a buffer in from memory, and a kernel block takes long to make.
 static HEAP_FREE: [AtomicPtr<i32>; 3] = [const { AtomicPtr::new(null_mut()) }; 3];
+/// Whether the log has said that there was no memory: once is enough.
+static HEAP_FULL: AtomicBool = AtomicBool::new(false);
 
 #[no_mangle]
 extern "C" fn nativeres_ge_malloc(size: usize) -> *mut c_void {
@@ -2026,8 +2028,27 @@ extern "C" fn nativeres_ge_malloc(size: usize) -> *mut c_void {
         }
     }
     unsafe {
-        let id = sys::alloc_block(b"NativeResGeHeap\0".as_ptr(), sys::SCE_KERNEL_MEMBLOCK_TYPE_USER_RW, bytes as u32, null_mut());
+        let make = || sys::alloc_block(b"NativeResGeHeap\0".as_ptr(), sys::SCE_KERNEL_MEMBLOCK_TYPE_USER_RW, bytes as u32, null_mut());
+        let mut id = make();
         if id < 0 {
+            // The blocks kept for later are room for this one.
+            for slot in &HEAP_FREE {
+                let base = slot.swap(null_mut(), Ordering::Acquire);
+                if !base.is_null() {
+                    sys::free_block(base.read());
+                }
+            }
+            id = make();
+        }
+        if id < 0 {
+            if !HEAP_FULL.swap(true, Ordering::Relaxed) {
+                user_log::line(format_args!(
+                    "WARNING: ge-gxm got no memory: asked={}K free_user={}K ({:08x})",
+                    bytes / 1024,
+                    free_memory_info().0.max(0) / 1024,
+                    id
+                ));
+            }
             return null_mut();
         }
         let mut base: *mut c_void = null_mut();
