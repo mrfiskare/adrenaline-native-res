@@ -153,6 +153,7 @@ extern "C" {
     /// vertices are the GPU's work (ge.h). Not exact.
     fn ge_quick(ge: *mut c_void, quick: i32);
     fn ge_gxm_set_quick(backend: *mut c_void, quick: i32);
+    fn ge_gxm_set_ahead(backend: *mut c_void, scenes: u32);
     fn ge_gxm_quick_error(backend: *const c_void) -> i32;
     fn ge_gxm_create(
         out: *mut *mut c_void,
@@ -738,6 +739,8 @@ unsafe fn ensure_runtime(rt: &mut GeRuntime, patcher: *mut gxm::ShaderPatcher, s
     // repeat each PSP pixel twice inside a surface.
     ge_quick(ge, 1 | 2);
     ge_gxm_set_quick(backend, 1);
+    // The CPU prepares later scenes while the GPU still draws up to this many.
+    ge_gxm_set_ahead(backend, 3);
     rt.ge = ge;
     rt.backend = backend;
     rt.notify_slot = notify;
