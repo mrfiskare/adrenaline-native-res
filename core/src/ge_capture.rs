@@ -9,6 +9,7 @@
 //! thread can feed it synchronously to `ge-gxm` via `nativeres_ge_submit` even after
 //! the game has moved on to its next frame.
 
+use crate::call_memo::CallMemo;
 use crate::command::{op, Command};
 use crate::display_list::{walk, CommandVisitor, DisplayList, PlainActions, WalkResult};
 use crate::ge_context::{ContextTable, CONTEXT_SLOTS};
@@ -18,7 +19,7 @@ use crate::event_ring::{
 };
 use crate::fallback_reasons::Reason;
 use crate::frame::TextureDescriptor;
-use crate::ge_state::GeState;
+use crate::ge_state::{clut_address, GeState};
 use crate::ge_writes::{GeWrites, Overlaid};
 use crate::memory::{physical, PspMemory, RAM_END, RAM_START, VRAM_END, VRAM_START};
 use crate::texture;
@@ -2156,6 +2157,9 @@ struct SyncVisitor<'a> {
     held_state: Option<u32>,
     /// Hold nothing for draws (`GeCapture::follow_only`).
     follows_only: bool,
+    calls: &'a mut CallMemo,
+    /// Where the walk stops, physical (0: nowhere).
+    stall: u32,
 }
 
 impl SyncVisitor<'_> {
@@ -2203,12 +2207,11 @@ impl SyncVisitor<'_> {
         }
     }
 
-    fn harvest_clut<M: PspMemory>(&mut self, ge: &GeState, data: u32, memory: &mut M) {
+    fn harvest_clut<M: PspMemory>(&mut self, addr: u32, data: u32, memory: &mut M) {
         let blocks = if data & 127 == 64 { 64 } else { data & 63 };
         if blocks == 0 {
             return;
         }
-        let addr = ge.clut_address();
         let words = (blocks * 8) as usize;
         if words <= self.clut_words.len() && memory.read_words(addr, &mut self.clut_words[..words]).is_some() {
             *self.clut_blocks = blocks;
@@ -2273,6 +2276,24 @@ impl CommandVisitor for SyncVisitor<'_> {
         true
     }
 
+    /// A list called again draws from memory that is held since its first call.
+    fn enter_list<M: PspMemory>(&mut self, target: u32, ge: &mut GeState, memory: &mut M) -> bool {
+        let Some(repeated) = self.calls.enter(target, self.stall, ge, memory) else { return false };
+        *self.draw_count += repeated.draws;
+        if let Some([address, upper, data]) = repeated.palette {
+            self.harvest_clut(clut_address(address, upper), data, memory);
+        }
+        if repeated.flushes {
+            self.held_state = None;
+            memory.flush_textures();
+        }
+        true
+    }
+
+    fn list_returned(&mut self, pc: u32, ge: &mut GeState) {
+        self.calls.returned(physical(pc), ge);
+    }
+
     /// PRIMs in a row share texture and target, and their vertices or indices
     /// follow each other: held at once, as long as nothing is odd about them.
     fn visit_prims<M: PspMemory>(&mut self, prims: &[Command], ge: &GeState, memory: &mut M) {
@@ -2313,9 +2334,10 @@ impl CommandVisitor for SyncVisitor<'_> {
                     touch_lines(memory, ge.vertex_address, bytes.min(1024 * 1024));
                 }
             }
-            op::CLUT_LOAD => self.harvest_clut(ge, command.data(), memory),
+            op::CLUT_LOAD => self.harvest_clut(ge.clut_address(), command.data(), memory),
             op::TRANSFER_START => {
                 self.held_state = None;
+                self.calls.clear();
                 self.harvest_transfer(ge, command.data(), memory);
             }
             TEXTURE_FLUSH => {
@@ -2362,6 +2384,8 @@ pub struct GeCapture {
     ge: GeState,
     clut_blocks: u32,
     clut_words: [u32; MAX_SYNC_CLUT_WORDS],
+    /// Of one `walk_front`: memory may be another at the next.
+    calls: CallMemo,
     pre_frame_state: GeState,
     pre_frame_clut_blocks: u32,
     pre_frame_clut_words: [u32; MAX_SYNC_CLUT_WORDS],
@@ -2433,6 +2457,7 @@ impl GeCapture {
             ge: GeState::new(),
             clut_blocks: 0,
             clut_words: [0; MAX_SYNC_CLUT_WORDS],
+            calls: CallMemo::new(),
             pre_frame_state: GeState::new(),
             pre_frame_clut_blocks: 0,
             pre_frame_clut_words: [0; MAX_SYNC_CLUT_WORDS],
@@ -2870,6 +2895,7 @@ impl GeCapture {
     }
 
     fn walk_front<S: HarvestSource>(&mut self, frame: &mut SealedFrame, source: &mut S) {
+        self.calls.clear();
         while self.queue_len > 0 {
             let context = self.queue[0].context;
             let mut memory = HarvestMemory {
@@ -2896,6 +2922,8 @@ impl GeCapture {
                 actions: self.actions,
                 held_state: None,
                 follows_only: self.follows_only,
+                calls: &mut self.calls,
+                stall: self.queue[0].stall.map_or(0, normalize_phys),
             };
             if visitor.actions.is_none() {
                 self.actions = Some(PlainActions::for_visitor(&visitor));
@@ -2947,6 +2975,11 @@ impl GeCapture {
                 }
             }
         }
+    }
+
+    /// `CallMemo::take_counts`.
+    pub fn take_called_lists(&mut self) -> [u32; 3] {
+        self.calls.take_counts()
     }
 
     /// The buffer this frame drew whole and the game shows next, for a game

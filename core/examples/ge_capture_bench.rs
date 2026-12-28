@@ -329,6 +329,42 @@ fn models(frame: u32) -> Vec<u32> {
     list.end()
 }
 
+/// The models `race` calls, a kilobyte apart: 90 lists of some 190 words.
+const MODELS: u32 = 0x088C_0000;
+
+/// As Need for Speed's track: 340 calls of 90 lists, a matrix before each.
+fn race(frame: u32) -> Vec<u32> {
+    let mut list = List::start();
+    for call in 0..340 {
+        list.object(call + frame);
+        list.put(op::BASE, MODELS >> 8 & 0x0F_0000);
+        list.put(op::CALL, MODELS + call * 7 % 90 * 1024);
+    }
+    list.end()
+}
+
+fn write_models(memory: &mut Memory) {
+    for model in 0..90 {
+        let mut list = List(Vec::new());
+        for part in 0..5 {
+            list.put(op::VERTEX_TYPE, FULL_VERTEX);
+            list.texture(TEXTURES + (model + part) % 40 * 0x8000, 7, 5);
+            list.palette(PALETTES + (model + part) % 40 * 1024, 32);
+            for opcode in 0x54..0x5C {
+                list.put(opcode, model + part);
+            }
+            for opcode in [0x21, 0x22, 0x23, 0xC6, 0xC7, 0xC9, 0xDB, 0xDE, 0xDF, 0xE0, 0xE1, 0xE7] {
+                list.put(opcode, part & 1);
+            }
+            list.vertices(VERTICES + (model * 5 + part) * 40 * FULL_BYTES);
+            list.prim(20);
+            list.prim(20);
+        }
+        list.put(op::RET, 0);
+        memory.write(MODELS + model * 1024, &list.0);
+    }
+}
+
 /// The lists `models` uploads: a matrix each.
 fn write_uploads(memory: &mut Memory) {
     for upload in 0..134u32 {
@@ -339,7 +375,7 @@ fn write_uploads(memory: &mut Memory) {
     }
 }
 
-const SCENES: &[Scene] = &[("models", models, 1), ("heavy", heavy, 1), ("stalls", heavy, 40), ("strips", strips, 1), ("title", title, 1), ("text", title, 91), ("reuse", reuse, 91), ("level", level, 1)];
+const SCENES: &[Scene] = &[("models", models, 1), ("heavy", heavy, 1), ("stalls", heavy, 40), ("strips", strips, 1), ("title", title, 1), ("text", title, 91), ("reuse", reuse, 91), ("level", level, 1), ("race", race, 1)];
 
 /// Indices below 300 for `level`.
 fn write_indices(memory: &mut Memory) {
@@ -413,6 +449,7 @@ fn bench(scene: &Scene, frames: u32, only_time: bool) {
     let mut memory = Memory::new(!only_time);
     write_indices(&mut memory);
     write_uploads(&mut memory);
+    write_models(&mut memory);
     let mut capture = Capture::new();
     let mut times = Vec::new();
     let (mut pages, mut commands) = (0, 0);
@@ -460,6 +497,39 @@ fn bench(scene: &Scene, frames: u32, only_time: bool) {
     );
 }
 
+/// A list for `fuzz` to call: mostly one that `call_memo` takes.
+fn callable(random: &mut Random, model: u32) -> Vec<u32> {
+    let mut list = List(Vec::new());
+    for _ in 0..random.below(12) {
+        let at = VERTICES + random.below(8192) * 4;
+        match random.below(24) {
+            0..=2 => list.put(op::VERTEX_TYPE, random.next() as u32 & 0x9F_FFFF),
+            3..=5 => list.vertices(at),
+            6 | 7 => list.indices(at),
+            8 | 9 => list.texture(at & !15, random.below(9), random.below(11)),
+            10 | 11 => list.palette(at & !15, random.below(65)),
+            12 => list.put(op::CLUT_LOAD, random.below(65)),
+            13 => list.put([op::CLUT_ADDRESS, op::TEXTURE_ADDRESS_0, op::TEXTURE_ADDRESS_0 + 1][random.below(3) as usize], at & 0xFF_FFF0),
+            14 => list.target(random.below(4) * 0x4_4000),
+            15 => list.put(op::BOUNDING_BOX, 8),
+            16 => list.put(op::BEZIER, 4 << 8 | 4),
+            17 => list.put([op::TEXTURE_MODE, op::TEXTURE_FORMAT, op::TEXTURE_MAP_ENABLE, op::BASE][random.below(4) as usize], random.below(3)),
+            18 if random.below(6) == 0 => list.object(random.below(100)),
+            19 if random.below(6) == 0 && model > 0 => {
+                list.put(op::BASE, MODELS >> 8 & 0x0F_0000);
+                list.put(op::CALL, MODELS + random.below(model) * 1024);
+            }
+            _ => {
+                for _ in 0..1 + random.below(3) {
+                    list.prim(random.below(60));
+                }
+            }
+        }
+    }
+    list.put(op::RET, 0);
+    list.0
+}
+
 /// Random lists over little memory, sent in random parts while the game
 /// writes on: uploads that are drawn from, buffers past the end of VRAM,
 /// for every fourth seed addresses that aren't memory, vertex types of every kind. Returns the
@@ -484,8 +554,24 @@ fn fuzz(seed: u64, memory: &mut Memory) -> (String, u32) {
         // The digest's walk doesn't know where the last frame's draws ended.
         list.vertices(VERTICES);
         list.indices(VERTICES);
+        // Lists to call, some written again now and then.
+        let calls = seed % 3 != 0;
+        for model in 0..if calls { 8 } else { 0 } {
+            if number == 0 || random.below(3) == 0 {
+                memory.write(MODELS + model * 1024, &callable(&mut random, model));
+            }
+        }
         for _ in 0..random.below(120) {
-            match random.below(10) {
+            match random.below(if calls { 14 } else { 10 }) {
+                10.. => {
+                    list.put(op::BASE, MODELS >> 8 & 0x0F_0000);
+                    list.put(op::CALL, MODELS + random.below(8) * 1024);
+                    // Now and then something the lists draw with is changed.
+                    if random.below(3) == 0 {
+                        let opcodes = [op::VERTEX_TYPE, op::TEXTURE_SIZE_0, op::CLUT_ADDRESS, op::TEXTURE_MAP_ENABLE];
+                        list.put(opcodes[random.below(4) as usize], random.below(1 << 11));
+                    }
+                }
                 0 => list.put(op::VERTEX_TYPE, random.next() as u32 & 0x9F_FFFF),
                 1 | 2 => {
                     let at = place(&mut random);
@@ -538,6 +624,10 @@ fn fuzz(seed: u64, memory: &mut Memory) -> (String, u32) {
                 }
                 let to = (from + 1 + random.below(words.len() as u32) as usize).min(words.len());
                 memory.write(pc + 4 * from as u32, &words[from..to]);
+                if calls && random.below(4) == 0 {
+                    let model = random.below(8);
+                    memory.write(MODELS + model * 1024, &callable(&mut random, model));
+                }
                 for _ in 0..random.below(4) {
                     let at = VERTICES + random.below(8192) * 4;
                     memory.write(at, &[random.next() as u32; 16]);

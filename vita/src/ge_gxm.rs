@@ -1994,6 +1994,11 @@ unsafe extern "C" fn capture_thread(_args: u32, _argp: *mut c_void) -> i32 {
                     "OK: ge-gxm capture per frame: {} copies of pages by the CPU ({} KB), {} by DMA ({} KB), {} of lines ({} KB), {} us waiting for video memory",
                     cpu, cpu_kb, dma, dma_kb, lines, lines_kb, CAPTURE_VRAM_WAIT.swap(0, Ordering::Relaxed) / frames
                 ));
+                let [called, repeated, words] = capture.take_called_lists().map(|sum| sum / frames);
+                user_log::report(format_args!(
+                    "OK: ge-gxm lists called per frame: {}, of them {} as before in the frame ({} words not read again)",
+                    called, repeated, words
+                ));
                 // What isn't copying, nor another thread's turn, is the walk.
                 let timed = timed_frames.max(1);
                 let [cpu_us, dma_us, lines_us] = CAPTURE_COPY_US.each_ref().map(|sum| sum.swap(0, Ordering::Relaxed) / timed);
