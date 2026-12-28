@@ -101,8 +101,10 @@ impl RendererPace {
 /// How long the game's frames take.
 pub struct GamePace {
     done_at: u32,
-    times: [u32; TIMES],
-    next: usize,
+    /// Of whole frames, and of those only followed: these can take far less,
+    /// since the game waits for the capture.
+    times: [[u32; TIMES]; 2],
+    next: [usize; 2],
     late: u32,
     /// The frame that is done next is only followed.
     follows: bool,
@@ -116,25 +118,29 @@ impl Default for GamePace {
 
 impl GamePace {
     pub const fn new() -> Self {
-        Self { done_at: 0, times: [u32::MAX; TIMES], next: 0, late: 0, follows: false }
+        Self { done_at: 0, times: [[u32::MAX; TIMES], [0; TIMES]], next: [0; 2], late: 0, follows: false }
     }
 
     /// A frame of the game is done at `now`. Whether the capture need only
     /// follow the one that begins, which `is_over` if the game has started a
     /// newer one.
     pub fn frame_done(&mut self, now: u32, renderer: &RendererPace, is_over: bool) -> bool {
-        self.times[self.next] = now.wrapping_sub(self.done_at);
+        let kind = self.follows as usize;
+        self.times[kind][self.next[kind]] = now.wrapping_sub(self.done_at);
         self.done_at = now;
-        self.next = (self.next + 1) % TIMES;
-        let longest = self.times.iter().copied().max().unwrap_or(u32::MAX);
+        self.next[kind] = (self.next[kind] + 1) % TIMES;
+        let [whole, followed] = self.times.map(|times| times.into_iter().max().unwrap_or(u32::MAX));
+        // Not known yet: as long as a whole one.
+        let followed = if self.times[1].contains(&0) { followed.max(whole) } else { followed };
+        let longest = whole.max(followed);
         self.late = if is_over && self.late < MOST_LATE { self.late + 1 } else { 0 };
         renderer.game_time.store(longest, Relaxed);
         if !self.follows {
             renderer.copied_at.store(now, Relaxed);
         }
         renderer.has_skipped.store(self.follows as u32, Relaxed);
-        // Half a frame to spare.
-        self.follows = self.late != 0 || longest.saturating_mul(2).saturating_add(longest / 2) <= renderer.busy_for(now);
+        // The one that begins, a whole one after it, and half a frame to spare.
+        self.follows = self.late != 0 || followed.saturating_add(whole).saturating_add(longest / 2) <= renderer.busy_for(now);
         self.follows
     }
 }
@@ -199,6 +205,35 @@ mod tests {
         assert!(ages.iter().all(|&age| age <= 2 * 33), "{ages:?}");
         // 20 slow ones, then about every other frame.
         assert!(ages.len() > 20 + (400 - 20 * 10) / 2 - 5, "{}", ages.len());
+    }
+
+    /// Whole frames of 60 ms, those followed of 30: the renderer still gets one
+    /// as new as before, and more of the game's frames are only followed.
+    #[test]
+    fn quick_frames_that_are_followed_leave_room_for_more_of_them() {
+        let (renderer, mut game) = (RendererPace::new(), GamePace::new());
+        let (mut now, mut done_at, mut waiting, mut follows) = (0u32, 0u32, None, false);
+        let (mut counts, mut ages) = ([0u32; 2], Vec::new());
+        for _ in 0..2000 {
+            now += if follows { 30_000 } else { 60_000 };
+            counts[follows as usize] += 1;
+            if done_at <= now {
+                renderer.ask(done_at);
+                // It takes what waits when it is done, or the next one.
+                let start = if waiting.is_some() { done_at } else { now };
+                if let Some(at) = waiting.take() {
+                    ages.push(start - at);
+                    renderer.take(start);
+                    done_at = start + 200_000;
+                }
+            }
+            if !follows {
+                waiting = Some(now);
+            }
+            follows = game.frame_done(now, &renderer, false);
+        }
+        assert!(counts[1] * 10 >= counts[0] * 8, "{counts:?}");
+        assert!(ages[8..].iter().all(|&age| age <= 90_000), "{ages:?}");
     }
 
     #[test]
