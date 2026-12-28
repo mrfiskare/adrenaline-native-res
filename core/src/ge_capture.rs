@@ -118,6 +118,8 @@ const MAX_AHEAD: usize = 128;
 /// Pages between two wanted ones that are copied along rather than ending the
 /// copy: they cost less than another copy's start.
 const MAX_GAP: usize = 4;
+/// Bytes between two draws' vertices that are held along with them.
+const MAX_VERTEX_GAP: u32 = 256;
 const LAST_EVENT: u8 = 0x7F;
 const IN_RUN: u8 = 0x80;
 /// Pages a frame may need more than the one two before it.
@@ -1962,8 +1964,11 @@ impl<S: HarvestSource> PspMemory for HarvestMemory<'_, S> {
         let Some(end) = start.checked_add(bytes) else { return };
         // Within one event it makes no difference when they are copied. A
         // range that runs out of memory stays apart from what can be read.
-        if start == self.waiting.1 && is_readable_phys(end.wrapping_sub(1)) {
-            self.waiting.1 = end;
+        // A small gap is held along: a model's strips that are out of sight
+        // are left out of the list, and looking again costs more.
+        let (from, to) = self.waiting;
+        if to != 0 && start >= from && start <= to.saturating_add(MAX_VERTEX_GAP) && is_readable_phys(end.wrapping_sub(1)) {
+            self.waiting.1 = to.max(end);
             return;
         }
         self.hold_waiting();
