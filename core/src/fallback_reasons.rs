@@ -85,6 +85,14 @@ impl Reason {
     }
 }
 
+/// Whether `SealedFrame::rejected` says that the game's picture isn't ge-gxm's
+/// to draw, and not only that this one frame couldn't be read.
+pub const fn is_for_sony(rejected: u32) -> bool {
+    let picture = Reason::ShownOutsideVram.bit() | Reason::NoDraws.bit() | Reason::ListWaiting.bit() | Reason::OtherTarget.bit() | Reason::ShownLate.bit();
+    // A frame read in part may lack its draws only for that.
+    rejected != 0 && rejected & !picture == 0
+}
+
 /// Completed frames after which a session's counts are reported: soon after
 /// the start, then every `REPORT_EVERY` (games reach their levels late, and
 /// what stops the renderer there shows only against the report before), up to
@@ -201,5 +209,14 @@ mod tests {
         tally.counts = [last; REASONS.len()];
         // 255 bytes, less the time stamp and "OK: ge-gxm capture ".
         assert!(tally.to_string().len() <= 255 - 24 - 19, "{}", tally.to_string().len());
+    }
+
+    #[test]
+    fn a_frame_read_badly_says_nothing_about_the_picture() {
+        let bits = |reasons: &[Reason]| reasons.iter().fold(0, |bits, reason| bits | reason.bit());
+        assert!(!is_for_sony(0));
+        assert!(is_for_sony(bits(&[Reason::NoDraws])) && is_for_sony(bits(&[Reason::OtherTarget])));
+        assert!(!is_for_sony(bits(&[Reason::EventsLost])) && !is_for_sony(bits(&[Reason::EventsLost, Reason::NoDraws])));
+        assert!(!is_for_sony(bits(&[Reason::StateUnknown])));
     }
 }

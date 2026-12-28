@@ -12,6 +12,11 @@
 //! may change the lists themselves. A list is only read for this when it is
 //! called a second time (`Scan`). Taken are lists that set registers, load a
 //! palette and draw, and nothing else: no calls, jumps, matrices or transfers.
+//!
+//! Remembering a list costs about as much as reading a short one. In God of
+//! War's level only 93 of 2,900 calls a frame repeat, with 1,600 words, and
+//! the game ran slower for it (Vita, 2026-12-28). So the memo looks at what it
+//! saves (`TRIAL_CALLS`) and pauses where that is little.
 
 use crate::command::{op, Command};
 use crate::ge_state::GeState;
@@ -27,6 +32,11 @@ const NONE: u8 = u8::MAX;
 const VALUES: usize = 8 * 1024;
 /// The longest list taken, in words.
 const MAX_WORDS: u32 = 4096;
+/// Calls after which it is decided whether to go on, the words each must have
+/// saved on average, and the calls left alone if not.
+const TRIAL_CALLS: u32 = 1024;
+const WORTH_WORDS: u32 = 16;
+const PAUSED_CALLS: u32 = 16 * TRIAL_CALLS;
 const TEXTURE_FLUSH: u8 = 0xCB;
 
 /// The registers that decide which memory a list's draws and palette loads
@@ -173,6 +183,9 @@ pub struct CallMemo {
     /// Since the last `take_counts`: lists called, those not walked again, and
     /// the words of these.
     counts: [u32; 3],
+    /// Calls of this trial and words saved in it; calls to leave alone still.
+    trial: (u32, u32),
+    paused: u32,
 }
 
 impl Default for CallMemo {
@@ -188,7 +201,7 @@ fn slot_of(address: u32) -> usize {
 
 impl CallMemo {
     pub const fn new() -> Self {
-        Self { count: 0, open: None, slots: [NONE; SLOTS], entries: [Entry::EMPTY; ENTRIES], values: [0; VALUES], used: 0, counts: [0; 3] }
+        Self { count: 0, open: None, slots: [NONE; SLOTS], entries: [Entry::EMPTY; ENTRIES], values: [0; VALUES], used: 0, counts: [0; 3], trial: (0, 0), paused: 0 }
     }
 
     /// Memory may have changed, or will be looked at anew.
@@ -212,6 +225,19 @@ impl CallMemo {
     /// Else it is to be walked. The walk stops at `stall` (0: nowhere).
     pub fn enter(&mut self, start: u32, stall: u32, ge: &mut GeState, memory: &mut impl PspMemory) -> Option<Repeated> {
         self.counts[0] = self.counts[0].wrapping_add(1);
+        if self.paused != 0 {
+            self.paused -= 1;
+            return None;
+        }
+        if self.trial.0 == TRIAL_CALLS {
+            let (calls, saved) = core::mem::take(&mut self.trial);
+            if saved < calls * WORTH_WORDS {
+                self.clear();
+                self.paused = PAUSED_CALLS;
+                return None;
+            }
+        }
+        self.trial.0 += 1;
         if let Some(open) = self.open.take() {
             // It calls a list itself, or its walk broke off.
             self.entries[open as usize].known = Known::Unfit;
@@ -297,6 +323,7 @@ impl CallMemo {
         let words = (entry.end - entry.start) / 4 + 1;
         self.counts[1] = self.counts[1].wrapping_add(1);
         self.counts[2] = self.counts[2].wrapping_add(words);
+        self.trial.1 += words;
         Some(Repeated { words, draws: scan.draws, flushes: scan.flushes, palette })
     }
 
@@ -513,5 +540,29 @@ mod tests {
             memo.returned(LIST + 16 * list, &ge);
             assert!(memo.count <= ENTRIES);
         }
+    }
+
+    #[test]
+    fn it_pauses_where_lists_hardly_repeat_and_tries_again() {
+        let (mut memo, mut ge, mut memory) = (Box::new(CallMemo::new()), GeState::new(), TestMemory::default());
+        let long: Vec<u32> = (0..40).map(|at| cmd(op::MATERIAL_AMBIENT, at)).chain([cmd(op::RET, 0)]).collect();
+        memory.write(MODEL, &long);
+        // One in `every` calls is of the same list, the others of new ones.
+        let mut run = |calls: u32, every: u32| {
+            memo.take_counts();
+            for call in 0..calls {
+                let start = if call % every == 0 { MODEL } else { MODEL + 0x1000 + call * 16 };
+                if memo.enter(start, 0, &mut ge, &mut memory).is_none() {
+                    memo.returned(start + 160, &ge);
+                }
+            }
+            memo.take_counts()[1]
+        };
+        // 41 words in every second call are worth it, in every tenth not.
+        assert!(run(20 * TRIAL_CALLS, 2) > 9 * TRIAL_CALLS);
+        assert!(run(2 * TRIAL_CALLS, 10) > 0);
+        assert_eq!(run(PAUSED_CALLS - 2 * TRIAL_CALLS, 1), 0);
+        assert!(run(3 * TRIAL_CALLS, 1) > TRIAL_CALLS / 2);
+        assert!(run(20 * TRIAL_CALLS, 1) > 19 * TRIAL_CALLS);
     }
 }
