@@ -30,6 +30,7 @@ pub mod bench;
 pub mod black_texels;
 pub mod blend;
 pub mod block_cache;
+pub mod call_memo;
 pub mod called_lists;
 pub mod capture;
 pub mod class_heap;

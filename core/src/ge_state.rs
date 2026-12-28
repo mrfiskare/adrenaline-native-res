@@ -469,6 +469,11 @@ pub const DRAW_STATE_REGISTERS: [u8; 64] = [
 const LAYOUT_OF_FORMAT_0: VertexLayout =
     VertexLayout { size: 3, texcoord_offset: None, color_offset: None, normal_offset: None, position_offset: 0 };
 
+/// Where a palette is loaded from, of the two registers (physical).
+pub fn clut_address(address: u32, upper: u32) -> u32 {
+    physical(address & 0x00FF_FFF0 | (upper << 8) & 0x0F00_0000)
+}
+
 impl GeState {
     pub const fn new() -> GeState {
         // The texture scale starts at 1.0, as sceGuInit sets it: games set
@@ -629,9 +634,7 @@ impl GeState {
     }
 
     pub fn clut_address(&self) -> u32 {
-        let low = self.register(op::CLUT_ADDRESS) & 0x00FF_FFF0;
-        let high = (self.register(op::CLUT_ADDRESS_UPPER) << 8) & 0x0F00_0000;
-        physical(low | high)
+        clut_address(self.register(op::CLUT_ADDRESS), self.register(op::CLUT_ADDRESS_UPPER))
     }
 
     pub fn register(&self, opcode: u8) -> u32 {
