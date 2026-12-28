@@ -48,6 +48,7 @@ pub mod display_loop;
 pub mod draw_stream;
 pub mod depth_carry;
 pub mod dump;
+pub mod drawn_pages;
 pub mod early_frame;
 pub mod early_palettes;
 pub mod event_ring;

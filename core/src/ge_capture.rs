@@ -21,6 +21,7 @@ use crate::fallback_reasons::Reason;
 use crate::frame::TextureDescriptor;
 use crate::ge_state::{clut_address, GeState};
 use crate::ge_writes::{GeWrites, Overlaid};
+use crate::drawn_pages::{VramPages, VRAM_PAGES};
 use crate::state_asks::{Ask, AskCounts, StateAsks};
 use crate::memory::{physical, PspMemory, RAM_END, RAM_START, VRAM_END, VRAM_START};
 use crate::texture;
@@ -43,7 +44,6 @@ const RESERVED_PAGES: usize = 1024;
 pub const HASH_SLOTS: usize = 8192;
 /// Ranges a snapshot remembers to hold whole (a power of two).
 const HELD_RANGES: usize = 128;
-const VRAM_PAGES: usize = 2048;
 /// Safety cap on GE commands walked per list step.
 pub const MAX_COMMANDS_PER_WALK: u32 = 500_000;
 /// Maximum words in the synthesized state-restore prefix list.
@@ -811,6 +811,8 @@ pub struct SealedFrame {
     pub draw_count: u32,
     pub command_count: u32,
     pub first_draw_fb: u32,
+    /// Where it draws, color and depth (`drawn_pages`).
+    pub drawn: VramPages,
     pub snapshot: PageSnapshot,
 }
 
@@ -834,6 +836,7 @@ impl SealedFrame {
             draw_count: 0,
             command_count: 0,
             first_draw_fb: 0,
+            drawn: VramPages::new(),
             snapshot: PageSnapshot::new(),
         }
     }
@@ -851,6 +854,7 @@ impl SealedFrame {
         self.draw_count = 0;
         self.command_count = 0;
         self.first_draw_fb = 0;
+        self.drawn.clear();
         self.snapshot.clear();
     }
 
@@ -2154,6 +2158,7 @@ fn harvest_textures<M: PspMemory>(ge: &GeState, memory: &mut M) {
 struct SyncVisitor<'a> {
     transfers: &'a mut u32,
     targets: &'a mut Targets,
+    drawn: &'a mut VramPages,
     draw_count: &'a mut u32,
     first_draw_fb: &'a mut u32,
     clut_blocks: &'a mut u32,
@@ -2212,6 +2217,25 @@ impl SyncVisitor<'_> {
             if fb != 0 {
                 *self.first_draw_fb = fb;
             }
+        }
+        if !self.follows_only {
+            self.note_drawn(ge);
+        }
+    }
+
+    /// The rows the scissor leaves of the buffers it draws into, over their
+    /// whole width.
+    fn note_drawn(&mut self, ge: &GeState) {
+        let (_, _, _, last_row) = ge.scissor();
+        let rows = last_row as u32 + 1;
+        let pixel = if ge.framebuffer_pixel_format() == 3 { 4 } else { 2 };
+        self.drawn.insert_range(ge.framebuffer_address(), ge.framebuffer_stride() * pixel * rows);
+        if ge.writes_depth() {
+            let (address, stride) = ge.depth_buffer();
+            // In memory, 8 KiB of depth are stored in another order.
+            let end = (address + stride * 2 * rows).next_multiple_of(8192);
+            let start = address & !8191;
+            self.drawn.insert_range(start, end - start);
         }
     }
 
@@ -2418,7 +2442,7 @@ pub struct GeCapture {
     lists: u32,
     /// Pages of video memory the last whole frame held, a bit each: they are
     /// asked for in frames whose list isn't read as well.
-    vram_pages: [u32; VRAM_PAGES / 32],
+    vram_pages: VramPages,
     /// Worked out at the first walk.
     actions: Option<PlainActions>,
     frames_completed: u32,
@@ -2489,7 +2513,7 @@ impl GeCapture {
             is_put_aside: false,
             has_left_out: false,
             lists: 0,
-            vram_pages: [0; VRAM_PAGES / 32],
+            vram_pages: VramPages::new(),
             actions: None,
             frames_completed: 0,
             session_reset_pending: true,
@@ -2545,7 +2569,7 @@ impl GeCapture {
         self.follows_only = false;
         self.asks = StateAsks::new();
         self.is_put_aside = false;
-        self.vram_pages = [0; VRAM_PAGES / 32];
+        self.vram_pages.clear();
         self.reset_frame_counters();
         self.last_targets.clear();
         (self.shown, self.late_flips) = ([0; SHOWN_BUFFERS], 0);
@@ -2677,7 +2701,7 @@ impl GeCapture {
                 self.clut_blocks = blocks;
                 self.clut_words[..words].copy_from_slice(&palette[..words]);
             }
-            for page in (0..VRAM_PAGES).filter(|page| self.vram_pages[page / 32] >> (page % 32) & 1 != 0) {
+            for page in self.vram_pages.iter() {
                 source.note_vram_read(VRAM_START + (page * PAGE_SIZE) as u32, PAGE_SIZE as u32);
             }
             return;
@@ -3021,6 +3045,7 @@ impl GeCapture {
                 draw_count: &mut self.draw_count,
                 transfers: &mut self.transfers,
                 targets: &mut self.targets,
+                drawn: &mut frame.drawn,
                 first_draw_fb: &mut self.first_draw_fb,
                 clut_blocks: &mut self.clut_blocks,
                 clut_words: &mut self.clut_words,
@@ -3176,9 +3201,9 @@ impl GeCapture {
         }
         if !self.follows_only {
             self.used_pages[self.frames_completed as usize % 2].note_frame(&frame.snapshot);
-            self.vram_pages = [0; VRAM_PAGES / 32];
+            self.vram_pages.clear();
             for page in frame.snapshot.vram_pages() {
-                self.vram_pages[page / 32] |= 1 << (page % 32);
+                self.vram_pages.insert(page);
             }
         }
         self.last_transfers = self.transfers;
@@ -4863,5 +4888,53 @@ mod tests {
         assert_eq!(versions + overwritten, 599);
         assert!(overwritten > 0 && frame.step_count as usize <= MAX_STEPS);
         assert_eq!(held_word(&frame, vertices), 600);
+    }
+
+    /// God of War's "Load" screen: a background drawn once, over the menu's
+    /// small copies, in a frame that is left out.
+    #[test]
+    fn a_background_drawn_in_a_frame_left_out_is_read_from_the_psp() {
+        use crate::drawn_pages::DrawnPages;
+        let (mut src, mut cap, mut frame) = (MemSource::new(), Box::new(GeCapture::new()), Box::new(SealedFrame::new()));
+        let mut pages = DrawnPages::new();
+        let (pc, screen, copies) = (0x0880_0000u32, VRAM_START, 0x0411_4000u32);
+        // Draws into `target`'s first `rows`, and from `texture` if there is one.
+        let draw = |target: u32, rows: u32, texture: u32| {
+            let mut words = vec![
+                cmd(op::FRAMEBUFFER_POINTER, target & 0xFF_FFFF), cmd(op::FRAMEBUFFER_WIDTH, 0x04_0000 | 512), cmd(op::FRAMEBUFFER_PIXEL_FORMAT, 3),
+                cmd(op::SCISSOR_1, 0), cmd(op::SCISSOR_2, (rows - 1) << 10 | 479),
+                cmd(op::VERTEX_TYPE, 0x0080_0180), cmd(op::BASE, 0x08_0000), cmd(op::VERTEX_ADDRESS, 0x80_4000),
+                cmd(op::TEXTURE_MAP_ENABLE, (texture != 0) as u32),
+            ];
+            if texture != 0 {
+                words.extend([
+                    cmd(op::TEXTURE_ADDRESS_0, texture & 0xFF_FFFF), cmd(op::TEXTURE_BUFFER_WIDTH_0, 0x04_0000 | 512),
+                    cmd(op::TEXTURE_SIZE_0, 8 << 8 | 9), cmd(op::TEXTURE_FORMAT, 3),
+                ]);
+            }
+            words.push(cmd(op::PRIM, 3 << 16 | 3));
+            words
+        };
+        let menu = [draw(copies, 136, 0), draw(screen, 272, copies)].concat();
+        let opening = [draw(copies, 272, 0), draw(screen, 272, copies)].concat();
+        let load = draw(screen, 272, copies);
+        let mut last_drawn = None;
+        let mut given = Vec::new();
+        for (number, (list, value, is_drawn)) in [(&menu, 1, true), (&menu, 2, true), (&opening, 3, false), (&load, 3, true), (&load, 3, true)].into_iter().enumerate() {
+            src.write_words(copies, &[value; 256 * 512]);
+            src.write_words(pc, &[&list[..], &[cmd(op::FINISH, 0), cmd(op::END, 0)]].concat());
+            frame.clear();
+            cap.follow_only(!is_drawn, false);
+            cap.handle_ring_event(EVENT_LIST_ENQUEUE, [pc, 0, number as u32, 0], &mut frame, &mut src);
+            assert!(cap.handle_ring_event(EVENT_FRAMEBUFFER_FLIP, [screen, 512, 3, 1], &mut frame, &mut src));
+            assert_eq!(frame.rejected, 0);
+            if is_drawn {
+                let has_gap = last_drawn != Some(frame.frame_number.wrapping_sub(1));
+                pages.start_frame(&frame.snapshot, &frame.drawn, has_gap, |address, bytes| given.push((number, address, bytes)));
+                last_drawn = Some(frame.frame_number);
+            }
+        }
+        // What the menu drew, once.
+        assert_eq!(given, [(3, copies, 136 * 2048)]);
     }
 }
