@@ -84,7 +84,7 @@ struct SubmitStep {
 /// readbacks of depth, microseconds in the backend's draws (with their waits),
 /// draws whose vertices the GPU moves.
 type GeWork = [u32; GE_WORK];
-const GE_WORK: usize = 22;
+const GE_WORK: usize = 24;
 
 /// `NativeresGeFailure` (vita/ge-gxm/frame.h).
 #[repr(C)]
@@ -1230,6 +1230,7 @@ fn report_kinds() {
 struct Scene {
     width: u32, height: u32, address: u32, format: u32, draws: u32, submits: u32, meshes: u32, vertex_bytes: u32,
     end_us: u32, vertex_us: u32, pixel_us: u32,
+    depth: u32, depth_loaded: u32, depth_tests: u32, depth_writes: u32,
 }
 /// The scenes of one frame in `SCENES_EVERY`: ge-gxm then waits for each by
 /// itself, so that frame takes longer than the others.
@@ -1239,7 +1240,7 @@ const SCENES_EVERY: u32 = 100;
 const SCENES: usize = 64;
 #[cfg(feature = "ge-profile")]
 static mut SCENE_LOG: [Scene; SCENES] = [Scene { width: 0, height: 0, address: 0, format: 0, draws: 0, submits: 0, meshes: 0,
-    vertex_bytes: 0, end_us: 0, vertex_us: 0, pixel_us: 0 }; SCENES];
+    vertex_bytes: 0, end_us: 0, vertex_us: 0, pixel_us: 0, depth: 0, depth_loaded: 0, depth_tests: 0, depth_writes: 0 }; SCENES];
 #[cfg(feature = "ge-profile")]
 static SCENES_SEEN: AtomicU32 = AtomicU32::new(0);
 #[cfg(feature = "ge-profile")]
@@ -1261,8 +1262,9 @@ unsafe fn log_scenes(frame: u32) {
     for at in 0..seen.min(SCENES) {
         let s = (&raw const SCENE_LOG).cast::<Scene>().add(at).read();
         user_log::line(format_args!(
-            "OK: ge-gxm scene {} of {}, frame {}: {:08x} {}x{} format {}, {} draws in {}, {} meshes, {} vertex bytes, us: end {}, vertices {}, pixels {}",
-            at + 1, seen, frame, s.address, s.width, s.height, s.format, s.draws, s.submits, s.meshes, s.vertex_bytes, s.end_us, s.vertex_us, s.pixel_us
+            "OK: ge-gxm scene {} of {}, frame {}: {:08x} {}x{} format {}, {} draws in {}, {} meshes, {} vertex bytes, us: end {}, vertices {}, pixels {}, depth {:08x}, loaded {}, {} draws test and {} write it",
+            at + 1, seen, frame, s.address, s.width, s.height, s.format, s.draws, s.submits, s.meshes, s.vertex_bytes, s.end_us, s.vertex_us, s.pixel_us,
+            s.depth, s.depth_loaded, s.depth_tests, s.depth_writes
         ));
     }
 }
@@ -2334,6 +2336,10 @@ unsafe extern "C" fn capture_thread(_args: u32, _argp: *mut c_void) -> i32 {
                 user_log::report(format_args!(
                     "OK: ge-gxm waits for the GPU per frame: {} us for scenes (at most {} behind), {} us for GXM's rings, {} us for the arena",
                     work[19], GE_AHEAD, work[20], work[21]
+                ));
+                user_log::report(format_args!(
+                    "OK: ge-gxm depth per frame: {} scenes had it, {} of them loaded what it held",
+                    work[22], work[23]
                 ));
                 user_log::report(format_args!(
                     "OK: ge-gxm models per frame: {} of the {} the GPU moved were in its memory already, {} KB put there",
