@@ -84,7 +84,7 @@ struct SubmitStep {
 /// readbacks of depth, microseconds in the backend's draws (with their waits),
 /// draws whose vertices the GPU moves.
 type GeWork = [u32; GE_WORK];
-const GE_WORK: usize = 19;
+const GE_WORK: usize = 22;
 
 /// `NativeresGeFailure` (vita/ge-gxm/frame.h).
 #[repr(C)]
@@ -110,6 +110,8 @@ const GE_MESHES_BYTES: u32 = if cfg!(feature = "ge-caches") { 1536 * 1024 } else
 /// What ge-gxm does with a list (ge.h, `GE_QUICK` and those after it).
 /// Its store of draw states (4) stays off: in recorded frames it saves nothing.
 const GE_MODE: i32 = 1 | 2 | if cfg!(feature = "ge-caches") { 8 } else { 0 };
+/// How many ended scenes the GPU may still have to draw before the CPU waits.
+const GE_AHEAD: u32 = 8;
 /// ge-gxm's buffers: two screens with their depth take 7 of it at twice the
 /// PSP's size, and what a game draws besides needs room too: with 16, God of
 /// War's level had to bring one back from memory in each frame. The CPU reads
@@ -844,7 +846,8 @@ unsafe fn ensure_runtime(rt: &mut GeRuntime, patcher: *mut gxm::ShaderPatcher, s
     ge_quick(ge, GE_MODE);
     ge_gxm_set_quick(backend, 1);
     // The CPU prepares later scenes while the GPU still draws up to this many.
-    ge_gxm_set_ahead(backend, 3);
+    // With 3 it waited 46 ms a frame in God of War's level, which has 13.
+    ge_gxm_set_ahead(backend, GE_AHEAD);
     // Draws are made beside the walk of the lists, on whichever core is free.
     let rc = ge_gxm_set_thread(backend, DRAW_CORES, WORK_PRIORITY, DRAW_QUEUE_BYTES);
     if rc != 0 {
@@ -2336,6 +2339,10 @@ unsafe extern "C" fn capture_thread(_args: u32, _argp: *mut c_void) -> i32 {
                 user_log::report(format_args!(
                     "OK: ge-gxm submit per frame: {} us in the backend's draws, waits included, beside the lists' walk, which waited {} us for them; the walk's thread ran {} us",
                     work[14], work[16], ran / submits.max(1)
+                ));
+                user_log::report(format_args!(
+                    "OK: ge-gxm waits for the GPU per frame: {} us for scenes (at most {} behind), {} us for GXM's rings, {} us for the arena",
+                    work[19], GE_AHEAD, work[20], work[21]
                 ));
                 user_log::report(format_args!(
                     "OK: ge-gxm models per frame: {} of the {} the GPU moved were in its memory already, {} KB put there",
