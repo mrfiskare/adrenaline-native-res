@@ -361,6 +361,9 @@ struct GeRuntime {
     last_rendered: u32,
     last_session: u32,
     last_disposition: FrameDisposition,
+    /// Why the capture could not read a frame since the picture shown, its
+    /// `rejected`: that picture then only stays for `HOLD_US`.
+    held_for: u32,
     session_needs_reset: bool,
     last_failed: bool,
     needs_resync: bool,
@@ -382,6 +385,7 @@ static RUNTIME: SingleThreaded<GeRuntime> = SingleThreaded::new(GeRuntime {
     last_rendered: 0,
     last_session: 0,
     last_disposition: FrameDisposition::Fallback,
+    held_for: 0,
     session_needs_reset: true,
     last_failed: false,
     needs_resync: true,
@@ -887,6 +891,7 @@ pub(crate) fn leave_game() {
     rt.session_needs_reset = true;
     rt.needs_resync = true;
     rt.diag_frames_seen = 0;
+    rt.held_for = 0;
 }
 
 #[cfg(feature = "ge-oracle")]
@@ -1667,6 +1672,27 @@ fn note_gap(now: u64) {
     }
 }
 
+/// How long a native picture stays when a frame after it cannot be drawn. One
+/// such frame between two that can be would else show in the PSP's resolution
+/// until the next native picture, which takes 200 ms in some games. A game
+/// that goes on without drawing, to a movie say, is this much late once.
+const HOLD_US: u64 = 400_000;
+static HELD: AtomicU32 = AtomicU32::new(0);
+static GIVEN_UP: AtomicU32 = AtomicU32::new(0);
+
+fn may_hold() -> bool {
+    sys::now_us().saturating_sub(LAST_SHOWN_US.load(Ordering::Relaxed)) < HOLD_US
+}
+/// The PSP's own picture follows a native one.
+fn note_given_up(rejected: u32) {
+    if GIVEN_UP.fetch_add(1, Ordering::Relaxed) < 16 {
+        user_log::report(format_args!(
+            "OK: ge-gxm shows the PSP's own picture, {} ms after the last native one, reasons {:#x}, at {} ms",
+            sys::now_us().saturating_sub(LAST_SHOWN_US.load(Ordering::Relaxed)) / 1000, rejected, sys::now_us() / 1000
+        ));
+    }
+}
+
 #[inline(never)]
 pub(crate) fn render() -> bool {
     SUBMITS.asked.fetch_add(1, Ordering::Relaxed);
@@ -1723,6 +1749,7 @@ pub(crate) fn render() -> bool {
         rt.session_needs_reset = true;
         rt.needs_resync = true;
         rt.last_disposition = FrameDisposition::Fallback;
+        rt.held_for = 0;
         rt.diag_frames_seen = 0;
         rt.presenter.reset(done_fence);
         targets::clear_ge_shown();
@@ -1759,6 +1786,13 @@ pub(crate) fn render() -> bool {
         return false;
     };
     if !is_new {
+        if rt.held_for != 0 && !may_hold() {
+            note_given_up(core::mem::take(&mut rt.held_for));
+            rt.presenter.record_fallback(done_fence);
+            rt.last_disposition = FrameDisposition::Fallback;
+            targets::clear_ge_shown();
+            return false;
+        }
         return if rt.last_disposition == FrameDisposition::Render && rt.presenter.repeat_or_fallback(done_fence) {
             targets::hold_ge_shown()
         } else {
@@ -1769,9 +1803,18 @@ pub(crate) fn render() -> bool {
     // Safe: `FRAME_BUFFER` guarantees slot ownership until next `take`.
     let frame = unsafe { &*FRAME_SLOTS.load(Ordering::Acquire).add(slot) };
     if frame.disposition != FrameDisposition::Render {
+        rt.needs_resync = true;
+        if rt.last_disposition == FrameDisposition::Render {
+            if may_hold() && rt.presenter.repeat_or_fallback(done_fence) && targets::hold_ge_shown() {
+                HELD.fetch_add(1, Ordering::Relaxed);
+                rt.held_for |= frame.rejected.max(1);
+                return true;
+            }
+            note_given_up(rt.held_for | frame.rejected);
+        }
+        rt.held_for = 0;
         rt.presenter.record_fallback(done_fence);
         rt.last_disposition = FrameDisposition::Fallback;
-        rt.needs_resync = true;
         targets::clear_ge_shown();
         return false;
     }
@@ -1889,6 +1932,7 @@ pub(crate) fn render() -> bool {
         rt.last_failed = false;
         rt.needs_resync = false;
         rt.last_disposition = FrameDisposition::Render;
+        rt.held_for = 0;
         frame_loop::RENDER_END_US.store(now_done as u32, Ordering::Relaxed);
     } else {
         SUBMITS.not_shown.fetch_add(1, Ordering::Relaxed);
@@ -2359,6 +2403,10 @@ unsafe extern "C" fn capture_thread(_args: u32, _argp: *mut c_void) -> i32 {
                 user_log::report(format_args!(
                     "OK: ge-gxm waits for the GPU per frame: {} us for scenes (at most {} behind), {} us for GXM's rings, {} us for the arena",
                     work[19], GE_AHEAD, work[20], work[21]
+                ));
+                user_log::report(format_args!(
+                    "OK: ge-gxm held the last native picture over {} frames it could not draw, gave it up for the PSP's own {} times",
+                    HELD.swap(0, Ordering::Relaxed), GIVEN_UP.load(Ordering::Relaxed)
                 ));
                 user_log::report(format_args!(
                     "OK: ge-gxm depth per frame: {} scenes had it, {} of them loaded what it held",
