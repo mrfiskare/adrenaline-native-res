@@ -108,8 +108,8 @@ const GE_ARENA_BYTES: u32 = 4 * 1024 * 1024;
 /// to frame, in builds that keep them: those are not copied into the rest.
 const GE_MESHES_BYTES: u32 = if cfg!(feature = "ge-caches") { 1536 * 1024 } else { 0 };
 /// What ge-gxm does with a list (ge.h, `GE_QUICK` and those after it).
-/// Its store of draw states (4) stays off: in recorded frames it saves nothing.
-const GE_MODE: i32 = 1 | 2 | if cfg!(feature = "ge-caches") { 8 } else { 0 };
+/// Keeping draw states (4) and models (8) is for builds that try it.
+const GE_MODE: i32 = 1 | 2 | if cfg!(feature = "ge-caches") { 4 | 8 } else { 0 };
 /// How many ended scenes the GPU may still have to draw before the CPU waits.
 const GE_AHEAD: u32 = 8;
 /// ge-gxm's buffers: two screens with their depth take 7 of it at twice the
