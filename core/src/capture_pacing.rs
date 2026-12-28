@@ -130,9 +130,11 @@ impl GamePace {
         self.done_at = now;
         self.next[kind] = (self.next[kind] + 1) % TIMES;
         let [whole, followed] = self.times.map(|times| times.into_iter().max().unwrap_or(u32::MAX));
-        // Not known yet: as long as a whole one.
-        let followed = if self.times[1].contains(&0) { followed.max(whole) } else { followed };
-        let longest = whole.max(followed);
+        // Never more than a whole one: a followed frame in which the game loaded
+        // for a second would keep all later ones from being followed, and only
+        // these could tell that it is over. The same if none is known yet.
+        let followed = if self.times[1].contains(&0) { whole } else { followed.min(whole) };
+        let longest = whole;
         self.late = if is_over && self.late < MOST_LATE { self.late + 1 } else { 0 };
         renderer.game_time.store(longest, Relaxed);
         if !self.follows {
@@ -234,6 +236,30 @@ mod tests {
         }
         assert!(counts[1] * 10 >= counts[0] * 8, "{counts:?}");
         assert!(ages[8..].iter().all(|&age| age <= 90_000), "{ages:?}");
+    }
+
+    /// God of War's level, all copied after its loading (Vita, 338a9bb).
+    #[test]
+    fn a_long_wait_in_a_followed_frame_is_forgotten() {
+        let (renderer, mut game, mut now) = (RendererPace::new(), GamePace::new(), 0);
+        let mut follows = false;
+        let mut play = |frames: u32, wait: u32| {
+            let mut followed = 0;
+            for frame in 0..frames {
+                now += if follows { 30_000 + wait } else { 50_000 };
+                if frame % 5 == 0 {
+                    renderer.ask(now - 1000);
+                    renderer.take(now);
+                }
+                follows = game.frame_done(now, &renderer, false);
+                followed += follows as u32;
+            }
+            followed
+        };
+        assert!(play(100, 0) > 30);
+        play(10, 2_000_000);
+        play(40, 0);
+        assert!(play(100, 0) > 30);
     }
 
     #[test]
