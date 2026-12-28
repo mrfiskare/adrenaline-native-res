@@ -70,6 +70,7 @@ While the renderer needs longer for a frame than the game for several, those it 
 the capture only follows the GE's state in them, and copies whole frames again before the renderer asks
 (`core/src/capture_pacing.rs`). The log then says how many of the frames that were.
 The same goes for frames that the game has already gone on from.
+A frame that is only followed and couldn't be read whole is counted, but doesn't take the picture from ge-gxm.
 Of such a frame only the GE's state after it matters. If the game sends one list and waits for it before it
 shows the frame, the capture doesn't read that list but asks the PSP side for the state (`core/src/state_asks.rs`,
 `GE state asked for instead of reading the list`). Before the first such frame and after every 32 it reads the
@@ -95,7 +96,8 @@ long; what is reused by them should still be compared with the bytes now and the
 `lists called per frame`: a list that is called again before the game's next event, with the same
 addresses, vertex type, texture and target, is not read again: its memory is held since the first call, and
 the GE's registers are left as it left them (`core/src/call_memo.rs`). Lists that call others, upload
-matrices or copy memory are always read.
+matrices or copy memory are always read. Where this saves little, as in God of War's level with 2,900 calls of
+different lists a frame, it pauses and tries again after 16,384 calls; the log then counts few lists as before.
 
 `capture of one frame in 8` times the copies in every eighth frame. The rest of its time is reading the lists, or other
 threads' turns: much less run than taken means that the capture waited for a core.

@@ -365,6 +365,37 @@ fn write_models(memory: &mut Memory) {
     }
 }
 
+/// The lists `parts` calls: 2,900 of 12 words, 64 bytes apart.
+const PARTS: u32 = 0x088E_0000;
+
+/// As God of War's level: many calls of short lists, hardly one of them twice.
+fn parts(frame: u32) -> Vec<u32> {
+    let mut list = List::start();
+    for call in 0..2900 {
+        if call % 10 == 0 {
+            list.object(call / 10 + frame);
+        }
+        list.put(op::BASE, PARTS >> 8 & 0x0F_0000);
+        list.put(op::CALL, PARTS + call * 64);
+    }
+    list.end()
+}
+
+fn write_parts(memory: &mut Memory) {
+    for part in 0..2900 {
+        let mut list = List(Vec::new());
+        list.put(op::VERTEX_TYPE, FULL_VERTEX);
+        list.vertices(VERTICES + part % 1500 * 6 * FULL_BYTES);
+        for opcode in 0x54..0x5A {
+            list.put(opcode, part);
+        }
+        list.prim(6);
+        list.put(op::RET, 0);
+        assert!(list.0.len() <= 16);
+        memory.write(PARTS + part * 64, &list.0);
+    }
+}
+
 /// The lists `models` uploads: a matrix each.
 fn write_uploads(memory: &mut Memory) {
     for upload in 0..134u32 {
@@ -375,7 +406,7 @@ fn write_uploads(memory: &mut Memory) {
     }
 }
 
-const SCENES: &[Scene] = &[("models", models, 1), ("heavy", heavy, 1), ("stalls", heavy, 40), ("strips", strips, 1), ("title", title, 1), ("text", title, 91), ("reuse", reuse, 91), ("level", level, 1), ("race", race, 1)];
+const SCENES: &[Scene] = &[("models", models, 1), ("heavy", heavy, 1), ("stalls", heavy, 40), ("strips", strips, 1), ("title", title, 1), ("text", title, 91), ("reuse", reuse, 91), ("level", level, 1), ("race", race, 1), ("parts", parts, 1)];
 
 /// Indices below 300 for `level`.
 fn write_indices(memory: &mut Memory) {
@@ -450,6 +481,7 @@ fn bench(scene: &Scene, frames: u32, only_time: bool) {
     write_indices(&mut memory);
     write_uploads(&mut memory);
     write_models(&mut memory);
+    write_parts(&mut memory);
     let mut capture = Capture::new();
     let mut times = Vec::new();
     let (mut pages, mut commands) = (0, 0);

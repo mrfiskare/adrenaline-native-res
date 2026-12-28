@@ -13,7 +13,7 @@ use nativeres_core::command::op;
 use nativeres_core::content_keys::{ContentKeys, Repeats};
 use nativeres_core::drawn_pages::DrawnPages;
 use nativeres_core::event_ring::{self, Next, RawEvent, Ring, RingHeader, RingReader, RingSource};
-use nativeres_core::fallback_reasons::{FallbackTally, Reason};
+use nativeres_core::fallback_reasons::{is_for_sony, FallbackTally, Reason};
 use nativeres_core::ge_capture::{
     self, FrameDisposition, GeCapture, HarvestSource, SealedFrame as CapturedFrame, PAGE_SIZE, SYNC_LIST_PC,
 };
@@ -2386,8 +2386,10 @@ unsafe extern "C" fn capture_thread(_args: u32, _argp: *mut c_void) -> i32 {
                     ],
                 );
             }
-            // One left to Sony's picture has to be told, copied or not.
-            let is_drawable = !followed || frame.rejected != 0;
+            // One left to Sony's picture has to be told, copied or not. That
+            // one only followed couldn't be read is nothing to the renderer:
+            // the next whole frame counts.
+            let is_drawable = !followed || is_for_sony(frame.rejected);
             #[cfg(feature = "ge-oracle")]
             if is_drawable {
                 record_frame(frame);
