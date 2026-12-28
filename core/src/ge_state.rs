@@ -601,6 +601,14 @@ impl GeState {
         self.register(op::CLEAR_MODE) & (1 << 8) != 0
     }
 
+    /// Whether draws change the depth buffer.
+    pub fn writes_depth(&self) -> bool {
+        if self.is_clear_mode() {
+            return self.register(op::CLEAR_MODE) & (1 << 10) != 0;
+        }
+        self.register(op::DEPTH_TEST_ENABLE) & 1 != 0 && self.register(op::DEPTH_WRITE_DISABLE) & 1 == 0
+    }
+
     /// In clear mode: whether the stencil, the framebuffer's alpha, is
     /// written (with the vertices' alpha).
     pub fn clear_writes_stencil(&self) -> bool {
