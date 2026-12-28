@@ -15,12 +15,13 @@ use crate::display_list::{walk, CommandVisitor, DisplayList, PlainActions, WalkR
 use crate::ge_context::{ContextTable, CONTEXT_SLOTS};
 use crate::event_ring::{
     EVENT_CALLED_LIST, EVENT_FRAMEBUFFER_FLIP, EVENT_GE_RESTORE_CONTEXT, EVENT_GE_SAVE_CONTEXT, EVENT_GE_STATE,
-    EVENT_LIST_ENQUEUE, EVENT_LIST_ENQUEUE_HEAD, EVENT_STALL_UPDATE, GE_STATE_WORDS,
+    EVENT_LIST_ENQUEUE, EVENT_LIST_ENQUEUE_HEAD, EVENT_STALL_UPDATE, GE_STATE_REGISTERS, GE_STATE_WORDS,
 };
 use crate::fallback_reasons::Reason;
 use crate::frame::TextureDescriptor;
 use crate::ge_state::{clut_address, GeState};
 use crate::ge_writes::{GeWrites, Overlaid};
+use crate::state_asks::{Ask, AskCounts, StateAsks};
 use crate::memory::{physical, PspMemory, RAM_END, RAM_START, VRAM_END, VRAM_START};
 use crate::texture;
 use crate::vertex::IndexFormat;
@@ -42,6 +43,7 @@ const RESERVED_PAGES: usize = 1024;
 pub const HASH_SLOTS: usize = 8192;
 /// Ranges a snapshot remembers to hold whole (a power of two).
 const HELD_RANGES: usize = 128;
+const VRAM_PAGES: usize = 2048;
 /// Safety cap on GE commands walked per list step.
 pub const MAX_COMMANDS_PER_WALK: u32 = 500_000;
 /// Maximum words in the synthesized state-restore prefix list.
@@ -433,6 +435,12 @@ impl PageSnapshot {
     /// The page at a place in the snapshot (`index_in_version`).
     pub(crate) fn page(&self, index: usize) -> &[u8; PAGE_SIZE] {
         &self.pages[index]
+    }
+
+    /// The pages in video memory it holds, counted from its start.
+    fn vram_pages(&self) -> impl Iterator<Item = usize> + '_ {
+        let addresses = self.addresses[..self.count as usize].iter();
+        addresses.filter(|address| (VRAM_START..VRAM_END).contains(address)).map(|address| (address - VRAM_START) as usize / PAGE_SIZE % VRAM_PAGES)
     }
 
     /// The pages in PSP RAM that the frame used, and whether for textures.
@@ -2401,6 +2409,16 @@ pub struct GeCapture {
     used_pages: [UsedPages; 2],
     /// See `follow_only`.
     follows_only: bool,
+    asks: StateAsks,
+    /// The only list in `queue` was not read: the GE's state after it is to
+    /// come from the PSP side. And: this frame had such a list.
+    is_put_aside: bool,
+    has_left_out: bool,
+    /// Lists of the frame so far.
+    lists: u32,
+    /// Pages of video memory the last whole frame held, a bit each: they are
+    /// asked for in frames whose list isn't read as well.
+    vram_pages: [u32; VRAM_PAGES / 32],
     /// Worked out at the first walk.
     actions: Option<PlainActions>,
     frames_completed: u32,
@@ -2467,6 +2485,11 @@ impl GeCapture {
             checks: TextureChecks::new(),
             used_pages: [const { UsedPages::new() }; 2],
             follows_only: false,
+            asks: StateAsks::new(),
+            is_put_aside: false,
+            has_left_out: false,
+            lists: 0,
+            vram_pages: [0; VRAM_PAGES / 32],
             actions: None,
             frames_completed: 0,
             session_reset_pending: true,
@@ -2520,6 +2543,9 @@ impl GeCapture {
         self.answers = (0, 0);
         self.checks = TextureChecks::new();
         self.follows_only = false;
+        self.asks = StateAsks::new();
+        self.is_put_aside = false;
+        self.vram_pages = [0; VRAM_PAGES / 32];
         self.reset_frame_counters();
         self.last_targets.clear();
         (self.shown, self.late_flips) = ([0; SHOWN_BUFFERS], 0);
@@ -2531,8 +2557,12 @@ impl GeCapture {
         self.draw_count = 0;
         self.transfers = 0;
         self.first_draw_fb = 0;
-        core::mem::swap(&mut self.targets, &mut self.last_targets);
+        // Where a list that wasn't read drew is not known.
+        if !core::mem::take(&mut self.has_left_out) {
+            core::mem::swap(&mut self.targets, &mut self.last_targets);
+        }
         self.targets.clear();
+        self.lists = 0;
         self.command_count = 0;
         self.dropped_events = 0;
         self.bad_addresses = 0;
@@ -2551,6 +2581,7 @@ impl GeCapture {
         // The answer asked for last may be among them.
         self.state_answered = true;
         self.queue_len = 0;
+        self.is_put_aside = false;
     }
 
     /// The GE is known to have finished the lists of earlier frames. The ones
@@ -2595,9 +2626,75 @@ impl GeCapture {
 
     /// Between two frames: whether the next one is only followed. Then nobody
     /// may draw it. The capture reads its lists and palettes, to know the GE's
-    /// state after it, but not what its draws use.
-    pub fn follow_only(&mut self, follows_only: bool) {
+    /// state after it, but not what its draws use. `may_ask`: the game isn't
+    /// ahead, so the PSP side may still tell that state (`state_asks`).
+    pub fn follow_only(&mut self, follows_only: bool, may_ask: bool) {
         self.follows_only = follows_only;
+        // A frame shown late is told by the targets of the one before.
+        let is_known = self.queue_len == 0 && !self.state_lost && !self.resync_next && self.late_flips == 0;
+        self.asks.start_frame(follows_only && may_ask && is_known);
+    }
+
+    /// For the log.
+    pub fn take_ask_counts(&mut self) -> AskCounts {
+        self.asks.take_counts()
+    }
+
+    /// Reads the list that was put aside: no answer came, or something else
+    /// needs the state after it.
+    fn read_put_aside<S: HarvestSource>(&mut self, frame: &mut SealedFrame, source: &mut S) {
+        if core::mem::take(&mut self.is_put_aside) {
+            self.asks.came_late();
+            self.start_front(frame);
+            self.walk_front(frame, source);
+        }
+    }
+
+    /// Takes the GE's own state from the PSP side's block.
+    fn take_answer<S: HarvestSource>(&mut self, block: &[u32; GE_STATE_WORDS], source: &mut S) {
+        let had = *self.ge.registers();
+        let (_, matrices) = self.ge.take_hardware_state(block);
+        let now = *self.ge.registers();
+        let differs = |opcode: &u8| (is_sync_register(*opcode) || *opcode == op::BASE) && had[*opcode as usize] != now[*opcode as usize];
+        let wrong = (0..=255u8).filter(differs).count();
+        self.answers = (self.answers.0.wrapping_add(1), wrong as u32);
+        let is_check = self.asks.ask() == Ask::Check && self.queue_len == 0 && !self.state_lost;
+        if !is_check && !self.is_put_aside {
+            return;
+        }
+        // The palette is not in the block, only where it came from.
+        let load = block[GE_STATE_REGISTERS + op::CLUT_LOAD as usize] & 0xFF_FFFF;
+        let blocks = if load & 127 == 64 { 64 } else { load & 63 };
+        let mut palette = [0; MAX_SYNC_CLUT_WORDS];
+        let words = 8 * blocks as usize;
+        let is_read = blocks != 0 && self.read_words_from_source(self.ge.clut_address(), &mut palette[..words], source);
+        if self.is_put_aside {
+            self.is_put_aside = false;
+            self.has_left_out = true;
+            self.queue_len = 0;
+            self.asks.left_out();
+            if is_read {
+                self.clut_blocks = blocks;
+                self.clut_words[..words].copy_from_slice(&palette[..words]);
+            }
+            for page in (0..VRAM_PAGES).filter(|page| self.vram_pages[page / 32] >> (page % 32) & 1 != 0) {
+                source.note_vram_read(VRAM_START + (page * PAGE_SIZE) as u32, PAGE_SIZE as u32);
+            }
+            return;
+        }
+        // The GE may leave out bits that mean nothing.
+        let lost_bits = |opcode: u8| now[opcode as usize] & !had[opcode as usize] == 0;
+        let register = (0..=255u8).find(|opcode| differs(opcode) && !lost_bits(*opcode));
+        let differs = if let Some(opcode) = register {
+            Some((opcode, had[opcode as usize], now[opcode as usize]))
+        } else if matrices != 0 {
+            Some((op::WORLD_MATRIX_DATA, matrices, 0))
+        } else if is_read && (blocks != self.clut_blocks || palette[..words] != self.clut_words[..words]) {
+            Some((op::CLUT_LOAD, self.clut_blocks, blocks))
+        } else {
+            None
+        };
+        self.asks.checked(differs);
     }
 
     pub fn follows_only(&self) -> bool {
@@ -2641,6 +2738,13 @@ impl GeCapture {
                     return false;
                 }
                 let at_head = event_type == EVENT_LIST_ENQUEUE_HEAD;
+                self.read_put_aside(frame, source);
+                if self.asks.ask() == Ask::Instead && self.queue_len == 0 && context == 0 && self.lists == 0 {
+                    self.enqueue(list_addr, stall, id, context, at_head);
+                    (self.is_put_aside, self.lists) = (true, 1);
+                    return false;
+                }
+                self.lists += 1;
                 // The GE reuses a queue id once its list is done. If we still
                 // hold a list with this id we missed its end: drop it, or the
                 // lists after it would wait forever.
@@ -2667,7 +2771,7 @@ impl GeCapture {
                 let stall_phys = physical(stall);
                 if let Some(idx) = self.queue[..self.queue_len].iter().position(|l| l.id == id) {
                     self.queue[idx].stall = (stall_phys != 0).then_some(stall_phys);
-                    if idx == 0 {
+                    if idx == 0 && !self.is_put_aside {
                         if frame.step_count == 0 {
                             // The frame before ended inside this list, and its
                             // start went with that frame.
@@ -2712,6 +2816,7 @@ impl GeCapture {
                 false
             }
             EVENT_GE_SAVE_CONTEXT => {
+                self.read_put_aside(frame, source);
                 if args[1] as i32 >= 0 {
                     // The GE does this only while no list runs (PPSSPP:
                     // sceGeSaveContext, BusyDrawing), and so does the next.
@@ -2721,6 +2826,7 @@ impl GeCapture {
                 false
             }
             EVENT_GE_RESTORE_CONTEXT => {
+                self.read_put_aside(frame, source);
                 if args[1] as i32 >= 0 {
                     self.state_lost |= self.drop_missed_lists(frame, source);
                     self.restore_context(args[0], Reason::SavedContext, frame);
@@ -2734,11 +2840,8 @@ impl GeCapture {
                 if ok && address != 0 {
                     let mut block = [0u32; GE_STATE_WORDS];
                     if self.read_words_from_source(address, &mut block, source) {
-                        let had = *self.ge.registers();
-                        self.ge.take_hardware_state(&block);
-                        let wrong = (0..=255u8).filter(|&opcode| is_sync_register(opcode) || opcode == op::BASE);
-                        let wrong = wrong.filter(|&opcode| had[opcode as usize] != self.ge.registers()[opcode as usize]).count();
-                        self.answers = (self.answers.0.wrapping_add(1), wrong as u32);
+                        self.asks.note_answer(args[3]);
+                        self.take_answer(&block, source);
                         self.state_answered = true;
                         self.state_lost = false;
                         self.note_state_replaced(frame);
@@ -2747,6 +2850,7 @@ impl GeCapture {
                 false
             }
             EVENT_FRAMEBUFFER_FLIP => {
+                self.read_put_aside(frame, source);
                 (frame.display_stride, frame.display_format) = (args[1], args[2]);
                 self.finish_frame(physical(args[0]), frame);
                 true
@@ -2839,6 +2943,7 @@ impl GeCapture {
     /// (`EVENT_GE_STATE`): commands were missed, or a state put back that was
     /// never seen saved. Reading it takes the game's time, so not every frame.
     pub fn take_state_request(&mut self) -> bool {
+        let is_due = self.asks.take_due();
         let since = |at: Option<u32>| self.frames_completed.wrapping_sub(at.unwrap_or(0));
         let due = match self.state_lost {
             true if self.state_answered && self.quick_requests < QUICK_STATE_REQUESTS => {
@@ -2848,7 +2953,7 @@ impl GeCapture {
             true => self.state_requested_at.is_none() || since(self.state_requested_at) >= STATE_REQUEST_FRAMES,
             false => since(self.state_requested_at) >= STATE_CHECK_FRAMES,
         };
-        if !due {
+        if !due && !is_due {
             return false;
         }
         self.state_requested_at = Some(self.frames_completed);
@@ -3038,9 +3143,9 @@ impl GeCapture {
             (Reason::EndlessList, self.endless_lists != 0),
             (Reason::EventsLost, self.dropped_events != 0),
             (Reason::ShownOutsideVram, !in_vram),
-            (Reason::NoDraws, !drew && self.queue_len == 0),
+            (Reason::NoDraws, !drew && self.queue_len == 0 && !self.has_left_out),
             (Reason::ListWaiting, !drew && self.queue_len > 0),
-            (Reason::OtherTarget, drew && !shown_drawn && !is_late),
+            (Reason::OtherTarget, drew && !shown_drawn && !is_late && !self.has_left_out),
             (Reason::ShownLate, is_late && next_shown.is_none()),
             (Reason::NoSteps, drew && frame.step_count == 0),
             (Reason::StateUnknown, self.state_lost && self.lost_for < STATE_WAIT_FRAMES),
@@ -3071,6 +3176,10 @@ impl GeCapture {
         }
         if !self.follows_only {
             self.used_pages[self.frames_completed as usize % 2].note_frame(&frame.snapshot);
+            self.vram_pages = [0; VRAM_PAGES / 32];
+            for page in frame.snapshot.vram_pages() {
+                self.vram_pages[page / 32] |= 1 << (page % 32);
+            }
         }
         self.last_transfers = self.transfers;
         self.pre_frame_state = self.ge.clone();
@@ -4058,7 +4167,7 @@ mod tests {
                 assert!(cap.handle_ring_event(EVENT_FRAMEBUFFER_FLIP, [0x0400_0000, 512, 3, 1], frame, src));
                 assert_eq!(frame.rejected, 0);
             };
-            cap.follow_only(follows_only);
+            cap.follow_only(follows_only, false);
             run(&mut cap, &mut frame, &mut src);
             assert_eq!(frame.snapshot.find_page(VERTICES).is_some(), !follows_only);
             assert_eq!(frame.snapshot.find_page(0x0410_0000).is_some(), !follows_only);
@@ -4067,7 +4176,7 @@ mod tests {
             assert_eq!(asked, 64 * 64 * 4);
             // Nobody was told yet that a new session began.
             assert_eq!(cap.session_reset_pending, follows_only);
-            cap.follow_only(false);
+            cap.follow_only(false, false);
             run(&mut cap, &mut frame, &mut src);
             assert_eq!(frame.session_reset, follows_only);
             assert!(frame.snapshot.find_page(VERTICES).is_some());
@@ -4075,6 +4184,160 @@ mod tests {
         }
         assert!(results[0].1.starts_with(&[0x1234_5678; 16]));
         assert_eq!(results[0], results[1]);
+    }
+
+    /// The PSP side's block for a GE in this state.
+    fn block_of(ge: &GeState, clut_load: u32) -> Vec<u32> {
+        use crate::event_ring::{GE_STATE_BONES, GE_STATE_PROJECTION, GE_STATE_TEXGEN, GE_STATE_VIEW, GE_STATE_WORLD};
+        let mut block = vec![0; GE_STATE_WORDS];
+        for (opcode, &data) in ge.registers().iter().enumerate() {
+            block[opcode] = cmd(opcode as u8, data);
+        }
+        block[op::CLUT_LOAD as usize] = cmd(op::CLUT_LOAD, clut_load);
+        let matrices = &ge.matrices;
+        for (at, matrix) in [(GE_STATE_BONES, &matrices.bones[..]), (GE_STATE_WORLD, &matrices.world), (GE_STATE_VIEW, &matrices.view), (GE_STATE_PROJECTION, &matrices.projection), (GE_STATE_TEXGEN, &matrices.texgen)] {
+            for (word, value) in block[at..].iter_mut().zip(matrix) {
+                *word = value.to_bits() >> 8;
+            }
+        }
+        block
+    }
+
+    /// A frame's list: registers, matrices and a palette that are its own.
+    fn asked_list(number: u32) -> Vec<u32> {
+        let mut list = make_frame_list(0x0400_0000, 0x0890_0000);
+        let end = list.split_off(list.len() - 2);
+        list.extend([cmd(op::CLUT_ADDRESS, 0xA0_0000 + number % 5 * 64), cmd(op::CLUT_ADDRESS_UPPER, 0x08_0000), cmd(op::CLUT_LOAD, 1 + number % 2)]);
+        list.extend([cmd(op::MATERIAL_AMBIENT, number), cmd(op::FOG_COLOR, 3 * number), cmd(op::WORLD_MATRIX_NUMBER, 0)]);
+        list.extend((0..12).map(|i| cmd(op::WORLD_MATRIX_DATA, ((number + i) as f32).to_bits() >> 8)));
+        list.extend([cmd(op::TEXTURE_MAP_ENABLE, 1), cmd(op::TEXTURE_FORMAT, 3), cmd(op::TEXTURE_ADDRESS_0, 0x10_0000), cmd(op::TEXTURE_BUFFER_WIDTH_0, 0x04_0040), cmd(op::TEXTURE_SIZE_0, 0x0606), cmd(op::PRIM, 6 << 16 | 2)]);
+        // Any registers a frame may leave, and parts of matrices.
+        let mut random = number.wrapping_mul(0x9E37_79B9) | 1;
+        let mut next = || {
+            random ^= random << 13;
+            random ^= random >> 17;
+            random ^= random << 5;
+            random >> 4
+        };
+        for _ in 0..next() % 40 {
+            let (opcode, data) = (next() as u8, next() & 0xFF_FFFF);
+            let is_free = is_sync_register(opcode) && sync_register_ok(opcode, data) && !matches!(opcode, op::VERTEX_TYPE | op::TEXTURE_MAP_ENABLE | 0x9C | 0x9D | 0xA0..=0xC9);
+            if is_free {
+                list.push(cmd(opcode, data));
+            }
+            if next() % 8 == 0 {
+                let (numbers, count) = [(op::BONE_MATRIX_NUMBER, 96), (op::VIEW_MATRIX_NUMBER, 12), (op::PROJECTION_MATRIX_NUMBER, 16), (op::TEXGEN_MATRIX_NUMBER, 12)][next() as usize % 4];
+                list.push(cmd(numbers, next() % count));
+                list.push(cmd(numbers + 1, next() & 0xFF_FFFF));
+            }
+        }
+        list.extend(end);
+        list
+    }
+
+    /// Two captures of one game, of which three in four frames are only
+    /// followed; one may ask for the GE's state. Every whole frame must be
+    /// the same. `answers`: when the PSP side answers, 0 before the flip, 1
+    /// after it, 2 with a wrong register.
+    fn play_asking(frames: u32, answers: impl Fn(u32) -> u32) -> AskCounts {
+        const BLOCK: u32 = 0x0870_0000;
+        let mut src = MemSource::new();
+        for i in 0..5 {
+            src.write_words(0x08A0_0000 + i * 64, &[0x1111_0000 * i + 7; 16]);
+        }
+        let mut both = [false, true].map(|_| (Box::new(GeCapture::new()), Box::new(SealedFrame::new())));
+        for number in 0..frames {
+            let list = 0x0880_0000 + number % 2 * 0x1_0000;
+            src.write_words(list, &asked_list(number));
+            let follows_only = number % 4 != 0;
+            let wants = [0, 1].map(|index| {
+                both[index].0.follow_only(follows_only, index == 1);
+                both[index].0.take_state_request()
+            });
+            let flip = [0x0400_0000, 512, 3, 1];
+            let mut done = Vec::new();
+            for (cap, frame) in &mut both {
+                frame.clear();
+                cap.handle_ring_event(EVENT_LIST_ENQUEUE, [list, 0, 1, 0], frame, &mut src);
+            }
+            let mut block = block_of(&both[0].0.ge, 1 + number % 2);
+            if answers(number) == 2 {
+                block[op::FOG_COLOR as usize] ^= 0x10_0000;
+            }
+            src.write_words(BLOCK, &block);
+            for (index, (cap, frame)) in both.iter_mut().enumerate() {
+                if wants[index] && answers(number) != 1 && index == 1 {
+                    cap.handle_ring_event(EVENT_GE_STATE, [BLOCK, 1, 0, 300], frame, &mut src);
+                }
+                assert!(cap.handle_ring_event(EVENT_FRAMEBUFFER_FLIP, flip, frame, &mut src));
+                assert_eq!(frame.rejected, 0, "frame {number}");
+                // Nobody draws the others.
+                if !follows_only {
+                    let sync = (frame.sync_list[..frame.sync_words as usize].to_vec(), frame.sync_clut[..frame.sync_clut_words as usize].to_vec());
+                    done.push((sync, frame.canonical_render_input_sha256(), frame.draw_count));
+                }
+            }
+            assert!(follows_only || answers(number) == 2 || done[0] == done[1], "frame {number}");
+        }
+        both[1].0.take_ask_counts()
+    }
+
+    #[test]
+    fn frames_after_one_whose_list_was_not_read_are_the_same() {
+        let counts = play_asking(4000, |_| 0);
+        // 3,000 followed: a check, then one after every 32.
+        assert_eq!((counts.left_out, counts.late, counts.checked, counts.differed), (2909, 0, 91, 0));
+        assert_eq!(counts.psp_us, 300 * counts.answers);
+    }
+
+    #[test]
+    fn a_late_answer_means_that_the_list_is_read() {
+        let counts = play_asking(400, |number| (number > 20) as u32);
+        assert!(counts.left_out < 20 && (3..12).contains(&counts.late), "{counts:?}");
+        // Now and then.
+        let counts = play_asking(400, |number| (number % 50 == 10) as u32);
+        assert!(counts.left_out > 200 && counts.late > 3, "{counts:?}");
+    }
+
+    #[test]
+    fn a_wrong_answer_is_found_before_a_list_is_left_out() {
+        let counts = play_asking(200, |_| 2);
+        assert_eq!((counts.left_out, counts.checked), (0, counts.differed));
+        assert_eq!(counts.register.0, op::FOG_COLOR);
+    }
+
+    #[test]
+    fn a_second_list_or_a_saved_context_needs_the_first() {
+        for second in [(EVENT_LIST_ENQUEUE, [0x0881_0000, 0, 2, 0]), (EVENT_GE_SAVE_CONTEXT, [0x08B0_0000, 0, 0, 0])] {
+            let (mut src, mut cap, mut frame) = (MemSource::new(), Box::new(GeCapture::new()), Box::new(SealedFrame::new()));
+            src.write_words(0x0880_0000, &asked_list(1));
+            src.write_words(0x0881_0000, &asked_list(2));
+            cap.asks.checked(None);
+            cap.follow_only(true, true);
+            cap.handle_ring_event(EVENT_LIST_ENQUEUE, [0x0880_0000, 0, 1, 0], &mut frame, &mut src);
+            assert!(cap.is_put_aside && cap.draw_count == 0);
+            cap.handle_ring_event(second.0, second.1, &mut frame, &mut src);
+            assert!(!cap.is_put_aside && cap.queue_len == 0 && cap.draw_count > 0);
+            assert_eq!(cap.ge.register(op::MATERIAL_AMBIENT), if second.0 == EVENT_LIST_ENQUEUE { 2 } else { 1 });
+        }
+    }
+
+    #[test]
+    fn video_memory_stays_asked_for_while_no_list_is_read() {
+        let (mut src, mut cap, mut frame) = (MemSource::new(), Box::new(GeCapture::new()), Box::new(SealedFrame::new()));
+        src.write_words(0x0880_0000, &asked_list(1));
+        cap.handle_ring_event(EVENT_LIST_ENQUEUE, [0x0880_0000, 0, 1, 0], &mut frame, &mut src);
+        cap.handle_ring_event(EVENT_FRAMEBUFFER_FLIP, [0x0400_0000, 512, 3, 1], &mut frame, &mut src);
+        frame.clear();
+        src.vram_notes.clear();
+        cap.asks.checked(None);
+        cap.follow_only(true, true);
+        cap.handle_ring_event(EVENT_LIST_ENQUEUE, [0x0880_0000, 0, 1, 0], &mut frame, &mut src);
+        assert!(src.vram_notes.is_empty());
+        src.write_words(0x0870_0000, &block_of(&cap.ge, 2));
+        cap.handle_ring_event(EVENT_GE_STATE, [0x0870_0000, 1, 0, 0], &mut frame, &mut src);
+        let asked: u32 = src.vram_notes.iter().filter(|note| note.0 >= 0x0410_0000).map(|note| note.1).sum();
+        assert_eq!(asked, 64 * 64 * 4);
     }
 
     #[test]
