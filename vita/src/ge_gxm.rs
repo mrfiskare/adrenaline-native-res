@@ -11,6 +11,7 @@ use core::sync::atomic::{AtomicBool, AtomicPtr, AtomicU32, AtomicU64, Ordering};
 
 use nativeres_core::command::op;
 use nativeres_core::content_keys::{ContentKeys, Repeats};
+use nativeres_core::drawn_pages::DrawnPages;
 use nativeres_core::event_ring::{self, Next, RawEvent, Ring, RingHeader, RingReader, RingSource};
 use nativeres_core::fallback_reasons::{FallbackTally, Reason};
 use nativeres_core::ge_capture::{
@@ -208,6 +209,7 @@ extern "C" {
     fn nativeres_ge_failure() -> *const GeFailure;
     fn nativeres_ge_memory_version() -> u32;
     fn sceGxmUnmapFragmentUsseMemory(base: *mut c_void) -> i32;
+    fn ge_gxm_sync(backend: *mut c_void, ge: *mut c_void, address: u32, bytes: u32, writing: i32, read: Read, write: Write, memory: *mut c_void) -> i32;
     fn nativeres_ge_submit_present(
         backend: *mut c_void,
         ge: *mut c_void,
@@ -316,6 +318,10 @@ impl Times {
     }
 }
 
+/// Frames since the last report that took pages from the PSP's memory instead
+/// of ge-gxm's older buffers (`drawn_pages`), and the pages.
+static GIVEN_BACK: [AtomicU32; 2] = [const { AtomicU32::new(0) }; 2];
+
 /// What GXM said to a quick program it could not make, 0 for none.
 static QUICK_ERROR: AtomicU32 = AtomicU32::new(0);
 /// What ge-gxm did for the frames since the last report, summed.
@@ -357,6 +363,7 @@ struct GeRuntime {
     presenter: Presenter,
     vram_shadow: *mut u8,
     vram_dirty: [u8; 256],
+    drawn_pages: DrawnPages,
     read_staging: *mut u8,
     last_rendered: u32,
     last_session: u32,
@@ -378,6 +385,7 @@ static RUNTIME: SingleThreaded<GeRuntime> = SingleThreaded::new(GeRuntime {
     presenter: Presenter::new(PacingConfig::default_vita()),
     vram_shadow: null_mut(),
     vram_dirty: [0; 256],
+    drawn_pages: DrawnPages::new(),
     read_staging: null_mut(),
     last_rendered: 0,
     last_session: 0,
@@ -1321,6 +1329,7 @@ unsafe fn worker_submit(
     if reset_first {
         core::ptr::write_bytes(rt.vram_shadow, 0, GE_VRAM_BYTES);
         rt.vram_dirty.fill(0);
+        rt.drawn_pages.clear();
     }
     // What ge-gxm wrote back in an earlier frame may be old by now: the game
     // may have put something else there since. The pages the capture read are
@@ -1340,6 +1349,19 @@ unsafe fn worker_submit(
         miss_bytes: 0,
         miss_write: false,
     };
+    // What the game drew in frames left out since the last one is only in the
+    // PSP's memory: ge-gxm's older buffers must not hide it.
+    let has_gap = frame.frame_number != rt.last_rendered.wrapping_add(1);
+    let user = (&mut view as *mut FrameView).cast();
+    let (backend, ge) = (rt.backend, rt.ge);
+    let given = rt.drawn_pages.start_frame(&frame.snapshot, &frame.drawn, has_gap, |address, bytes| {
+        // Only whole pages, so nothing is read back.
+        ge_gxm_sync(backend, ge, address, bytes, 1, mem_read, mem_write, user);
+    });
+    if given != 0 {
+        GIVEN_BACK[0].fetch_add(1, Ordering::Relaxed);
+        GIVEN_BACK[1].fetch_add(given as u32, Ordering::Relaxed);
+    }
     let (mut surface, mut width, mut height, mut stride, mut fence) = (null(), 0u32, 0u32, 0u32, 0u32);
     // It moves on only when the thread stops, which it does after each frame.
     SUBMIT_RUN.store(crate::threads::run_us() as u32, Ordering::Relaxed);
@@ -2316,6 +2338,13 @@ unsafe extern "C" fn capture_thread(_args: u32, _argp: *mut c_void) -> i32 {
                     catch_ups[0], catch_ups[1], longest_event.0, longest_event.1, longest_event.2
                 ));
                 (catch_ups, longest_event) = ([0; 2], (0, 0, 0));
+                let [given_frames, given_pages] = GIVEN_BACK.each_ref().map(|sum| sum.swap(0, Ordering::Relaxed));
+                if given_frames != 0 {
+                    user_log::report(format_args!(
+                        "OK: ge-gxm {} KB of video memory in {} frames taken from the PSP, as the game drew it in frames left out",
+                        given_pages, given_frames
+                    ));
+                }
                 let live = LIVE_READS.count.swap(0, Ordering::Relaxed);
                 if live != 0 {
                     user_log::report(format_args!(
