@@ -103,13 +103,25 @@ HOT_GE = [
 ]
 
 
+def demangled(symbols, candidates):
+    """Their names, by the first of these tools that knows Rust's newer names:
+    binutils 2.34, which comes with some vitasdks, prints them unchanged."""
+    for tool in candidates:
+        try:
+            known = subprocess.run([tool], input="_RNvCs1234_7mycrate3foo", capture_output=True, text=True).stdout
+        except FileNotFoundError:
+            continue
+        if "mycrate" in known and "::foo" in known:
+            return subprocess.run([tool], input="\n".join(symbols), capture_output=True, text=True, check=True).stdout.split("\n")
+    sys.exit("%s: none of %s reads Rust's symbol names; binutils 2.36 or later has one that does" % (sys.argv[0], ", ".join(candidates)))
+
+
 def main():
     library, out = sys.argv[1:3]
     legacy = '--legacy' in sys.argv[3:]
     headers = subprocess.run(["arm-vita-eabi-objdump", "-h", library], capture_output=True, text=True, check=True).stdout
     sections = sorted(set(re.findall(r" (\.text\.[^ \n]+)", headers)))
-    names = subprocess.run(["arm-vita-eabi-c++filt"], input="\n".join(s[len(".text."):] for s in sections),
-                           capture_output=True, text=True, check=True).stdout.split("\n")
+    names = demangled([s[len(".text."):] for s in sections], ["arm-vita-eabi-c++filt", "c++filt", "rustfilt"])
     names = [re.sub(r"\[[0-9a-f]+\]", "", name) for name in names]
     placed = []
     has_ge = any("GeCapture>::walk_front::<" in name for name in names)
