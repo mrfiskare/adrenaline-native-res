@@ -1182,16 +1182,25 @@ const PROFILE: usize = 42;
 extern "C" {
     fn ge_profile_take(out: *mut [u32; PROFILE]);
     fn ge_profile_kinds(out: *mut [[u32; 5]; KINDS]);
+    fn ge_profile_fallbacks(out: *mut [[u32; 3]; FALLBACKS.len()]);
 }
 
 /// Kinds of draws with their vertices on the CPU (ge.h, `ge_profile_kinds`).
 #[cfg(feature = "ge-profile")]
 const KINDS: usize = 16;
+/// Why textured triangles stayed there (ge.h, `ge_profile_fallbacks`).
+#[cfg(feature = "ge-profile")]
+const FALLBACKS: [&str; 22] = [
+    "unclassified", "meshes off", "too few vertices", "clear", "format", "morph", "flat", "row spill", "feedback", "fog", "transform",
+    "packing unavailable", "unpacked part", "numeric bounds", "clip w", "near plane", "far plane", "side plane", "screen", "tall", "depth", "mixed",
+];
 
 /// The kinds and how many frames they are of: the drawing thread puts them
 /// here when none are left, the capture thread logs them.
 #[cfg(feature = "ge-profile")]
 static KIND_SUMS: [[AtomicU32; 5]; KINDS] = [const { [const { AtomicU32::new(0) }; 5] }; KINDS];
+#[cfg(feature = "ge-profile")]
+static FALLBACK_SUMS: [[AtomicU32; 3]; FALLBACKS.len()] = [const { [const { AtomicU32::new(0) }; 3] }; FALLBACKS.len()];
 #[cfg(feature = "ge-profile")]
 static KIND_FRAMES: AtomicU32 = AtomicU32::new(0);
 #[cfg(feature = "ge-profile")]
@@ -1207,6 +1216,11 @@ unsafe fn note_kinds() {
     let mut kinds = [[0; 5]; KINDS];
     ge_profile_kinds(&mut kinds);
     for (sum, value) in KIND_SUMS.iter().flatten().zip(kinds.iter().flatten()) {
+        sum.store(*value, Ordering::Relaxed);
+    }
+    let mut fallbacks = [[0; 3]; FALLBACKS.len()];
+    ge_profile_fallbacks(&mut fallbacks);
+    for (sum, value) in FALLBACK_SUMS.iter().flatten().zip(fallbacks.iter().flatten()) {
         sum.store(*value, Ordering::Relaxed);
     }
     KINDS_SINCE.store(0, Ordering::Relaxed);
@@ -1225,6 +1239,15 @@ fn report_kinds() {
             user_log::report(format_args!(
                 "OK: ge-gxm profile, kind {:#x} on the CPU, in {} frames: {} draws, {} vertices, {} given away, {} us",
                 key - 1, frames, draws, vertices, calls, us
+            ));
+        }
+    }
+    for (why, sums) in FALLBACKS.iter().zip(&FALLBACK_SUMS) {
+        let [draws, vertices, us] = sums.each_ref().map(|sum| sum.load(Ordering::Relaxed));
+        if draws != 0 {
+            user_log::report(format_args!(
+                "OK: ge-gxm profile, on the CPU for \"{}\", in {} frames: {} draws, {} vertices, {} us",
+                why, frames, draws, vertices, us
             ));
         }
     }
