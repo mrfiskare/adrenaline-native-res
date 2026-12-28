@@ -33,7 +33,7 @@ def main():
     p.add_argument('--ge-gxm-candidate', help='test an exact renderer revision without advancing the lock')
     p.add_argument('--ge-oracle', action='store_true', help='private oracle capture build; not for performance measurement')
     p.add_argument('--ge-profile', action='store_true', help="times ge-gxm's front end; its clocks cost time themselves")
-    p.add_argument('--ge-caches', action='store_true', help='keeps draw states and models from frame to frame; experimental')
+    p.add_argument('--ge-caches', action='store_true', help='keeps models from frame to frame; experimental')
     p.add_argument('--working-tree', action='store_true', help='development only; hashes sources and marks build dirty')
     a = p.parse_args()
     bench = a.bench.resolve()

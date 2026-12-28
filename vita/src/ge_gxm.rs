@@ -108,7 +108,8 @@ const GE_ARENA_BYTES: u32 = 4 * 1024 * 1024;
 /// to frame, in builds that keep them: those are not copied into the rest.
 const GE_MESHES_BYTES: u32 = if cfg!(feature = "ge-caches") { 1536 * 1024 } else { 0 };
 /// What ge-gxm does with a list (ge.h, `GE_QUICK` and those after it).
-const GE_MODE: i32 = 1 | 2 | if cfg!(feature = "ge-caches") { 4 | 8 } else { 0 };
+/// Its store of draw states (4) stays off: in recorded frames it saves nothing.
+const GE_MODE: i32 = 1 | 2 | if cfg!(feature = "ge-caches") { 8 } else { 0 };
 /// ge-gxm's buffers: two screens with their depth take 7 of it at twice the
 /// PSP's size, and what a game draws besides needs room too: with 16, God of
 /// War's level had to bring one back from memory in each frame. The CPU reads
