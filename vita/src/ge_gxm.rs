@@ -2234,7 +2234,8 @@ unsafe extern "C" fn capture_thread(_args: u32, _argp: *mut c_void) -> i32 {
                 }
             }
             let followed = capture.follows_only();
-            capture.follow_only(game_pace.frame_done(sys::now_us() as u32, &RENDERER_PACE, reader.newer_frame_waiting(&ring)));
+            let is_over = reader.newer_frame_waiting(&ring);
+            capture.follow_only(game_pace.frame_done(sys::now_us() as u32, &RENDERER_PACE, is_over), !is_over);
             if followed {
                 FOLLOWED_TIMES.note(frame_cpu_us);
             } else {
@@ -2293,6 +2294,14 @@ unsafe extern "C" fn capture_thread(_args: u32, _argp: *mut c_void) -> i32 {
                     user_log::report(format_args!(
                         "OK: ge-gxm {} of {} frames were not copied, the renderer was still busy or the game ahead: {} us each, {} the longest; {} display passes waited for a newer frame",
                         followed, followed + captures, followed_us, followed_most, LEFT_WAITING.swap(0, Ordering::Relaxed)
+                    ));
+                }
+                let asks = capture.take_ask_counts();
+                if asks.answers != 0 {
+                    let (register, ours, theirs) = asks.register;
+                    user_log::report(format_args!(
+                        "OK: ge-gxm GE state asked for instead of reading the list in {} frames, {} answers too late; {} checked, {} differed (register {:02x}: {:06x}, the GE's {:06x}); {} us each on the PSP",
+                        asks.left_out, asks.late, asks.checked, asks.differed, register, ours, theirs, asks.psp_us / asks.answers
                     ));
                 }
                 let run = crate::threads::run_us();
