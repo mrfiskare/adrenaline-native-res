@@ -14,7 +14,9 @@ hashes left out), so new hashes or generic arguments don't matter; a
 pattern that matches nothing is only reported. Functions generic over the
 PSP memory are taken in the live capture's instantiation (VitaBlocks) only.
 
-    python3 scripts/hot-order.py <lib.a> <out.ld>
+    python3 scripts/hot-order.py <lib.a> <out.ld> [--legacy] [--then <file>]
+
+--then: a file with the names of more sections, one a line, to put after them.
 """
 import re
 import subprocess
@@ -85,6 +87,9 @@ def main():
         if not found:
             print(f"hot-order: nothing matches {pattern}", file=sys.stderr)
         placed.extend(found)
+    if '--then' in sys.argv[3:]:
+        with open(sys.argv[sys.argv.index('--then') + 1]) as file:
+            placed.extend(s for s in file.read().split() if s not in placed)
     with open(out, "w") as file:
         file.write("/* Written by scripts/hot-order.py: the capture thread's per-batch code first. */\n")
         file.write("SECTIONS { .text.hot : {\n" if legacy else ".text : {\n")

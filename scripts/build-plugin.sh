@@ -50,7 +50,8 @@ cargo $NIGHTLY build --release -p nativeres-plugin --target $VITA_TARGET \
 # is imported weak, and nothing calls a library before it is there.
 #
 # The capture thread's per-batch code is linked first, together, so it
-# misses the instruction cache less (scripts/hot-order.py explains).
+# misses the instruction cache less (scripts/hot-order.py explains). What
+# ge-gxm's thread runs for every draw follows, in the order of its own tool.
 #
 # vita-elf-create appends ~4 KiB of module tables after the code; code
 # ending within that of the next 64 KiB boundary fails ("segment 1
@@ -63,7 +64,13 @@ else
   ORDER="-Wl,-T,$OUT/hot-order.ld"
   LEGACY=--legacy
 fi
-python3 scripts/hot-order.py target/$VITA_TARGET/release/libnativeres_plugin.a "$OUT/hot-order.ld" $LEGACY
+GE_ORDER=
+if [ -n "$GE_OBJECT" ]; then
+  GE_ORDER="$OUT/ge-hot-sections"
+  python3 target/ge-gxm/source/tools/hot_order.py $GE_OBJECT > "$GE_ORDER"
+  test -s "$GE_ORDER"
+fi
+python3 scripts/hot-order.py target/$VITA_TARGET/release/libnativeres_plugin.a "$OUT/hot-order.ld" $LEGACY ${GE_ORDER:+--then "$GE_ORDER"}
 arm-vita-eabi-gcc -Wl,-q -nostartfiles -nostdlib \
   -Wl,-u,module_start -Wl,-u,module_stop -Wl,-e,module_start -Wl,-z,noexecstack \
   "$ORDER" \
