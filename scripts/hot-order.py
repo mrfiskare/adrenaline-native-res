@@ -70,6 +70,38 @@ HOT = [
     r"^(__aeabi_mem\w*|memcpy|memset|memmove|memcmp)$",
 ]
 
+# The same for a plugin with ge-gxm, whose capture (core/src/ge_capture.rs)
+# takes the recorder's place: 34 KB. What it runs for every list and draw comes
+# first (20 KB), what it runs for new state and pages after that.
+HOT_GE = [
+    r"GeCapture>::walk_front::<",
+    r"ListWindow>::refill::<nativeres_core::ge_writes::",
+    r"ge_writes::Overlaid<.* as .*PspMemory>::(borrow_words|read_words|read_u32)$",
+    r"ge_writes::GeWrites>::(redirected_run|run_from)$",
+    r"HarvestMemory<.* as .*PspMemory>::(read_words|read_u32)$",
+    r"PageSnapshot>::note_used$",
+    r"HarvestMemory<.*>>::refresh_lines$",
+    r"SyncVisitor as .*CommandVisitor>::(enter_list|visit_prims)::<",
+    r"ge_capture::harvest_vertices::<",
+    r"HarvestMemory<.*>>::hold_waiting$",
+    r"VertexFormat>::layout$",
+    r"GeState>::upload_matrix_run$",
+    r"Matrices>::upload$",
+    r"SyncVisitor as .*CommandVisitor>::visit::<",
+    r"SyncVisitor>::harvest_new_state::<",
+    r"ge_capture::texture_bytes_for_level$",
+    r"HarvestMemory<.*>>::hold_range$",
+    r"ge_capture::touch_lines::<",
+    r"ge_writes::Overlaid<.* as .*PspMemory>::write_u32$",
+    r"ge_writes::GeWrites>::note_source$",
+    r"PageSnapshot>::store$",
+    r"HarvestMemory<.*>>::(copy_ahead|copy_pages|read_through)$",
+    r"LiveSource as .*HarvestSource>::(read_lines|read_pages)$",
+    r"nativeres_vita::platform::psp_copy$",
+    r"^compiler_builtins::(mem|arm)::",
+    r"^(__aeabi_mem\w*|memcpy|memset|memmove|memcmp)$",
+]
+
 
 def main():
     library, out = sys.argv[1:3]
@@ -80,7 +112,8 @@ def main():
                            capture_output=True, text=True, check=True).stdout.split("\n")
     names = [re.sub(r"\[[0-9a-f]+\]", "", name) for name in names]
     placed = []
-    for pattern in HOT:
+    has_ge = any("GeCapture>::walk_front::<" in name for name in names)
+    for pattern in HOT_GE if has_ge else HOT:
         regex = re.compile(pattern)
         found = [s for s, n in zip(sections, names)
                  if regex.search(n) and ("BlockCache<" not in n or "VitaBlocks" in n) and s not in placed]
