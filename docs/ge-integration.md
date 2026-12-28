@@ -54,6 +54,7 @@ OK: ge-gxm times since the last report, average/longest us: submit 9000/21000 (5
 OK: ge-gxm work per frame: 900 draws (12.0 loads) in 300 submissions, 9.0 scenes, 0.0 copies, 0.0 readbacks (0.0 of depth) of 0 pixels, 0.0 waits of 0 us in all, 200 KB vertices, 900 KB textures (3.5 decoded), 0.0 buffers made room
 OK: ge-gxm submit per frame: 9000 us in the backend's draws, waits included; its thread ran 41000 us
 OK: ge-gxm capture per frame: 20 copies of pages by the CPU (90 KB), 6 by DMA (400 KB), 30 of lines (4 KB), 0 us waiting for video memory
+OK: ge-gxm GE state asked for instead of reading the list in 700 frames, 0 answers too late; 22 checked, 0 differed (register 00: 000000, the GE's 000000); 400 us each on the PSP
 OK: ge-gxm lists called per frame: 340, of them 250 as before in the frame (47500 words not read again)
 OK: ge-gxm capture of one frame in 8: 3000 us for 12 events; 500 us copying by the CPU, 900 us by DMA, 20 us lines; its thread ran 2500 us per frame of the game
 OK: ge-gxm GE state: 3 answers from the PSP, the last corrected 0 registers
@@ -68,6 +69,10 @@ While the renderer needs longer for a frame than the game for several, those it 
 the capture only follows the GE's state in them, and copies whole frames again before the renderer asks
 (`core/src/capture_pacing.rs`). The log then says how many of the frames that were.
 The same goes for frames that the game has already gone on from.
+Of such a frame only the GE's state after it matters. If the game sends one list and waits for it before it
+shows the frame, the capture doesn't read that list but asks the PSP side for the state (`core/src/state_asks.rs`,
+`GE state asked for instead of reading the list`). Before the first such frame and after every 32 it reads the
+list too and compares; a difference or a late answer stops it for a while, longer each time.
 If the renderer asks sooner than expected, it leaves the old frame that waits and draws the next one instead,
 two or three frames of the game later (`display passes waited for a newer frame`).
 
