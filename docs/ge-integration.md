@@ -54,6 +54,7 @@ OK: ge-gxm times since the last report, average/longest us: submit 9000/21000 (5
 OK: ge-gxm work per frame: 900 draws (12.0 loads) in 300 submissions, 9.0 scenes, 0.0 copies, 0.0 readbacks (0.0 of depth) of 0 pixels, 0.0 waits of 0 us in all, 200 KB vertices, 900 KB textures (3.5 decoded), 0.0 buffers made room
 OK: ge-gxm submit per frame: 9000 us in the backend's draws, waits included; its thread ran 41000 us
 OK: ge-gxm capture per frame: 20 copies of pages by the CPU (90 KB), 6 by DMA (400 KB), 30 of lines (4 KB), 0 us waiting for video memory
+OK: ge-gxm lists called per frame: 340, of them 250 as before in the frame (47500 words not read again)
 OK: ge-gxm capture of one frame in 8: 3000 us for 12 events; 500 us copying by the CPU, 900 us by DMA, 20 us lines; its thread ran 2500 us per frame of the game
 OK: ge-gxm GE state: 3 answers from the PSP, the last corrected 0 registers
 OK: ge-gxm read what the capture lacked 2 times, 150 KB in all, last at 0893f100
@@ -80,7 +81,12 @@ the same bytes as in the one drawn before, wherever they lay. That is what cache
 save. The keys for such caches (`core/src/content_keys.rs`, `mem_same`) are made from the bytes, 128 bits
 long; what is reused by them should still be compared with the bytes now and then, and logged if it differs.
 
-The next line times the copies in every eighth frame. The rest of its time is reading the lists, or other
+`lists called per frame`: a list that is called again before the game's next event, with the same
+addresses, vertex type, texture and target, is not read again: its memory is held since the first call, and
+the GE's registers are left as it left them (`core/src/call_memo.rs`). Lists that call others, upload
+matrices or copy memory are always read.
+
+`capture of one frame in 8` times the copies in every eighth frame. The rest of its time is reading the lists, or other
 threads' turns: much less run than taken means that the capture waited for a core.
 
 A frame with several reasons counts for each; the six most frequent are named
