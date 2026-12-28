@@ -176,6 +176,8 @@ extern "C" {
     fn ge_profile_clock(clock: Option<extern "C" fn() -> u32>);
     #[cfg(feature = "ge-profile")]
     fn ge_profile_frame();
+    #[cfg(feature = "ge-profile")]
+    fn ge_gxm_set_scenes(backend: *mut c_void, ended: Option<unsafe extern "C" fn(*const Scene)>);
     fn ge_gxm_quick_error(backend: *const c_void) -> i32;
     fn ge_gxm_create(
         out: *mut *mut c_void,
@@ -1212,6 +1214,50 @@ fn report_kinds() {
     KIND_FRAMES.store(0, Ordering::Release);
 }
 
+/// One scene as the GPU drew it (ge_gxm.h, `GeGxmScene`).
+#[cfg(feature = "ge-profile")]
+#[repr(C)]
+#[derive(Clone, Copy)]
+struct Scene {
+    width: u32, height: u32, address: u32, format: u32, draws: u32, submits: u32, meshes: u32, vertex_bytes: u32,
+    end_us: u32, vertex_us: u32, pixel_us: u32,
+}
+/// The scenes of one frame in `SCENES_EVERY`: ge-gxm then waits for each by
+/// itself, so that frame takes longer than the others.
+#[cfg(feature = "ge-profile")]
+const SCENES_EVERY: u32 = 100;
+#[cfg(feature = "ge-profile")]
+const SCENES: usize = 64;
+#[cfg(feature = "ge-profile")]
+static mut SCENE_LOG: [Scene; SCENES] = [Scene { width: 0, height: 0, address: 0, format: 0, draws: 0, submits: 0, meshes: 0,
+    vertex_bytes: 0, end_us: 0, vertex_us: 0, pixel_us: 0 }; SCENES];
+#[cfg(feature = "ge-profile")]
+static SCENES_SEEN: AtomicU32 = AtomicU32::new(0);
+#[cfg(feature = "ge-profile")]
+static SCENE_FRAMES: AtomicU32 = AtomicU32::new(0);
+
+/// By whichever thread ends the scenes, one after the other.
+#[cfg(feature = "ge-profile")]
+unsafe extern "C" fn note_scene(scene: *const Scene) {
+    let at = SCENES_SEEN.fetch_add(1, Ordering::AcqRel) as usize;
+    if at < SCENES {
+        (&raw mut SCENE_LOG).cast::<Scene>().add(at).write(*scene);
+    }
+}
+
+/// Once the frame that was looked into has ended.
+#[cfg(feature = "ge-profile")]
+unsafe fn log_scenes(frame: u32) {
+    let seen = SCENES_SEEN.load(Ordering::Acquire) as usize;
+    for at in 0..seen.min(SCENES) {
+        let s = (&raw const SCENE_LOG).cast::<Scene>().add(at).read();
+        user_log::line(format_args!(
+            "OK: ge-gxm scene {} of {}, frame {}: {:08x} {}x{} format {}, {} draws in {}, {} meshes, {} vertex bytes, us: end {}, vertices {}, pixels {}",
+            at + 1, seen, frame, s.address, s.width, s.height, s.format, s.draws, s.submits, s.meshes, s.vertex_bytes, s.end_us, s.vertex_us, s.pixel_us
+        ));
+    }
+}
+
 #[cfg(feature = "ge-profile")]
 extern "C" fn profile_clock() -> u32 {
     sys::now_us() as u32
@@ -1288,6 +1334,13 @@ unsafe fn worker_submit(
     let (mut surface, mut width, mut height, mut stride, mut fence) = (null(), 0u32, 0u32, 0u32, 0u32);
     // It moves on only when the thread stops, which it does after each frame.
     SUBMIT_RUN.store(crate::threads::run_us() as u32, Ordering::Relaxed);
+    #[cfg(feature = "ge-profile")]
+    let look = SCENE_FRAMES.fetch_add(1, Ordering::Relaxed) % SCENES_EVERY == SCENES_EVERY - 1;
+    #[cfg(feature = "ge-profile")]
+    {
+        SCENES_SEEN.store(0, Ordering::Release);
+        ge_gxm_set_scenes(rt.backend, if look { Some(note_scene) } else { None });
+    }
     let started = sys::now_us();
     let rc = nativeres_ge_submit_present(
         rt.backend,
@@ -1309,6 +1362,11 @@ unsafe fn worker_submit(
         &mut fence,
     );
     SUBMIT_TIMES.note(sys::now_us().wrapping_sub(started));
+    #[cfg(feature = "ge-profile")]
+    if look {
+        ge_gxm_set_scenes(rt.backend, None);
+        log_scenes(frame.frame_number);
+    }
     #[cfg(feature = "ge-profile")]
     {
         ge_profile_frame();
