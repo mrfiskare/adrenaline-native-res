@@ -186,11 +186,11 @@ static uint32_t compare(const char *tag, unsigned color, const char *what) {
 
 static void counted(const char *tag, const char *what, const KzCounts *c) {
     probe_log("M1_COUNT tag=%s what=%s draws=%u skipped=%u missing=%04x states=%u vertex_programs=%u fragment_programs=%u textures=%u scissors=%u uniform_bytes=%u\n"
-              "M1_TEXTURE tag=%s what=%s looked_up=%u converted=%u converted_bytes=%u palettes=%u hashed_bytes=%u copied_bytes=%u us_texture=%u us_vertex=%u kept_bytes=%u remembered=%u\n",
+              "M1_TEXTURE tag=%s what=%s looked_up=%u converted=%u converted_bytes=%u palettes=%u hashed_bytes=%u copied_bytes=%u us_texture=%u us_vertex=%u kept_bytes=%u remembered=%u us_pixel=%u us_draw=%u\n",
         tag, what, (unsigned)c->draws, (unsigned)c->skipped, (unsigned)c->missing, (unsigned)c->states, (unsigned)c->vertex_programs, (unsigned)c->fragment_programs,
         (unsigned)c->textures, (unsigned)c->scissors, (unsigned)c->uniform_bytes,
         tag, what, (unsigned)c->looked_up, (unsigned)c->converted, (unsigned)c->converted_bytes, (unsigned)c->palettes, (unsigned)c->hashed_bytes, (unsigned)c->copied_bytes,
-        (unsigned)c->us_texture, (unsigned)c->us_vertex, (unsigned)kz_render_texel_bytes(), (unsigned)c->remembered);
+        (unsigned)c->us_texture, (unsigned)c->us_vertex, (unsigned)kz_render_texel_bytes(), (unsigned)c->remembered, (unsigned)c->us_pixel, (unsigned)c->us_draw);
 }
 static void timed(const char *tag, const char *what, uint32_t *us, unsigned n) {
     uint32_t least, middle, most;
@@ -308,6 +308,21 @@ static int run(const char *tag, const char *path, uint32_t picture) {
     const uint32_t again = compare(tag, 1, "repeated");
     if (g_gpu.dump_pixels && again != crc) probe_write_pixf_rect(picture + 2u, S.picture, KZ_W, KZ_H, KZ_W);
     if (again != crc) probe_log("M1_NOTE tag=%s the repeated picture differs from the first\n", tag);
+
+    /* Where grouping's time goes: reading the list alone (no draw is into this
+     * target), and all of it with the indices into the CPU's own memory. */
+    probe_log("STEP tag=%s parts of grouping\n", tag);
+    uint16_t *own = malloc(INDICES * 2u);
+    if (own) {
+        const KzOut kept = s->out;
+        for (unsigned k = 0; k < reps; ++k) { a = now(); kz_group(s->list, S.h.words, S.ram.ptr, S.h.memory, KZ_RAM_BASE, 0x1ffff0u, 1, &s->work, &s->out, &s->stats); us[0][k] = now() - a; }
+        timed(tag, "group_only_read", us[0], reps);
+        s->out.index = own;
+        for (unsigned k = 0; k < reps; ++k) { a = now(); kz_group(s->list, S.h.words, S.ram.ptr, S.h.memory, KZ_RAM_BASE, S.h.address, 1, &s->work, &s->out, &s->stats); us[0][k] = now() - a; }
+        timed(tag, "group_cached_indices", us[0], reps);
+        s->out = kept;
+        free(own);
+    }
 
     probe_log("STEP tag=%s two cores\n", tag);
     if ((rc = two_cores(tag, 1, g_gpu.fast_mode ? 10u : 100u)) != 0) goto done;

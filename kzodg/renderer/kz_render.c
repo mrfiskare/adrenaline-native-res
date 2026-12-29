@@ -442,6 +442,7 @@ int kz_render_scene(const KzTarget *to, const KzMemory *mem, const KzOut *out, c
         const uint8_t *base = g->kind == KZ_SPRITES ? out->corner + g->base : mem->ram + (g->base - KZ_RAM_BASE);
         if (g->kind != KZ_SPRITES && (g->base < KZ_RAM_BASE || g->base - KZ_RAM_BASE >= mem->ram_bytes)) { ++c->skipped; continue; }
 
+        const uint64_t began = to->timed ? sceKernelGetProcessTimeWide() : 0;
         const int new_pixel = (todo & KZ_PIXEL) || p.clear_stencil; /* its value is in the vertices */
         if (new_pixel) {
             ++c->states;
@@ -491,6 +492,7 @@ int kz_render_scene(const KzTarget *to, const KzMemory *mem, const KzOut *out, c
                 held_stencil[0] = st[0]; held_stencil[1] = st[1];
             }
         }
+        if (to->timed) c->us_pixel += (uint32_t)(sceKernelGetProcessTimeWide() - began);
         if (p.textured && ((todo & KZ_TEXTURE) || e.transfer != transfers || e.write != writes)) {
             const uint64_t a = to->timed ? sceKernelGetProcessTimeWide() : 0;
             SceGxmTexture t;
@@ -531,7 +533,9 @@ int kz_render_scene(const KzTarget *to, const KzMemory *mem, const KzOut *out, c
         }
         todo &= KZ_TEXTURE; /* waits as long as nothing is textured */
         if ((rc = sceGxmSetVertexStream(ctx, 0, base)) != 0) goto end;
+        const uint64_t drawn = to->timed ? sceKernelGetProcessTimeWide() : 0;
         if ((rc = sceGxmDraw(ctx, SCE_GXM_PRIMITIVE_TRIANGLES, SCE_GXM_INDEX_FORMAT_U16, out->index + g->first, g->count)) != 0) goto end;
+        if (to->timed) c->us_draw += (uint32_t)(sceKernelGetProcessTimeWide() - drawn);
         ++c->draws;
     }
 end:;
