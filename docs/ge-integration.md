@@ -90,11 +90,6 @@ out the frames finished meanwhile and goes on with the game's current one (`caug
 frame or two until the GE's state is known again. Without that, one long hang kept it behind for seconds.
 `its longest event` says what took longest, by the types in `core/src/event_ring.rs`.
 
-`memory as in the frame drawn before` looks at one of 64 drawn frames: how much of the memory it used held
-the same bytes as in the one drawn before, wherever they lay. That is what caches of prepared models can
-save. The keys for such caches (`core/src/content_keys.rs`, `mem_same`) are made from the bytes, 128 bits
-long; what is reused by them should still be compared with the bytes now and then, and logged if it differs.
-
 `lists called per frame`: a list that is called again before the game's next event, with the same
 addresses, vertex type, texture and target, is not read again: its memory is held since the first call, and
 the GE's registers are left as it left them (`core/src/call_memo.rs`). Lists that call others, upload

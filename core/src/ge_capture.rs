@@ -432,29 +432,10 @@ impl PageSnapshot {
             })
     }
 
-    /// The page at a place in the snapshot (`index_in_version`).
-    pub(crate) fn page(&self, index: usize) -> &[u8; PAGE_SIZE] {
-        &self.pages[index]
-    }
-
     /// The pages in video memory it holds, counted from its start.
     fn vram_pages(&self) -> impl Iterator<Item = usize> + '_ {
         let addresses = self.addresses[..self.count as usize].iter();
         addresses.filter(|address| (VRAM_START..VRAM_END).contains(address)).map(|address| (address - VRAM_START) as usize / PAGE_SIZE % VRAM_PAGES)
-    }
-
-    /// The pages in PSP RAM that the frame used, and whether for textures.
-    pub(crate) fn used_pages(&self) -> impl Iterator<Item = (usize, bool)> + '_ {
-        let in_ram = |&index: &usize| self.addresses[index] >= RAM_START && self.is_used(index);
-        (0..self.count as usize).filter(in_ram).map(|index| (index, self.textured[index]))
-    }
-
-    #[cfg(test)]
-    pub(crate) fn insert_used_page(&mut self, page_addr: u32, data: &[u8; PAGE_SIZE], is_texture: bool) {
-        assert!(self.insert_page(page_addr, data));
-        let index = self.index_of(page_addr).unwrap();
-        self.note_used(index, 0, 4);
-        self.textured[index] = is_texture;
     }
 
     /// False: copied ahead for the draws to come (`UsedPages`), or in video
