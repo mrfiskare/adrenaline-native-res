@@ -51,6 +51,12 @@ impl VramPages {
         self.0[page / 32] &= !(1 << (page % 32));
     }
 
+    pub fn add(&mut self, other: &Self) {
+        for (bits, more) in self.0.iter_mut().zip(&other.0) {
+            *bits |= more;
+        }
+    }
+
     /// The pages of `bytes` bytes from `address` on, up to the end of video
     /// memory.
     pub fn insert_range(&mut self, address: u32, bytes: u32) {

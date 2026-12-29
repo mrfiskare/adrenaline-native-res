@@ -84,7 +84,7 @@ struct SubmitStep {
 /// readbacks of depth, microseconds in the backend's draws (with their waits),
 /// draws whose vertices the GPU moves.
 type GeWork = [u32; GE_WORK];
-const GE_WORK: usize = 24;
+const GE_WORK: usize = 26;
 
 /// `NativeresGeFailure` (vita/ge-gxm/frame.h).
 #[repr(C)]
@@ -2351,7 +2351,7 @@ unsafe extern "C" fn capture_thread(_args: u32, _argp: *mut c_void) -> i32 {
                 let [given_frames, given_pages] = GIVEN_BACK.each_ref().map(|sum| sum.swap(0, Ordering::Relaxed));
                 if given_frames != 0 {
                     user_log::report(format_args!(
-                        "OK: ge-gxm {} KB of video memory in {} frames taken from the PSP, as the game drew it in frames left out",
+                        "OK: ge-gxm {} KB of video memory in {} frames taken from the PSP, as the game drew it in frames ge-gxm did not draw",
                         given_pages, given_frames
                     ));
                 }
@@ -2380,8 +2380,8 @@ unsafe extern "C" fn capture_thread(_args: u32, _argp: *mut c_void) -> i32 {
                     work[14], work[16], ran / submits.max(1)
                 ));
                 user_log::report(format_args!(
-                    "OK: ge-gxm waits for the GPU per frame: {} us for scenes (at most {} behind), {} us for GXM's rings, {} us for the arena",
-                    work[19], GE_AHEAD, work[20], work[21]
+                    "OK: ge-gxm waits for the GPU per frame: {} us for scenes (at most {} behind), {} us for GXM's rings, {} us for the arena; {} us of all waits held up the walk itself; beginning scenes took {} us",
+                    work[19], GE_AHEAD, work[20], work[21], work[24], work[25]
                 ));
                 user_log::report(format_args!(
                     "OK: ge-gxm held the last native picture over {} frames it could not draw, gave it up for the PSP's own {} times",

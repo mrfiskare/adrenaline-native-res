@@ -58,7 +58,7 @@ OK: ge-gxm GE state asked for instead of reading the list in 700 frames, 0 answe
 OK: ge-gxm lists called per frame: 340, of them 250 as before in the frame (47500 words not read again)
 OK: ge-gxm capture of one frame in 8: 3000 us for 12 events; 500 us copying by the CPU, 900 us by DMA, 20 us lines; its thread ran 2500 us per frame of the game
 OK: ge-gxm GE state: 3 answers from the PSP, the last corrected 0 registers
-OK: ge-gxm 544 KB of video memory in 1 frames taken from the PSP, as the game drew it in frames left out
+OK: ge-gxm 544 KB of video memory in 1 frames taken from the PSP, as the game drew it in frames ge-gxm did not draw
 OK: ge-gxm read what the capture lacked 2 times, 150 KB in all, last at 0893f100
 OK: ge-gxm memory rewritten between draws in 40 frames: 900 times, 0 changes left out
 ```
@@ -77,6 +77,9 @@ Of such a frame only the GE's state after it matters. If the game sends one list
 shows the frame, the capture doesn't read that list but asks the PSP side for the state (`core/src/state_asks.rs`,
 `GE state asked for instead of reading the list`). Before the first such frame and after every 32 it reads the
 list too and compares; a difference or a late answer stops it for a while, longer each time.
+In such a frame the capture asks the PSP side for the video memory that the last whole frame read, and every few
+frames for what the whole frames before it read (`core/src/kept_vram.rs`): what nobody asks for in 16 frames is stale,
+and the next whole frame would wait for it and may be lost (`read failed`).
 What the game draws in a frame left out is only in the PSP's video memory, while ge-gxm would go on showing
 an older buffer of its own there. So a place that a frame reads but doesn't draw into is given back to the PSP's
 memory if a frame was left out since ge-gxm drew it and the PSP's bytes there aren't the known ones
