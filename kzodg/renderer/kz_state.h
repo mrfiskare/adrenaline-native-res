@@ -23,7 +23,7 @@ enum {
 };
 
 typedef struct {
-    uint8_t func, tcc, fog, test, fix;   /* the fragment program */
+    uint8_t func, tcc, fog, test, fix, lod;   /* the fragment program */
     uint8_t op, src, dst;                /* blending */
     uint8_t write_r, write_g, write_b;
     uint8_t depth_func, depth_write;     /* 0..7 as the GE counts them */
@@ -32,7 +32,7 @@ typedef struct {
     uint8_t clear, clear_stencil;        /* clear_stencil: the vertex's alpha becomes the stencil */
     uint8_t textured, nothing;           /* nothing: draws nothing at all */
     uint16_t left, top, right, bottom;   /* PSP pixels, the last ones included */
-    float uniform[4][4];                 /* test, env, fixColor, fixAlpha */
+    float uniform[5][4];                 /* test, env, fixColor, fixAlpha, lod */
     uint32_t missing;
 } KzPixel;
 
@@ -45,8 +45,8 @@ typedef struct {
 static inline float kz_f24(uint32_t val) { uint32_t u = val << 8; float f; memcpy(&f, &u, 4); return f; }
 static inline void kz_rgb(float *to, uint32_t c) { for (int i = 0; i < 3; ++i) to[i] = (float)(c >> (8 * i) & 255u) * (1.0f / 255.0f); }
 
-static inline uint32_t kz_program_index(const KzPixel *p) { /* 0..87 */
-    return ((p->func ? p->func * 2u - 1u + p->tcc : 0u) << 3) | (uint32_t)p->fog << 2 | (uint32_t)p->test << 1 | p->fix;
+static inline uint32_t kz_program_index(const KzPixel *p) { /* 0..167 */
+    return (p->lod ? 80u : 0u) + (((p->func ? p->func * 2u - 1u + p->tcc : 0u) << 3) | (uint32_t)p->fog << 2 | (uint32_t)p->test << 1 | p->fix);
 }
 
 /* The part of one side's factor that GXM lacks. */
@@ -106,7 +106,7 @@ static inline void kz_blend(uint32_t mode, uint32_t fix_a, uint32_t fix_b, KzPix
 
 /* The texture's own part of `missing`. */
 static inline uint32_t kz_texture_missing(const uint32_t *r) {
-    return (r[0xc6] & 4u) && (r[0xc2] >> 16 & 7u) && (r[0xc8] & 3u) != 0u ? KZ_MISS_LOD : 0u;
+    return (r[0xc6] & 4u) && (r[0xc2] >> 16 & 7u) && (r[0xc8] & 3u) == 3u ? KZ_MISS_LOD : 0u;
 }
 
 static inline void kz_pixel(const uint32_t *r, uint32_t kind, KzPixel *p) {
@@ -118,7 +118,7 @@ static inline void kz_pixel(const uint32_t *r, uint32_t kind, KzPixel *p) {
     /* GXM cuts at tiles of 32 of its pixels: 16 PSP pixels. The screen's own end is no cut. */
     if ((p->left | p->top) & 15u || (p->right < 479u && (p->right + 1u) & 15u) || (p->bottom < 271u && (p->bottom + 1u) & 15u)) p->missing |= KZ_MISS_SCISSOR;
     if (vt >> 18 & 7u) p->missing |= KZ_MISS_MORPH;
-    if (kind == KZ_SPRITES && !through) p->missing |= KZ_MISS_SPRITE_3D;
+    if (kind == KZ_SPRITES && !through && (vt >> 9 & 3u)) p->missing |= KZ_MISS_SPRITE_3D;
     p->uniform[1][3] = 1.0f;
     p->depth_func = 1u;
     if (r[0xd3] & 1u) {
@@ -144,6 +144,11 @@ static inline void kz_pixel(const uint32_t *r, uint32_t kind, KzPixel *p) {
         p->tcc = r[0xc9] >> 8 & 1u;
         kz_rgb(p->uniform[1], r[0xca]);
         p->uniform[1][3] = r[0xc9] >> 16 & 1u ? 2.0f : 1.0f;
+        /* Which mip level: "auto" is GXM's own way. The others are the same for the whole
+         * draw, or go by the distance: 1 + log2(slope * w), 1/16 levels with the GE's log2. */
+        const float offset = (float)(int8_t)(r[0xc8] >> 16) / 16.0f;
+        if ((r[0xc8] & 3u) == 1u && offset > 0.0f) { p->lod = 1; p->uniform[4][0] = offset; }
+        if ((r[0xc8] & 3u) == 2u) { p->lod = 1; p->uniform[4][0] = 1.0f + (float)((int32_t)(r[0xd0] >> 11 & 0xfffu) - 127 * 16) / 16.0f + offset; p->uniform[4][1] = 1.0f; }
         if ((r[0xc0] & 3u) == 2u && !through) p->missing |= KZ_MISS_SHADE_MAP;
     }
     const uint32_t lit = !through && (r[0x17] & 1u);
@@ -353,6 +358,66 @@ static inline void kz_vertex(const uint32_t *r, const uint32_t *m, const KzPixel
             }
         }
     }
+}
+
+/* 3D sprites. The GE draws each as an upright rectangle on the screen between
+ * its two moved corners, all of it as far away as the second. `corner` has four
+ * vertices each (kz_sprite), `m` is KzVertex.draw. Each new corner is the place
+ * in the game's space that `m` moves to the rectangle's: so the vertex program
+ * lights, fogs and textures it like any other. The new vertices have float
+ * positions: *to_vt, *to_size. A sprite that isn't in front of the eye is left
+ * out as one point. Returns the bytes written, 0 when it can't be done. */
+static inline uint32_t kz_sprites_3d(const float (*m)[4], uint32_t vt, uint32_t size, const uint8_t *corner, uint32_t sprites, uint8_t *to, uint32_t room, uint32_t *to_vt, uint32_t *to_size) {
+    static const float weigh[4] = { 0.0f, 1.0f / 128.0f, 1.0f / 32768.0f, 1.0f };
+    const float scale = weigh[vt >> 7 & 3u];
+    KzFormat f, n;
+    *to_vt = (vt & ~0x1c600u) | 3u << 7;
+    kz_format(vt, &f); kz_format(*to_vt, &n);
+    if (f.position == 0xffffu || (vt >> 9 & 3u)) return 0;
+    *to_size = n.position + 12u;
+    if (sprites * 4u * *to_size > room) return 0;
+    double a[4][8];
+    for (unsigned r = 0; r < 4u; ++r) for (unsigned c = 0; c < 8u; ++c) a[r][c] = c < 4u ? (double)m[r][c] : c - 4u == r ? 1.0 : 0.0;
+    for (unsigned c = 0; c < 4u; ++c) {
+        unsigned best = c;
+        for (unsigned r = c + 1u; r < 4u; ++r) if (fabs(a[r][c]) > fabs(a[best][c])) best = r;
+        if (!(fabs(a[best][c]) > 1e-30)) return 0;
+        for (unsigned k = 0; k < 8u; ++k) { const double x = a[c][k]; a[c][k] = a[best][k]; a[best][k] = x; }
+        const double over = 1.0 / a[c][c];
+        for (unsigned k = 0; k < 8u; ++k) a[c][k] *= over;
+        for (unsigned r = 0; r < 4u; ++r) if (r != c) { const double x = a[r][c]; for (unsigned k = 0; k < 8u; ++k) a[r][k] -= x * a[c][k]; }
+    }
+    const uint32_t unit = f.unit[3], t = f.unit[1];
+    for (uint32_t s = 0; s < sprites; ++s, corner += 4u * size, to += 4u * *to_size) {
+        double clip[2][4], place[4][3];
+        float end[3];
+        for (unsigned e = 0; e < 2u; ++e) {
+            const uint8_t *from = corner + (e ? 3u * size : 0u) + f.position;
+            float at[3];
+            for (unsigned k = 0; k < 3u; ++k) at[k] = kz_number(from + k * unit, unit) * scale;
+            if (e) memcpy(end, at, sizeof end);
+            for (unsigned r = 0; r < 4u; ++r) clip[e][r] = (double)m[r][0] * at[0] + (double)m[r][1] * at[1] + (double)m[r][2] * at[2] + m[r][3];
+        }
+        const int seen = clip[0][3] > 0.0 && clip[1][3] > 0.0;
+        const double w = clip[1][3], x[2] = { seen ? clip[0][0] / clip[0][3] * w : 0.0, clip[1][0] }, y[2] = { seen ? clip[0][1] / clip[0][3] * w : 0.0, clip[1][1] };
+        for (unsigned c = 0; c < 4u; ++c) {
+            const double want[4] = { x[c & 1u], y[c >> 1], clip[1][2], w };
+            double got[4];
+            for (unsigned r = 0; r < 4u; ++r) got[r] = a[r][4] * want[0] + a[r][5] * want[1] + a[r][6] * want[2] + a[r][7] * want[3];
+            for (unsigned k = 0; k < 3u; ++k) place[c][k] = seen ? got[k] / got[3] : end[k];
+        }
+        /* Drawn against exactly one axis, seen on the screen: its texture is turned (as in PPSSPP). */
+        const int turned = (x[1] < x[0]) != (y[1] > y[0]);
+        for (uint32_t c = 0; c < 4u; ++c) {
+            const uint8_t *from = corner + c * size, *uv = corner + (turned && (c == 1u || c == 2u) ? 3u - c : c) * size;
+            uint8_t *v = to + c * *to_size;
+            if (n.texcoord != 0xffffu) memcpy(v + n.texcoord, uv + f.texcoord, 2u * t);
+            if (n.color != 0xffffu) memcpy(v + n.color, from + f.color, (vt >> 2 & 7u) == 7u ? 4u : 2u);
+            if (n.normal != 0xffffu) memcpy(v + n.normal, from + f.normal, 3u * f.unit[2]);
+            for (unsigned k = 0; k < 3u; ++k) { const float o = (float)place[c][k]; memcpy(v + n.position + 4u * k, &o, 4); }
+        }
+    }
+    return sprites * 4u * *to_size;
 }
 
 /* The bones as uBones takes them, `n` of the program's. */

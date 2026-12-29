@@ -104,7 +104,7 @@ static inline uint32_t kz_part(uint32_t op) {
     uint32_t part = 0;
     if ((op >= 0x17u && op <= 0x1bu) || (op >= 0x1du && op <= 0x24u && op != 0x20u) || op == 0x27u || op == 0x28u || op == 0x50u
         || (op >= 0x5eu && op <= 0x62u) || op == 0x91u || op == 0x94u || op == 0x97u || op == 0x9au || op == 0x9bu || op == 0xc0u
-        || op == 0xc9u || op == 0xcau || (op >= 0xd2u && op <= 0xd5u) || (op >= 0xdbu && op <= 0xe1u) || (op >= 0xe6u && op <= 0xe9u)) part |= KZ_PIXEL;
+        || (op >= 0xc8u && op <= 0xcau) || op == 0xd0u || (op >= 0xd2u && op <= 0xd5u) || (op >= 0xdbu && op <= 0xe1u) || (op >= 0xe6u && op <= 0xe9u)) part |= KZ_PIXEL;
     if ((op >= 0xa0u && op <= 0xafu) || (op >= 0xb8u && op <= 0xbfu) || (op >= 0xc2u && op <= 0xc8u) || op == KZ_CLUT_LOW || op == KZ_CLUT_HIGH) part |= KZ_TEXTURE;
     if ((op >= 0x17u && op <= 0x1bu) || op == 0x1eu || op == 0x1fu || (op >= 0x42u && op <= 0x4du) || op == 0x51u || (op >= 0x53u && op <= 0x9au)
         || op == 0xc0u || op == 0xc9u || (op >= 0xcdu && op <= 0xcfu) || op == 0xd3u) part |= KZ_VERTEX;
@@ -144,12 +144,12 @@ static inline float kz_number(const uint8_t *p, uint32_t unit) {
 }
 
 /* A sprite's four corners. Its color and depth are the second vertex's; one
- * drawn against exactly one axis has its texture turned (as in PPSSPP). */
+ * drawn against exactly one axis of the screen has its texture turned (as in PPSSPP). */
 static inline void kz_sprite(const KzFormat *f, uint32_t vt, uint32_t size, const uint8_t *a, const uint8_t *b, uint8_t *to) {
     for (uint32_t c = 0; c < 4u; ++c) memcpy(to + c * size, b, size);
     if (f->position == 0xffffu) return;
     const uint32_t p = f->unit[3], t = f->unit[1];
-    memcpy(to + f->position, a + f->position, 2u * p);                       /* 0: x0 y0 */
+    memcpy(to + f->position, a + f->position, (vt >> 23 & 1u ? 2u : 3u) * p); /* 0: x0 y0; in 3D z too: kz_sprites_3d moves it */
     memcpy(to + size + f->position + p, a + f->position + p, p);             /* 1: x1 y0 */
     memcpy(to + 2u * size + f->position, a + f->position, p);                /* 2: x0 y1 */
     if (f->texcoord == 0xffffu) return;

@@ -28,11 +28,11 @@ typedef struct { uint32_t key[MEMO_WORDS]; uint32_t scene, change, transfer; Sce
 
 static struct {
     SceGxmShaderPatcher *patcher;
-    SceGxmShaderPatcherId vid[36], fid[88];
+    SceGxmShaderPatcherId vid[36], fid[168];
     Fragment fragments[FRAGMENTS];
     Vertex vertices[VERTICES];
     unsigned nvertices;
-    int slot[88][4];
+    int slot[168][5];
     Texture textures[TEXTURES];
     Palette palettes[PALETTES];
     Memo memo[MEMO];
@@ -289,8 +289,8 @@ static SceGxmFragmentProgram *fragment(const KzPixel *p, int *uniforms, int *rc)
         const SceGxmProgram *program = (const SceGxmProgram *)kz_fragment_bins[index];
         if (!R.fid[index]) {
             if ((*rc = sceGxmShaderPatcherRegisterProgram(R.patcher, program, &R.fid[index])) != 0) return NULL;
-            static const char *const names[4] = { "test", "env", "fixColor", "fixAlpha" };
-            for (int k = 0; k < 4; ++k) {
+            static const char *const names[5] = { "test", "env", "fixColor", "fixAlpha", "lod" };
+            for (int k = 0; k < 5; ++k) {
                 const SceGxmProgramParameter *q = sceGxmProgramFindParameterByName(program, names[k]);
                 R.slot[index][k] = q && sceGxmProgramParameterGetCategory(q) == SCE_GXM_PARAMETER_CATEGORY_UNIFORM ? (int)sceGxmProgramParameterGetResourceIndex(q) : -1;
             }
@@ -309,7 +309,7 @@ static SceGxmFragmentProgram *fragment(const KzPixel *p, int *uniforms, int *rc)
             mask == 7u && !p->op ? NULL : &b, (const SceGxmProgram *)kz_vertex_bins[0], &f->fp);
         if (*rc) return NULL;
         f->key = key;
-        f->uniforms = R.slot[index][0] >= 0 || R.slot[index][1] >= 0 || R.slot[index][2] >= 0 || R.slot[index][3] >= 0;
+        f->uniforms = R.slot[index][0] >= 0 || R.slot[index][1] >= 0 || R.slot[index][2] >= 0 || R.slot[index][3] >= 0 || R.slot[index][4] >= 0;
         *uniforms = f->uniforms;
         return f->fp;
     }
@@ -369,7 +369,7 @@ uint32_t kz_render_texel_bytes(void) { return R.texel_used; }
 void kz_render_close(void) {
     for (unsigned i = 0; i < R.nvertices; ++i) sceGxmShaderPatcherReleaseVertexProgram(R.patcher, R.vertices[i].vp);
     for (unsigned i = 0; i < FRAGMENTS; ++i) if (R.fragments[i].key) sceGxmShaderPatcherReleaseFragmentProgram(R.patcher, R.fragments[i].fp);
-    for (unsigned i = 0; i < 88u; ++i) if (R.fid[i]) sceGxmShaderPatcherUnregisterProgram(R.patcher, R.fid[i]);
+    for (unsigned i = 0; i < 168u; ++i) if (R.fid[i]) sceGxmShaderPatcherUnregisterProgram(R.patcher, R.fid[i]);
     for (unsigned i = 0; i < 36u; ++i) if (R.vid[i]) sceGxmShaderPatcherUnregisterProgram(R.patcher, R.vid[i]);
     free(R.stage);
     memset(&R, 0, sizeof R);
@@ -451,7 +451,7 @@ int kz_render_scene(const KzTarget *to, const KzMemory *mem, const KzOut *out, c
     const SceGxmVertexProgram *held_vp = NULL;
     const SceGxmFragmentProgram *held_fp = NULL;
     uint32_t held_stencil[2] = { ~0u, ~0u }, held_depth = ~0u, held_cull = ~0u;
-    float held_uniform[4][4];
+    float held_uniform[5][4];
     int uniforms_there = 0;
     if (to->fill && (rc = fill(to, to->fill_color, &used)) != 0) goto end;
 #define KZ_FAIL(code) do { rc = (code); goto end; } while (0)
@@ -484,7 +484,7 @@ int kz_render_scene(const KzTarget *to, const KzMemory *mem, const KzOut *out, c
                 void *u = NULL;
                 if ((rc = sceGxmReserveFragmentDefaultUniformBuffer(ctx, &u)) != 0) goto end;
                 const int *slot = R.slot[kz_program_index(&p)];
-                for (int k = 0; k < 4; ++k) if (slot[k] >= 0) memcpy((float *)u + slot[k], p.uniform[k], 16);
+                for (int k = 0; k < 5; ++k) if (slot[k] >= 0) memcpy((float *)u + slot[k], p.uniform[k], 16);
                 memcpy(held_uniform, p.uniform, sizeof held_uniform);
                 uniforms_there = 1;
             }
@@ -542,7 +542,15 @@ int kz_render_scene(const KzTarget *to, const KzMemory *mem, const KzOut *out, c
             }
             if (to->timed) c->us_vertex += (uint32_t)(sceKernelGetProcessTimeWide() - a);
         }
-        const Vertex *vp = vertex(g->vtype, g->step, &v, &rc);
+        uint32_t vtype = g->vtype, step = g->step;
+        if (g->kind == KZ_SPRITES && !(vtype >> 23 & 1u)) {
+            used = (used + 15u) & ~15u;
+            const uint32_t bytes = kz_sprites_3d((const float (*)[4])v.draw, g->vtype, g->size, base, g->count / 6u, to->uniforms + used, used < to->uniform_bytes ? to->uniform_bytes - used : 0u, &vtype, &step);
+            if (!bytes) { ++c->skipped; todo |= KZ_VERTEX; continue; }
+            base = to->uniforms + used;
+            used = (used + bytes + 15u) & ~15u;
+        }
+        const Vertex *vp = vertex(vtype, step, &v, &rc);
         if (!vp) goto end;
         if (vp->vp != held_vp) { sceGxmSetVertexProgram(ctx, vp->vp); held_vp = vp->vp; ++c->vertex_programs; }
         if (g->bone != held_bone || (g->changed & KZ_BONE) || held_bones != v.bones * 16u + g->bones) {

@@ -99,6 +99,50 @@ static void places(void) { /* model to screen, against the GE's steps one by one
     }
 }
 
+/* 3D sprites: the new corners, moved by the same matrix, are the rectangle
+ * between the two the game gave, at the second one's depth. */
+static void sprites(void) {
+    enum { VT = 2u | 7u << 2 | 2u << 7 }; /* 16 bit coordinates and positions, a color */
+    KzFormat f, n;
+    uint8_t a[16], b[16], four[64], made[256];
+    uint32_t left_out = 0;
+    kz_format(VT, &f);
+    for (uint32_t turn = 0; turn < 20000u; ++turn) {
+        float m[4][4], ca[4], cb[4];
+        for (unsigned r = 0; r < 4u; ++r) for (unsigned c = 0; c < 4u; ++c) m[r][c] = (float)(rnd() % 2001u) / 1000.0f - 1.0f;
+        m[3][3] = 2.0f;
+        for (uint32_t i = 0; i < 16u; ++i) { a[i] = (uint8_t)rnd(); b[i] = (uint8_t)rnd(); }
+        kz_sprite(&f, VT, 16u, a, b, four);
+        uint32_t vt, size;
+        if (!kz_sprites_3d((const float (*)[4])m, VT, 16u, four, 1u, made, sizeof made, &vt, &size)) continue;
+        kz_format(vt, &n);
+        assert(size == 20u && vt == ((uint32_t)VT | 3u << 7));
+        float pa[3], pb[3];
+        for (unsigned k = 0; k < 3u; ++k) { pa[k] = kz_number(a + f.position + 2u * k, 2u) / 32768.0f; pb[k] = kz_number(b + f.position + 2u * k, 2u) / 32768.0f; }
+        for (unsigned r = 0; r < 4u; ++r) {
+            ca[r] = m[r][0] * pa[0] + m[r][1] * pa[1] + m[r][2] * pa[2] + m[r][3];
+            cb[r] = m[r][0] * pb[0] + m[r][1] * pb[1] + m[r][2] * pb[2] + m[r][3];
+        }
+        if (ca[3] < 0.05f || cb[3] < 0.05f) { ++left_out; continue; }
+        const int turned = (cb[0] / cb[3] < ca[0] / ca[3]) != (cb[1] / cb[3] > ca[1] / ca[3]);
+        for (unsigned c = 0; c < 4u; ++c) {
+            float p[3], o[4];
+            memcpy(p, made + c * size + n.position, 12);
+            for (unsigned r = 0; r < 4u; ++r) o[r] = m[r][0] * p[0] + m[r][1] * p[1] + m[r][2] * p[2] + m[r][3];
+            const float want[3] = { c & 1u ? cb[0] / cb[3] : ca[0] / ca[3], c >> 1 ? cb[1] / cb[3] : ca[1] / ca[3], cb[2] / cb[3] };
+            /* A matrix that nearly squashes space leaves few digits; those of games don't. */
+            float most = 0.0f;
+            for (unsigned k = 0; k < 3u; ++k) if (fabsf(p[k]) > most) most = fabsf(p[k]);
+            if (most > 20.0f || fabsf(o[3]) < 0.05f) continue;
+            for (unsigned k = 0; k < 3u; ++k) assert(fabsf(o[k] / o[3] - want[k]) < 0.01f * (1.0f + fabsf(want[k])));
+            assert(!memcmp(made + c * size + n.color, b + f.color, 4));
+            const unsigned u = turned ? c >> 1 : c & 1u, w = turned ? c & 1u : c >> 1;
+            assert(!memcmp(made + c * size + n.texcoord, (u ? b : a) + f.texcoord, 2) && !memcmp(made + c * size + n.texcoord + 2, (w ? b : a) + f.texcoord + 2, 2));
+        }
+    }
+    assert(left_out < 10000u);
+}
+
 /* The fast converter against the simple one: every format, swizzled or not,
  * sizes up to 512, a buffer wider than the texture, also with bytes missing. */
 static void fast(void) {
@@ -169,13 +213,13 @@ static void recording(const char *path) {
     uint64_t moved = 0;
     for (uint32_t i = 0; i < s.transfers; ++i) moved += (uint64_t)transfers[i].row * transfers[i].rows;
     printf("  transfers=%u bytes=%llu\n", s.transfers, (unsigned long long)moved);
-    uint32_t count[KZ_MISS_COUNT] = { 0 }, fragment[88] = { 0 }, vertex[1024] = { 0 }, nothing = 0;
+    uint32_t count[KZ_MISS_COUNT] = { 0 }, fragment[168] = { 0 }, vertex[1024] = { 0 }, nothing = 0;
     for (uint32_t i = 0; i < s.groups; ++i) {
         KzPixel p; KzVertex v;
         const uint32_t *r = pool + groups[i].state;
         kz_pixel(r, groups[i].kind, &p); kz_vertex(r, pool + groups[i].matrices, &p, &v);
         if (p.nothing) { ++nothing; continue; }
-        assert(kz_program_index(&p) < 88u);
+        assert(kz_program_index(&p) < 168u);
         ++fragment[kz_program_index(&p)];
         ++vertex[v.lights * 64u + v.bones * 4u + v.narrow * 2u + v.texgen];
         for (uint32_t k = 0; k < KZ_MISS_COUNT; ++k) count[k] += (p.missing | (p.textured ? kz_texture_missing(r) : 0u)) >> k & 1u;
@@ -184,7 +228,7 @@ static void recording(const char *path) {
     printf("  nothing=%u missing:", nothing);
     for (uint32_t k = 0; k < KZ_MISS_COUNT; ++k) if (count[k]) printf(" %s=%u", miss[k], count[k]);
     printf("\n  fragment (func*2-1+tcc, fog, test, fix):");
-    for (uint32_t k = 0; k < 88u; ++k) if (fragment[k]) printf(" %u%u%u%u=%u", k >> 3, k >> 2 & 1u, k >> 1 & 1u, k & 1u, fragment[k]);
+    for (uint32_t k = 0; k < 168u; ++k) if (fragment[k]) printf(" %s%u%u%u%u=%u", k < 88u ? "" : "lod ", (k < 88u ? k : k - 80u) >> 3, k >> 2 & 1u, k >> 1 & 1u, k & 1u, fragment[k]);
     printf("\n  vertex (lights bones narrow texgen):");
     for (uint32_t k = 0; k < 1024u; ++k) if (vertex[k]) printf(" %u%u%u%u=%u", k / 64u, k / 4u % 16u, k >> 1 & 1u, k & 1u, vertex[k]);
     printf("\n");
@@ -192,7 +236,7 @@ static void recording(const char *path) {
 }
 
 int main(int n, char **a) {
-    textures(); fast(); blends(); places(); parts();
+    textures(); fast(); sprites(); blends(); places(); parts();
     for (int i = 1; i < n; ++i) recording(a[i]);
     puts("kzodg renderer host tests pass");
     return 0;

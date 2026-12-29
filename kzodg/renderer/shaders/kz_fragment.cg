@@ -8,6 +8,7 @@
 // TCC   1: the texture's alpha counts, 0: only the vertex's
 // FOG   1: fog, or a separate specular color (kz_vertex.cg puts it in fogAdd)
 // TEST  1: alpha test: test.x < alpha < test.y, or outside with test.z -1
+// LOD   1: the PSP's "slope" and constant mip levels: lod.x + lod.y * log2(w)
 // FIX   1: constant or doubled factors: the source is multiplied here, and
 //          the alpha that goes out is the destination's factor
 //
@@ -16,8 +17,12 @@
 half4 main(
 	float3 uv : TEXCOORD0,
 	half4 color : TEXCOORD1,
-#if FOG
+#if LOD
+	float2 fogAndW : TEXCOORD2,
+#elif FOG
 	half fog : TEXCOORD2,
+#endif
+#if FOG
 	half3 fogAdd : TEXCOORD4,
 #endif
 #if FUNC
@@ -26,9 +31,17 @@ half4 main(
 	uniform float4 test,
 	uniform float4 env,
 	uniform float4 fixColor,
-	uniform float4 fixAlpha) : COLOR
+	uniform float4 fixAlpha,
+	uniform float4 lod) : COLOR
 {
-#if FUNC
+#if LOD
+	// GXM cuts the level to those the texture has, and mixes two or takes the
+	// nearer one, as its mip filter says.
+	half4 t = tex2Dlod<half4>(tex, float4(uv.xy / uv.z, 0.0f, lod.x + lod.y * log2(fogAndW.y)));
+#if FOG
+	half fog = (half)fogAndW.x;
+#endif
+#elif FUNC
 	half4 t = tex2Dproj<half4>(tex, uv);
 #endif
 	half4 c;

@@ -112,7 +112,7 @@ void main(
 	out float4 vPosition : POSITION,
 	out float3 vTexcoord : TEXCOORD0,
 	out float4 vColor : TEXCOORD1,
-	out float vFog : TEXCOORD2,
+	out float2 vFog : TEXCOORD2,
 	out float3 vAdd : TEXCOORD4)
 {
 	float3 model = aPosition * uPositionScale;
@@ -211,6 +211,6 @@ void main(
 	vTexcoord = float3(aTexcoord * uTexcoord.xy + uTexcoord.zw, 1.0f);
 #endif
 	float fog = saturate(dot(uFogRow, v));
-	vFog = fog;
+	vFog = float2(fog, vPosition.w); // the distance: kz_fragment.cg's LOD
 	vAdd = uFogColor * (1.0f - fog) + separate * fog;
 }
