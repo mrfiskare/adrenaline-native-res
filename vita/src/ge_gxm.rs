@@ -1342,8 +1342,8 @@ unsafe fn log_memory(frame: &CapturedFrame) {
         uncached = (sys::now_us().wrapping_sub(started) as u32).saturating_mul(1000) / (PAGE_SIZE as u32 / 4);
     }
     user_log::report(format_args!(
-        "OK: ge-gxm memory, ns per read: captured pages cold {}, second cache {}, first cache {}, each line in order {}; page lookup {} among {} pages, {} for the same; PSP RAM itself {} per word",
-        cold, second, first, in_order, many, count, one, uncached
+        "OK: ge-gxm memory, ns per read: captured pages cold {}, second cache {}, first cache {}, each line in order {}; page lookup {} among {} pages, {} for the same; PSP RAM itself {} per word; {}K of CDRAM free",
+        cold, second, first, in_order, many, count, one, uncached, crate::blocks::free_cdram() / 1024
     ));
 }
 
