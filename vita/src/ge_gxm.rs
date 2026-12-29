@@ -1274,6 +1274,79 @@ unsafe fn log_scenes(frame: u32) {
     }
 }
 
+/// What reading memory costs this thread, in ns for one read: of the frame's
+/// pages in no order (cold: too many for any cache), 64 KB of them (the second
+/// cache), 8 KB (the first), every cache line of 256 KB in order; one lookup of
+/// a page; and PSP RAM itself word by word, which is uncached. Each read waits
+/// for the one before, as the walk of a list does. After a frame, so that it
+/// takes nothing out of the caches that the frame's own times would show.
+#[cfg(feature = "ge-profile")]
+unsafe fn log_memory(frame: &CapturedFrame) {
+    const READS: u32 = 4096;
+    const LINE: u32 = 32;
+    let none = core::hint::black_box(0u32);
+    let chase = |base: *const u8, lines: u32, reads: u32, in_order: bool| {
+        let (mut at, mut seed) = (0u32, 1u32);
+        let started = sys::now_us();
+        for i in 0..reads {
+            // The value read is part of the next address, though always as 0.
+            let value = base.add((at * LINE) as usize).cast::<u32>().read_volatile() & none;
+            seed = seed.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+            at = if in_order { (i + 1) % lines } else { ((seed as u64 * lines as u64) >> 32) as u32 } + value;
+        }
+        (sys::now_us().wrapping_sub(started) as u32).saturating_mul(1000) / reads
+    };
+    let pages = frame.snapshot.page_count() as u32;
+    if pages < 128 {
+        return;
+    }
+    // The pages are the first of the snapshot.
+    let base = (&raw const frame.snapshot).cast::<u8>();
+    let per_page = PAGE_SIZE as u32 / LINE;
+    let in_order = chase(base.add((pages as usize - 64) * PAGE_SIZE), 64 * per_page, 64 * per_page, true);
+    let cold = chase(base, pages * per_page, READS, false);
+    chase(base, 16 * per_page, 16 * per_page, true);
+    let second = chase(base, 16 * per_page, READS, false);
+    chase(base, 2 * per_page, 2 * per_page, true);
+    let first = chase(base, 2 * per_page, READS, false);
+
+    let mut held = [0u32; 256];
+    let mut count = 0;
+    let mut page = RAM_START;
+    while page < SYNC_LIST_PC && count < held.len() {
+        if frame.snapshot.find_page_in(page, 0).is_some() {
+            held[count] = page;
+            count += 1;
+        }
+        page += PAGE_SIZE as u32;
+    }
+    if count == 0 {
+        return;
+    }
+    let mut staging = [0u8; 64];
+    let mut look = |count: usize| {
+        let started = sys::now_us();
+        for i in 0..READS as usize {
+            core::hint::black_box(frame.snapshot.read_range(0, held[i % count] + 64, 4, &mut staging));
+        }
+        (sys::now_us().wrapping_sub(started) as u32).saturating_mul(1000) / READS
+    };
+    let (many, one) = (look(count), look(1));
+    let live = platform::psp_memory(held[0], PAGE_SIZE as u32);
+    let mut uncached = 0;
+    if !live.is_null() {
+        let started = sys::now_us();
+        for i in 0..PAGE_SIZE / 4 {
+            core::hint::black_box(live.cast::<u32>().add(i).read_volatile());
+        }
+        uncached = (sys::now_us().wrapping_sub(started) as u32).saturating_mul(1000) / (PAGE_SIZE as u32 / 4);
+    }
+    user_log::report(format_args!(
+        "OK: ge-gxm memory, ns per read: captured pages cold {}, second cache {}, first cache {}, each line in order {}; page lookup {} among {} pages, {} for the same; PSP RAM itself {} per word",
+        cold, second, first, in_order, many, count, one, uncached
+    ));
+}
+
 #[cfg(feature = "ge-profile")]
 extern "C" fn profile_clock() -> u32 {
     sys::now_us() as u32
@@ -1409,6 +1482,9 @@ unsafe fn worker_submit(
         note_kinds();
         for (sum, value) in PROFILE_SUMS.iter().zip(sums) {
             sum.fetch_add(value, Ordering::Relaxed);
+        }
+        if look {
+            log_memory(&*frame);
         }
     }
     #[cfg(feature = "ge-caches")]
