@@ -84,7 +84,7 @@ struct SubmitStep {
 /// readbacks of depth, microseconds in the backend's draws (with their waits),
 /// draws whose vertices the GPU moves.
 type GeWork = [u32; GE_WORK];
-const GE_WORK: usize = 28;
+const GE_WORK: usize = 30;
 
 /// `NativeresGeFailure` (vita/ge-gxm/frame.h).
 #[repr(C)]
@@ -128,6 +128,7 @@ const GE_TEXTURES_BYTES: u32 = 5 * 1024 * 1024;
 const GE_TEXTURES_LEAST_BYTES: u32 = 3 * 1024 * 1024;
 const GE_VRAM_BYTES: usize = VRAM_SIZE as usize;
 const GE_STAGING_BYTES: usize = 1024 * 1024;
+const AHEAD_STAGING_BYTES: usize = 64 * 1024;
 const GE_VDM_RING_BYTES: u32 = 256 * 1024;
 const GE_VERTEX_RING_BYTES: u32 = 1024 * 1024;
 const GE_FRAGMENT_RING_BYTES: u32 = 2 * 1024 * 1024;
@@ -209,6 +210,7 @@ extern "C" {
     ) -> i32;
     fn nativeres_ge_failure() -> *const GeFailure;
     fn nativeres_ge_memory_version() -> u32;
+    fn nativeres_ge_read_ahead(read: Read, memory: *mut c_void);
     fn sceGxmUnmapFragmentUsseMemory(base: *mut c_void) -> i32;
     fn ge_gxm_sync(backend: *mut c_void, ge: *mut c_void, address: u32, bytes: u32, writing: i32, read: Read, write: Write, memory: *mut c_void) -> i32;
     fn nativeres_ge_submit_present(
@@ -366,6 +368,8 @@ struct GeRuntime {
     vram_dirty: [u8; 256],
     drawn_pages: DrawnPages,
     read_staging: *mut u8,
+    /// The same for `read_ahead`, or null.
+    ahead_staging: *mut u8,
     last_rendered: u32,
     last_session: u32,
     last_disposition: FrameDisposition,
@@ -391,6 +395,7 @@ static RUNTIME: SingleThreaded<GeRuntime> = SingleThreaded::new(GeRuntime {
     vram_dirty: [0; 256],
     drawn_pages: DrawnPages::new(),
     read_staging: null_mut(),
+    ahead_staging: null_mut(),
     last_rendered: 0,
     last_session: 0,
     last_disposition: FrameDisposition::Fallback,
@@ -480,6 +485,24 @@ unsafe extern "C" fn mem_read(user: *mut c_void, addr: u32, bytes: u32) -> *cons
         view.miss_bytes = 0;
     }
     held
+}
+
+/// What `read_ahead` reads: nothing the thread of the lists' walk changes.
+struct AheadView {
+    frame: *const CapturedFrame,
+    staging: *mut u8,
+}
+
+/// PSP RAM as the frame began with it, for the thread that makes the draws,
+/// beside `mem_read`. Null for all the capture doesn't hold.
+unsafe extern "C" fn read_ahead(user: *mut c_void, addr: u32, bytes: u32) -> *const u8 {
+    let view = &*user.cast::<AheadView>();
+    let phys = physical(addr);
+    if bytes == 0 || phys < RAM_START || phys.checked_add(bytes).is_none_or(|end| end > SYNC_LIST_PC) {
+        return null();
+    }
+    let staging = core::slice::from_raw_parts_mut(view.staging, AHEAD_STAGING_BYTES);
+    (*view.frame).snapshot.read_range(0, phys, bytes as usize, staging).map_or(null(), |(at, _)| at)
 }
 
 /// Reads PSP RAM the capture doesn't hold all of: the pages it holds from
@@ -817,6 +840,7 @@ unsafe fn ensure_runtime(rt: &mut GeRuntime, patcher: *mut gxm::ShaderPatcher, s
     rt.notify_slot = notify;
     rt.vram_shadow = vram_shadow;
     rt.read_staging = read_staging;
+    rt.ahead_staging = alloc_plain(b"NativeResGeAhead\0", sys::SCE_KERNEL_MEMBLOCK_TYPE_USER_RW, AHEAD_STAGING_BYTES as u32);
     rt.ready = true;
     let (free_user, free_phycont) = free_memory_info();
     user_log::line(format_args!(
@@ -1346,6 +1370,10 @@ unsafe fn worker_submit(
     {
         SCENES_SEEN.store(0, Ordering::Release);
         ge_gxm_set_scenes(rt.backend, if look { Some(note_scene) } else { None });
+    }
+    let mut ahead = AheadView { frame, staging: rt.ahead_staging };
+    if !ahead.staging.is_null() {
+        nativeres_ge_read_ahead(read_ahead, (&raw mut ahead).cast());
     }
     let started = sys::now_us();
     let rc = nativeres_ge_submit_present(
@@ -2392,6 +2420,10 @@ unsafe extern "C" fn capture_thread(_args: u32, _argp: *mut c_void) -> i32 {
                 user_log::report(format_args!(
                     "OK: ge-gxm depth per frame: {} scenes had it, {} of them loaded what it held, {} kept what they left; {} scenes begun late for it",
                     work[22], work[23], work[26], few(27)
+                ));
+                user_log::report(format_args!(
+                    "OK: ge-gxm looked through {} ranges of memory per frame ahead of the walk, which did {} itself",
+                    work[28], work[29]
                 ));
                 let mhz = unsafe { [sys::scePowerGetArmClockFrequency(), sys::scePowerGetGpuClockFrequency(), sys::scePowerGetBusClockFrequency(), sys::scePowerGetGpuXbarClockFrequency()] };
                 user_log::report(format_args!(

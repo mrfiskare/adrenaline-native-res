@@ -12,6 +12,12 @@ const NativeresGeFailure *nativeres_ge_failure(void) { return &failure; }
 
 uint32_t nativeres_ge_memory_version(void) { return memory_version; }
 
+static struct { GeRead read; void *memory; } ahead;
+void nativeres_ge_read_ahead(GeRead read, void *memory) {
+    ahead.read = read;
+    ahead.memory = memory;
+}
+
 /* Leaves nothing of a failed frame; notes first what the reset clears. */
 static void drop_frame(GeGxm *backend, Ge *ge) {
     failure.fault = ge_fault(ge);
@@ -66,6 +72,9 @@ static int run_steps(GeGxm *backend, Ge *ge, const NativeresGeStep *steps, uint3
     int list_active = 0;
     failure = (NativeresGeFailure){.at = NATIVERES_GE_AT_BEGIN};
     int rc = ge_gxm_begin(backend, 2);
+    /* Every way out of a submission ends the frame, and this with it. */
+    if (!rc && ahead.read) ge_gxm_ahead(backend, ge, ahead.read, ahead.memory);
+    ahead.read = NULL;
     if (!rc && sync_pc != 0) {
         failure.at = NATIVERES_GE_AT_STATE_SYNC;
         rc = ge_start(ge, sync_pc);

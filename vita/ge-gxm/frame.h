@@ -46,6 +46,11 @@ const NativeresGeFailure *nativeres_ge_failure(void);
  * 0 before the first. */
 uint32_t nativeres_ge_memory_version(void);
 
+/* What the next submission's thread that makes the draws reads the frame's
+ * memory with while it has none (ge_gxm_ahead): as it was before any
+ * NATIVERES_GE_STEP_MEMORY. NULL for nothing. Until that submission returns. */
+void nativeres_ge_read_ahead(GeRead read, void *memory);
+
 /* Submits an ordered sequence of display-list start and stall-resume steps
  * for one sealed frame to ge-gxm (synchronous readback path).
  *
