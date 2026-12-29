@@ -1,6 +1,6 @@
 # KZODG Milestone M0 Evidence Ledger
 
-Status: **M0 Complete — Gate Verdict: `STOP` (`main_merged_main = 52.10 ms > 45 ms`) | M0.5 PC-Prepared — Awaiting Physical Vita Approval**
+Status: **M0 Complete (`STOP`, `52.10 ms`) | M0.5 Complete — Fixed-Rule Verdict: `CHOOSE` (GoW `B4 b2b = 22.17 ms`, `B5 b2b = 31.52 ms` at `333/222/222/111 MHz`)**
 
 No renderer code has been written. `ge-gxm` remains unmodified. This ledger strictly separates **PHYSICAL_VITA**, **VITA3K**, **HOST**, and **ESTIMATE** evidence across both physical Vita sessions (Run 1a Probes 2/5 + Run 1b Probe 3 / Minimal FB-Read / Probe 1 plugin in God of War and Need for Speed).
 
@@ -31,7 +31,7 @@ No renderer code has been written. `ge-gxm` remains unmodified. This ledger stri
 | `kzodg_probe_vita3k.vpk` (Run 1b) | `500,019` | `23f5beb95d67ae9ae799f18f6e45031da7cec01b01d065f112093e721e0aa833` | **PASS** (deterministic across repeat runs) |
 | `kzodg_probe.vpk` (M0.5, superseded `c593c5c`) | `516,828` | `149c6034cf69f938b03d81634c122bf11f893a3e95114d7d6abf34348db51a78` | Not approved: reused `ge-gxm`'s `DF32` surface |
 | `kzodg_probe_vita3k.vpk` (M0.5, superseded `c593c5c`) | `516,853` | `b73658bb7236a72940bb5509c1fd60c728212f078a097fd0835d6a786b0f0d0f` | Superseded by `84a26571...` |
-| `kzodg_probe.vpk` (M0.5 final) | `520,314` | `2614b8be7ef413425d1b400bc4659239207934a9cf0aea371f78a67e211b1ec4` | Pre-approved for 1 Vita run once Roland confirms at console |
+| `kzodg_probe.vpk` (M0.5 final) | `520,314` | `2614b8be7ef413425d1b400bc4659239207934a9cf0aea371f78a67e211b1ec4` | **PASS** on physical Vita (`DONE rc=0 cleanup=0`, `VALID`) |
 | `kzodg_probe_vita3k.vpk` (M0.5 final) | `520,307` | `84a26571d50de7b69d5162ea6b9c7742fd7ef725f5b970cb16cae0b01fb6256d` | **PASS** in Vita3K 4691 (incl. stencil proof & PNG check) |
 
 #### M0.5 New `.gxp` Shaders (compiled from `kzodg/probes/app/shaders/*.cg`, `COMPILE_GXP_RC=0`, `GXP\0`)
@@ -291,4 +291,87 @@ From physical Vita Run 1b (`main_merged_main = 52.10 ms`, `main_only_main = 39.0
 | **`B5` (`REALISTIC`)** | `~19–30 ms` / `~17–27 ms` | `~27–38 ms` | Adds `483` fog draws, `14` alpha-test (`discard`) draws, `4` minimal `P08` fb-read draws, and `1` `pixel_quick_textured_f` fallback draw |
 
 - **Clock caveat**: Stock Adrenaline runs at **`333/222/222/111 MHz`** (`XBAR 111 MHz` is 33% slower than Run 1b's `166 MHz`, and CPU is 25% slower). Memory-bus-bound main-memory reads/writes could push real Vita numbers toward the upper end of each range.
-- **Status**: **ESTIMATE only.** Final decision follows the fixed M0.5 rule on physical Vita back-to-back timings at `333/222/222/111 MHz` (`B4 > 33.3 ms`: final stop; `B5 <= 28 ms`: GO + M1 plan; else: Roland chooses). Pre-approved `kzodg_probe.vpk` SHA-256: **`2614b8be7ef413425d1b400bc4659239207934a9cf0aea371f78a67e211b1ec4`** — waiting for Roland to confirm he is at the console before starting the single Vita run.
+- **Status**: **ESTIMATE only** (pre-run). See **PHYSICAL_VITA — M0.5** below for actual hardware measurements and verdict.
+
+---
+
+## PHYSICAL_VITA — M0.5 (`kzodg_probe.vpk` `2614b8be...`, Single Start, 0 Retries, `111.3s`)
+
+### Verdict by Fixed Rule: **`CHOOSE`** (No Renderer Code Before Roland Decides)
+
+- At **`333/222/222/111 MHz`** in MAIN memory (`60` pictures back to back, `ahead=4`, `limit=GPU`):
+  - **GoW `B4` (`LOWER BOUND`)**: **`22.165 ms`** (`<= 33.3 ms`, so NOT final stop).
+  - **GoW `B5` (`REALISTIC`)**: **`31.516 ms`** (`> 28.0 ms`, so NOT automatic GO).
+  - **Estimated `B5` with remaining inaccuracies fixed** (below): **`~32.1–34.1 ms` b2b** (main pass alone, no room yet for 14 effect passes).
+
+### Validity Checks & Console Restoration
+
+- Pre-start height check confirmed `P3_SCENE` height `272` PSP lines (`544` at 2x) for both GoW (`512x272`) and NFS (`480x272`).
+- `INIT rc=0`, `M05A done px_fails=0 rc=0` (`30/30` passed; `m05a_fbread_inc_main` exact: `L1=212325`, `L2=404244`, `L4=7e8082`, `L8=fafcfe`), `DONE rc=0 cleanup=0`.
+- Memory flat across every stage (`164,864 KiB` user, `94,208 KiB` CDRAM, `26,624 KiB` phycont).
+- Dedicated `S8D24`: `M05_S8D24 stride=1024 th=544 bytes=2228224 orig_fmt=00044000 fload=0 fstore=4 rc=0` (both GoW & NFS).
+- **Hardware stencil proof**: `M05_STENCIL_PROOF tag=gow pass=1 status=VALID crc_nop10=7b40d298 crc_0x20=7b40d298 changed_0x20=0 crc_0x10=59ab5b73 changed_0x10=488115` (`93.5%` of `522,240` px).
+- **`B1` vs live CRC**: GoW `live=cad4f0d4 b1=cad4f0d4 crc_match=1`; NFS `live=cf144b32 b1=cf144b32 crc_match=1`.
+- **Clocks**: `333/222/222/111 MHz` everywhere except `gow_444` (`444/222/222/166 MHz`). All `M05_B2B` runs report **`limit=GPU`**.
+- **Real Vita pictures (`M05_PIC`, `960x544 = 522,240` px + visual inspection of 6 local gitignored PNGs)**: all complete with no missing geometry (GoW `B1` clean with no orange sky triangles; `B4`/`B5` darker from omitted `part.z` 2x doubling, GoW `B4`/`B5` blurred by `P10` over `488,115` px under crisp HUD):
+  - GoW: `B1` `cad4f0d4` (`522,021/522,240`), `B3` `77fc4ea6` (`522,240/522,240`, `mean_x100=19024`, `max_diff=255`), `B4` `59ab5b73` (`522,038/522,240`, `mean_x100=858`, `max_diff=234`), `B5` `09d8a572` (`522,045/522,240`, `mean_x100=884`, `max_diff=234`).
+  - NFS: `B1` `cf144b32` (`508,598/522,240`), `B4` `263a4b5d` (`506,589/522,240`, `mean_x100=2592`, `max_diff=234`), `B5` `cb15bb4d` (`507,869/522,240`, `mean_x100=2446`, `max_diff=224`).
+- **Console restored & verified**: `KZODG0001` uninstalled, `ux0:data/kzodg0001*` deleted, `ur0:tai/config.txt` byte-identical (`be42b5d142cfe1b902aa2f5f48d3bfa05920d07d04a6f0fbfdca72fdc6c17556`), `ur0:tai`/`seplugins`/`SAVESTATE` listings identical, `PC-QUIET.txt` removed.
+
+### Part A — Cost per Layer (`960x544`, MAIN, `30` reps, `333/222/222/111 MHz`)
+
+| Config | L0 (µs) | L1 (µs) | L2 (µs) | L4 (µs) | L8 (µs) | `(L8-L1)/7` (ms/L) | Steady `(L8-L4)/4` (ms/L) |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| `m05a_quick_short_blend_main` | `939` | `4,318` | `5,356` | `9,313` | `17,406` | **`1.87`** | **`2.02`** |
+| `m05a_quick_short_tested_blend_main` | `915` | `6,603` | `9,445` | `15,432` | `27,704` | **`3.01`** | **`3.07`** |
+| `m05a_nr_tex_tint_blend_main` | `916` | `4,631` | `4,633` | `5,158` | `6,093` | **`0.21`** | **`0.23`** |
+| `m05a_fbread_inc_main` | `966` | `4,348` | `4,389` | `6,701` | `12,245` | **`1.13`** | **`1.39`** |
+| `m05a_p10_ff_s8d24_ls_main` | `902` | `7,753` | `7,838` | `7,880` | `8,113` | `0.05` (ls-dominated) | `0.06` |
+| `m05a_p10_ff_s8d24_nols_main` | `925` | `2,675` | `2,768` | `3,408` | `5,585` | **`0.42`** | **`0.54`** |
+
+- **Hypothesis confirmed**: `quick_short_f` (`2.02 ms/L` steady) is **`~8.7×` slower** than `nativeres_texture_tint_f` (`0.23 ms/L` steady), directly explaining the old `39.05 ms` `main_only` (on `11.8 L` of main geometry).
+- **`__nativecolor` read cost**: `m05a_fbread_inc_main` (`1.39 ms/L` steady, every layer pixel-verified) is **`~9×` cheaper** than `quick_tex_read_f`'s `12.59 ms/L` — `~89%` of `quick_tex_read_f` is shader ALU, while the framebuffer read/write itself is `~1.4 ms/L` in MAIN memory.
+- **MAIN `S8D24` force load+store**: `ls L1 = 7.75 ms` vs `nols L1 = 2.68 ms` -> **`~5.08 ms`** penalty per scene that forces MAIN `S8D24` load+store.
+
+### God of War `11953` — `B1` to `B5` (MAIN, `30` reps single / `60` pics `ahead=4` b2b, next to Run 1b `52.10 ms`)
+
+| Mode (Clocks) | CPU min/med/max (ms) | `vx` min/med/max (ms)* | `px` min/med/max (ms)* | `tot_px` med (ms) | B2B `per_pic` (ms) | B2B `cpu` / `wait` (ms) | Limit |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | --- |
+| Run 1b `main_merged_main` (`444/222/222/166`) | — | `— / 11.77 / 11.92` | `— / 52.10 / 52.30` | — | — | — | — |
+| Live `P3_SCENE` (`333/222/222/111`) | — | `12.43` | `52.62` | — | — | — | — |
+| **`B1_base`** (`333/222/222/111`) | `14.37 / 14.50 / 14.66` | `12.87 / 13.11 / 13.35` | `53.71 / 54.03 / 54.40` | `68.49` | **`46.18`** | `15.09 / 31.09` | `GPU` |
+| **`B2_no_frag`** (`333/222/222/111`) | `9.55 / 9.65 / 9.76` | `11.62 / 11.76 / 12.05` | `17.25 / 17.42 / 17.73` | `27.09` | — | — | — |
+| **`B3_flat`** (`333/222/222/111`) | `10.52 / 10.62 / 10.78` | `11.70 / 11.93 / 12.33` | `18.61 / 18.81 / 19.11` | `29.41` | — | — | — |
+| **`B4_lower_bound`** (`333/222/222/111`) | `11.42 / 11.52 / 11.66` | `11.92 / 12.10 / 12.40` | `28.07 / 28.34 / 28.74` | `39.86` | **`22.17`** | `13.15 / 9.01` | `GPU` |
+| **`B5_realistic`** (`333/222/222/111`) | `14.53 / 14.67 / 14.83` | `12.83 / 13.00 / 13.37` | `38.39 / 38.57 / 38.87` | `53.25` | **`31.52`** | `15.71 / 15.81` | `GPU` |
+| **`B1_base`** (`444/222/222/166`) | `13.10 / 13.22 / 13.32` | `12.39 / 12.62 / 12.82` | `53.01 / 53.23 / 53.52` | `66.42` | **`45.62`** | `13.79 / 31.83` | `GPU` |
+
+\* `vx` and `px` are measured from `sceGxmEndScene` (matching Run 1b's `52.10 ms`). `B5` is **`31.8%` faster** than `B1` back to back (`31.52` vs `46.18 ms`), and the `B4 -> B5` jump is **`+9.35 ms` b2b** (`+10.23 ms` single `px`).
+
+### Need for Speed `21780` (Garage Menu — NOT a Race, No Racing Conclusion)
+
+| Mode (`333/222/222/111`) | CPU med (ms) | `vx` med (ms) | `px` min/med/max (ms) | `tot_px` med (ms) | B2B `per_pic` (ms) | B2B `cpu` / `wait` (ms) | Limit |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | --- |
+| Live `P3_SCENE` | — | `5.61` | `25.08` | — | — | — | — |
+| **`B1_base`** | `7.26` | `6.00` | `25.23 / 25.44 / 25.90` | `32.73` | **`22.52`** | `8.13 / 14.39` | `GPU` |
+| **`B4_lower_bound`** | `6.24` | `5.65` | `14.45 / 14.60 / 14.94` | `20.86` | **`12.26`** | `7.84 / 4.41` | `GPU` |
+| **`B5_realistic`** | `7.25` | `6.02` | `22.27 / 22.68 / 23.31` | `29.97` | **`19.95`** | `8.15 / 11.80` | `GPU` |
+
+### ESTIMATE — Cost to Fix Remaining `B5` Inaccuracies & Options
+
+| Remaining `B5` Inaccuracy | Estimated Added Cost (b2b) | Basis |
+| --- | ---: | --- |
+| **2× RGB color doubling (`part.z = 2.0`, makes picture darker)** | **`+0.3 to +1.0 ms`** (compile-time `2x` half variant) | 0 extra uniforms (`saturate(c.rgb * 2.0h)`); `+1.5–3.0 ms` if runtime uniform |
+| GE texture functions (`TCC_RGB`, `DECAL`/`BLEND`/`ADD`) | `+0.1 to +0.5 ms` | Per-mode shader variants |
+| Specular color add (`vSpecular`) | `+0.2 to +0.8 ms` | Only on specular-enabled draws |
+| Fragment sub-tile scissor | `~0.0 ms` | Already covered by vertex `uScissorClip` |
+| Exact `P10` fixed factor + real `P08` `S8D24` stencil writes | `~0.0 to +0.3 ms` | 1 merged scene (`P08` drops `__nativecolor` for fixed-func `REPLACE`; `+2.5–5.1 ms` if forced `S8D24` l/s) |
+| GE 8-bit color truncation/dithering | `0.0 ms` (GPU rounding) | `+8–15 ms` if bit-exact `floor(c*255)` is forced |
+| **Total added to `B5` (`31.52 ms`)** | **`+0.6 to +2.6 ms`** | **`B5_fixed` ESTIMATE = `~32.1–34.1 ms` b2b (main pass alone)** |
+
+- **Verdict impact**: **`CHOOSE` holds** — `B5_fixed` sits right at/above `33.3 ms` for the main pass alone (no room for 14 effect passes + GE CPU decoding on top of `15.7 ms` GXM submission).
+- **Options for Roland**:
+  1. **Stop GXM/SGX 960×544 GoW-30fps**: `B5_fixed` `~32.1–34.1 ms` b2b main pass alone.
+  2. **One targeted micro-probe on the `+9.35 ms` `B4 -> B5` fog gap**: test non-`precise` fog + `2x` doubling + shared/vertex fog to check if `B5_fixed` can drop toward `~24–27 ms` b2b.
+  3. **Proceed to M1 with a lower target** (e.g., 20–25 fps GoW / 30 fps lighter games, or lower resolution such as `720x408`).
+  4. **Revisit Plan B** (PSP GE at `960x544`, separate approval).
