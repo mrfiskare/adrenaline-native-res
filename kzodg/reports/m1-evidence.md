@@ -37,8 +37,30 @@ the Adrenaline installed there (8.0.2 with modified kernel, user and vsh modules
 - One made-up pattern in a list of its own. Not shown: copies spliced into a
   game's list while the game is still writing it.
 
+### Second build, the same evening
+
+Only the changed part of a state is made again, and a texture is looked up once
+per picture: b3206de, `kzodg_m1.vpk` SHA-256
+`4b58d283d1f34a8e7ae45b7abf18f49e935ee848912e2a30b1aa255a138e85b2`, one run, same
+clocks, picture file identical byte for byte. Adrenaline's nightly eb8fe66 had
+replaced the modified 8.0.2 in between, so the two runs differ in that too.
+
+| ms (first build) | God of War | Race |
+|---|---|---|
+| Two cores, per picture | 21.4 (22.2) | 30.75 (38.3) |
+| GPU, of it vertices | 21.1, 7.8 | 21.0, 4.7 |
+| Group, alone / beside the other core | 16.9 / 20.3 | 14.3 / 19.2 |
+| Reading the list without writing groups | 8.1 | 8.3 |
+| Issue alone, textures trusted / sixteenth / all bytes | 16.5 / 17.8 / 33.7 | 23.3 / 26.5 / 48.0 |
+| Issue beside the other core | 20.3 (22.0) | 30.5 (38.1) |
+| Issue, trusted: textures / vertices / pixel states / draw calls | 2.3 / 4.4 / 1.5 / 7.6 | 4.1 / 4.7 / 1.3 / 14.1 |
+| First picture's CPU time | 66.8 | 114.6, textures 75.4 |
+
+- Keeping the indices in cached memory doesn't make grouping faster (16.9, 14.7).
+- The slowest picture in the sixteenth mode, issue alone, took 43.3 and 73.2 ms:
+  not explained yet.
+
 ## After that run, not on a Vita yet
 
-Only the changed part of a state is made again, and a texture is made once per
-picture. Race: 162 pixel states instead of 797, 126 full texture lookups instead
-of 793. Pictures in Vita3K 4691 equal to the pixel.
+A new texture's bytes are read once, in bursts (97edd44), and converted by
+Codex's NEON code (c0b618b). Pictures in Vita3K 4691 equal to the pixel.
