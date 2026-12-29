@@ -25,8 +25,11 @@ const PATH: &[u8] = b"ux0:data/nativeres/log.txt\0";
 /// session's sixteen take up to 2 KiB each, and a recorder build adds its own.
 #[cfg(not(feature = "ge-gxm"))]
 const BYTES: usize = 16 * 1024;
-#[cfg(feature = "ge-gxm")]
+#[cfg(all(feature = "ge-gxm", not(feature = "ge-profile")))]
 const BYTES: usize = 64 * 1024;
+/// A profile's reports are about twice as long.
+#[cfg(feature = "ge-profile")]
+const BYTES: usize = 128 * 1024;
 
 struct Buffer(core::cell::UnsafeCell<[u8; BYTES]>);
 

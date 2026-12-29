@@ -10,7 +10,6 @@ use core::ptr::{addr_of, addr_of_mut, null, null_mut, read_volatile, write_volat
 use core::sync::atomic::{AtomicBool, AtomicPtr, AtomicU32, AtomicU64, Ordering};
 
 use nativeres_core::command::op;
-use nativeres_core::content_keys::{ContentKeys, Repeats};
 use nativeres_core::drawn_pages::DrawnPages;
 use nativeres_core::event_ring::{self, Next, RawEvent, Ring, RingHeader, RingReader, RingSource};
 use nativeres_core::fallback_reasons::{is_for_sony, FallbackTally, Reason};
@@ -479,62 +478,6 @@ unsafe extern "C" fn mem_read(user: *mut c_void, addr: u32, bytes: u32) -> *cons
         view.miss_bytes = 0;
     }
     held
-}
-
-static CONTENT_KEYS: SingleThreaded<ContentKeys> = SingleThreaded::new(ContentKeys::new());
-
-/// For ge-gxm, beside `mem_read` (same thread, same `user`): a key for what
-/// the current draw sees in these bytes, in `key`'s two words. Equal keys mean
-/// equal bytes, as many, from the same place within 1 KB on, across frames
-/// and addresses. Returns 0 and leaves `key` alone if there is none: always so
-/// for video memory, where ge-gxm itself writes.
-#[allow(dead_code)] // Until ge-gxm takes it.
-unsafe extern "C" fn mem_same(user: *mut c_void, addr: u32, bytes: u32, key: *mut u64) -> i32 {
-    if user.is_null() || key.is_null() {
-        return 0;
-    }
-    let frame = &*(*user.cast::<FrameView>()).frame;
-    let phys = physical(addr);
-    if phys < RAM_START {
-        return 0;
-    }
-    let Some(words) = CONTENT_KEYS.get().of_range(&frame.snapshot, nativeres_ge_memory_version(), phys, bytes) else { return 0 };
-    key.cast::<[u64; 2]>().write(words);
-    1
-}
-
-/// How much of a drawn frame's memory was the same in the one drawn before:
-/// measured in the second of every `REPEATS_EVERY` frames, which it makes
-/// some 10 ms longer. For the log.
-struct RepeatsLog {
-    noted: Repeats,
-    /// Frames since the last measured one began.
-    frames: u32,
-}
-
-const REPEATS_EVERY: u32 = 64;
-static REPEATS: SingleThreaded<RepeatsLog> = SingleThreaded::new(RepeatsLog { noted: Repeats::new(), frames: 0 });
-/// Of the measured frames since the last report: their number, `Repeated`'s
-/// KB, and the time it took.
-static REPEATED: [AtomicU32; 7] = [const { AtomicU32::new(0) }; 7];
-
-fn measure_repeats(frame: &CapturedFrame) {
-    // Safe: on ge-gxm's worker thread only.
-    let log = unsafe { REPEATS.get() };
-    match log.frames {
-        0 => log.noted.note(&frame.snapshot),
-        1 => {
-            let started = sys::now_us();
-            let found = log.noted.compare(&frame.snapshot);
-            let took = sys::now_us().wrapping_sub(started) as u32;
-            let all = [1, found.textures[0], found.textures[1], found.others[0], found.others[1], log.noted.compare_blocks(&frame.snapshot), took];
-            for (sum, more) in REPEATED.iter().zip(all) {
-                sum.fetch_add(more, Ordering::Relaxed);
-            }
-        }
-        _ => {}
-    }
-    log.frames = (log.frames + 1) % REPEATS_EVERY;
 }
 
 /// Reads PSP RAM the capture doesn't hold all of: the pages it holds from
@@ -1271,7 +1214,7 @@ struct Scene {
 /// The scenes of one frame in `SCENES_EVERY`: ge-gxm then waits for each by
 /// itself, so that frame takes longer than the others.
 #[cfg(feature = "ge-profile")]
-const SCENES_EVERY: u32 = 100;
+const SCENES_EVERY: u32 = 200;
 #[cfg(feature = "ge-profile")]
 const SCENES: usize = 64;
 #[cfg(feature = "ge-profile")]
@@ -1297,8 +1240,8 @@ unsafe fn log_scenes(frame: u32) {
     let seen = SCENES_SEEN.load(Ordering::Acquire) as usize;
     for at in 0..seen.min(SCENES) {
         let s = (&raw const SCENE_LOG).cast::<Scene>().add(at).read();
-        user_log::line(format_args!(
-            "OK: ge-gxm scene {} of {}, frame {}: {:08x} {}x{} format {}, {} draws in {}, {} meshes, {} vertex bytes, us: end {}, vertices {}, pixels {}, depth {:08x}, loaded {}, {} draws test and {} write it",
+        user_log::report(format_args!(
+            "OK: ge-gxm scene {}/{} of frame {}: {:08x} {}x{} format {}, {} draws in {}, {} meshes, {} bytes, us: end {}, vertices {}, pixels {}; depth {:08x} loaded {}, tested by {}, written by {}",
             at + 1, seen, frame, s.address, s.width, s.height, s.format, s.draws, s.submits, s.meshes, s.vertex_bytes, s.end_us, s.vertex_us, s.pixel_us,
             s.depth, s.depth_loaded, s.depth_tests, s.depth_writes
         ));
@@ -1451,8 +1394,6 @@ unsafe fn worker_submit(
             to.store(value, Ordering::Relaxed);
         }
     }
-    measure_repeats(frame);
-    CONTENT_KEYS.get().start_frame();
     let mut work: GeWork = [0; GE_WORK];
     ge_gxm_work(rt.backend, &mut work);
     QUICK_ERROR.store(ge_gxm_quick_error(rt.backend) as u32, Ordering::Relaxed);
@@ -2493,14 +2434,6 @@ unsafe extern "C" fn capture_thread(_args: u32, _argp: *mut c_void) -> i32 {
                             a, b, c, d, free_memory_info().0.max(0) / 1024
                         ));
                     }
-                }
-                let [measured, repeated @ ..] = REPEATED.each_ref().map(|sum| sum.swap(0, Ordering::Relaxed));
-                if measured != 0 {
-                    let [textures, same_textures, others, same_others, by_blocks, took] = repeated.map(|sum| sum / measured);
-                    user_log::report(format_args!(
-                        "OK: ge-gxm memory as in the frame drawn before, in {} looked at: {} of {} KB textures; {} of {} KB lists and vertices, {} KB by 256 bytes; {} us to hash the pages",
-                        measured, same_textures, textures, same_others, others, by_blocks, took
-                    ));
                 }
                 let quick_error = QUICK_ERROR.load(Ordering::Relaxed);
                 if quick_error != 0 {
