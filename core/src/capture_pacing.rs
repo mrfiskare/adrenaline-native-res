@@ -12,6 +12,10 @@
 //! renderer took that one is of no use, if another whole one will be in time
 //! for the drawing after.
 //!
+//! How much of that is done depends on whether it helps the game: if a frame
+//! that is only followed takes it as long as a whole one, both rules want more
+//! time to spare.
+//!
 //! Both only guess ahead. If the renderer is done sooner than expected, the
 //! frame that waits is one from when it began: drawing it would show the game
 //! hardly further than before, a whole drawing time late. So the renderer
@@ -24,6 +28,9 @@ const TIMES: usize = 4;
 /// Frames in a row that are only followed to catch up with the game, at most:
 /// else one that is always ahead would never be drawn.
 const MOST_LATE: u32 = 3;
+/// Whole frames in a row after which one is followed if the renderer won't miss
+/// it: only that tells whether following saves the game time.
+const TRY_AFTER: u32 = 128;
 
 /// How long the renderer is busy with a frame. All times are microseconds of
 /// one clock, wrapping.
@@ -119,6 +126,8 @@ pub struct GamePace {
     times: [[u32; TIMES]; 2],
     next: [usize; 2],
     late: u32,
+    /// Whole frames since the last one that was followed.
+    whole_in_row: u32,
     /// The frame that is done next is only followed.
     follows: bool,
 }
@@ -131,7 +140,7 @@ impl Default for GamePace {
 
 impl GamePace {
     pub const fn new() -> Self {
-        Self { done_at: 0, times: [[u32::MAX; TIMES], [0; TIMES]], next: [0; 2], late: 0, follows: false }
+        Self { done_at: 0, times: [[u32::MAX; TIMES], [0; TIMES]], next: [0; 2], late: 0, whole_in_row: 0, follows: false }
     }
 
     /// A frame of the game is done at `now`. Whether the capture need only
@@ -145,27 +154,37 @@ impl GamePace {
         let longest = self.times[0].into_iter().max().unwrap_or(u32::MAX);
         // Without the longest: one hitch would have more frames copied for as
         // long as it is remembered.
-        let [whole, followed] = self.times.map(|mut times| {
-            times.sort_unstable();
-            times[TIMES - 2]
-        });
+        let second_longest = |mut times: [u32; TIMES], known: usize| {
+            times.sort_unstable_by(|a, b| b.cmp(a));
+            times[known.min(2) - 1]
+        };
+        let whole = second_longest(self.times[0], TIMES);
         // Never more than a whole one: a followed frame in which the game loaded
         // for a second would keep all later ones from being followed, and only
         // these could tell that it is over. The same if none is known yet.
-        let followed = if self.times[1].contains(&0) { whole } else { followed.min(whole) };
+        let followed = match self.times[1].iter().filter(|&&time| time != 0).count() {
+            0 => whole,
+            known => second_longest(self.times[1], known).min(whole),
+        };
         self.late = if is_over && self.late < MOST_LATE { self.late + 1 } else { 0 };
         renderer.game_time.store(longest, Relaxed);
         if !self.follows {
             renderer.copied_at.store(now, Relaxed);
         }
         renderer.has_skipped.store(self.follows as u32, Relaxed);
-        // The one that begins, a whole one after it, and half a frame to spare.
+        // Following a frame can hide behind the GE's own work: then it saves the
+        // game nothing, and leaving out as many as possible isn't worth it.
+        let saves_time = followed <= whole - whole / 8;
+        // The one that begins, a whole one after it, and some time to spare.
         let two = followed.saturating_add(whole);
         let busy = renderer.busy_for(now);
-        let is_early = two.saturating_add(whole / 2) <= busy;
-        // One waits, and the one that begins comes too late to take its place.
+        let is_early = two.saturating_add(if saves_time { whole / 4 } else { whole / 2 }) <= busy;
+        // One waits, and the one that begins comes too late to take its place,
+        // while one after it is in time for the drawing after.
         let is_waiting = renderer.is_waiting(renderer.copied_at.load(Relaxed));
-        let is_useless = is_waiting && busy != 0 && busy < whole && two.saturating_add(whole).saturating_add(whole / 2) <= busy.saturating_add(renderer.shortest());
+        self.whole_in_row = if self.follows { 0 } else { self.whole_in_row.saturating_add(1) };
+        let next = if saves_time || self.whole_in_row >= TRY_AFTER { two } else { two.saturating_add(whole).saturating_add(whole / 2) };
+        let is_useless = is_waiting && busy != 0 && busy < whole && next <= busy.saturating_add(renderer.shortest());
         self.follows = self.late != 0 || is_early || is_useless;
         self.follows
     }
@@ -210,6 +229,16 @@ mod tests {
         for render in [5, 30, 33, 60, 80] {
             let (copied, _) = play(33, |_| render, 100);
             assert!(copied.iter().all(|&copied| copied), "{render}");
+        }
+    }
+
+    /// But one is tried now and then, as following may have begun to save time.
+    #[test]
+    fn a_renderer_that_keeps_up_misses_one_frame_in_128_at_most() {
+        for render in [5, 30, 33, 60, 80] {
+            let (copied, _) = play(33, |_| render, 2000);
+            let followed = copied.iter().filter(|&&copied| !copied).count();
+            assert!(followed <= 2000 / TRY_AFTER as usize, "{render}: {followed}");
         }
     }
 
@@ -262,12 +291,12 @@ mod tests {
         assert!(ages[8..].iter().all(|&age| age <= 90_000), "{ages:?}");
     }
 
-    /// God of War's level, all copied after its loading (Vita, 338a9bb).
     /// God of War's level: a whole frame takes the game 50 ms, one followed 33,
-    /// a drawing 200, all give or take some. Two of three frames were copied.
+    /// a drawing 200, or 131 with ge-gxm's caches, all give or take some. Two of
+    /// three frames were copied.
     #[test]
     fn little_more_than_one_frame_is_copied_for_each_drawing() {
-        for (whole, followed, render, hitch) in [(50_000, 33_000, 200_000, 0), (50_000, 28_000, 200_000, 0), (45_000, 30_000, 170_000, 0), (50_000, 33_000, 200_000, 40)] {
+        for (whole, followed, render, hitch) in [(50_000, 33_000, 200_000, 0), (50_000, 28_000, 200_000, 0), (45_000, 30_000, 170_000, 0), (50_000, 33_000, 200_000, 40), (52_000, 36_000, 131_000, 0), (50_000, 28_000, 115_000, 0)] {
             let (renderer, mut game) = (RendererPace::new(), GamePace::new());
             let (mut now, mut done_at, mut waiting, mut follows) = (0u32, 0u32, None, false);
             let (mut copied, mut ages) = (0, Vec::new());

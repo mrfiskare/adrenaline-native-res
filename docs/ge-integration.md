@@ -72,6 +72,8 @@ the capture only follows the GE's state in them, and copies whole frames again b
 The same goes for frames that the game has already gone on from.
 Once a whole frame waits, one that would come too late to take its place isn't copied either, if another will be
 in time for the drawing after. So the log should show less than two copied frames for each one drawn.
+That is done most where a frame that isn't copied takes the game clearly less time than a copied one, which the
+capture tries at every 128th frame if none was left out before.
 A frame that is only followed and couldn't be read whole is counted, but doesn't take the picture from ge-gxm.
 Of such a frame only the GE's state after it matters. If the game sends one list and waits for it before it
 shows the frame, the capture doesn't read that list but asks the PSP side for the state (`core/src/state_asks.rs`,
