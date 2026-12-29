@@ -111,7 +111,9 @@ const GE_MESHES_BYTES: u32 = if cfg!(feature = "ge-caches") { 1536 * 1024 } else
 /// Keeping draw states (4) and models (8) is for builds that try it.
 const GE_MODE: i32 = 1 | 2 | if cfg!(feature = "ge-caches") { 4 | 8 } else { 0 };
 /// How many ended scenes the GPU may still have to draw before the CPU waits.
-const GE_AHEAD: u32 = 8;
+/// Some games end a frame with a dozen small ones after the one that takes the
+/// GPU long, all at once.
+const GE_AHEAD: u32 = 15;
 /// ge-gxm's buffers: two screens with their depth take 7 of it at twice the
 /// PSP's size, and what a game draws besides needs room too: with 16, God of
 /// War's level had to bring one back from memory in each frame. The CPU reads
