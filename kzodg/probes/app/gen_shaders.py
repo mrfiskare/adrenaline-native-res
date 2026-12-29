@@ -14,6 +14,10 @@ ASSETS = [
     ("nr_color_f", nr_shaders / "nativeres_color_f.gxp"),
     ("nr_tex_v", nr_shaders / "nativeres_texture_v.gxp"),
     ("nr_tex_tint_f", nr_shaders / "nativeres_texture_tint_f.gxp"),
+    ("nr_raw_plain_v", nr_shaders / "nativeres_raw_plain_v.gxp"),
+    ("nr_raw_plain4_v", nr_shaders / "nativeres_raw_plain4_v.gxp"),
+    ("nr_raw_v", nr_shaders / "nativeres_raw_v.gxp"),
+    ("nr_textured_nospec_f", nr_shaders / "nativeres_textured_nospec_f.gxp"),
     ("gxm_pixel_v", gxm_shaders / "pixel_v.gxp"),
     ("gxm_quick_short_f", gxm_shaders / "quick_short_f.gxp"),
     ("gxm_quick_short_tested_f", gxm_shaders / "quick_short_tested_f.gxp"),
@@ -37,6 +41,11 @@ ASSETS = [
     ("kz_b6_tex_atest_2x_f", probe_shaders / "kzodg_b6_tex_atest_2x_f.gxp"),
     ("kz_b6_vxfog_tex_atest_2x_f", probe_shaders / "kzodg_b6_vxfog_tex_atest_2x_f.gxp"),
     ("kz_b6_p10_fix_f", probe_shaders / "kzodg_b6_p10_fix_f.gxp"),
+    ("kz_b7_fog_f", probe_shaders / "kzodg_b7_fog_f.gxp"),
+    ("kz_b7_fog_rgb_f", probe_shaders / "kzodg_b7_fog_rgb_f.gxp"),
+    ("kz_b7_tex_rgb_f", probe_shaders / "kzodg_b7_tex_rgb_f.gxp"),
+    ("kz_b7_fog_atest_f", probe_shaders / "kzodg_b7_fog_atest_f.gxp"),
+    ("kz_b7_atest_f", probe_shaders / "kzodg_b7_atest_f.gxp"),
 ]
 
 lines = ["/* SPDX-License-Identifier: GPL-3.0-or-later */",
@@ -45,7 +54,7 @@ for sym, path in ASSETS:
     data = path.read_bytes()
     if data[:4] != b"GXP\0":
         raise ValueError(f"Invalid GXP magic in {path}")
-    lines.append(f"static const _Alignas(16) unsigned char {sym}_gxp[] = {{")
+    lines.append(f"static const _Alignas(16) __attribute__((unused)) unsigned char {sym}_gxp[] = {{")
     for off in range(0, len(data), 16):
         chunk = ", ".join(f"0x{b:02x}" for b in data[off:off + 16])
         lines.append(f"    {chunk},")

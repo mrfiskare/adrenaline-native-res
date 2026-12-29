@@ -521,25 +521,15 @@ cleanup:
     return rc;
 }
 
+/* `size` is one row; rows are `pitch` apart in the blob as well (ge-gxm app/main.c). */
 static void apply_gep_writes_to_vram(const P3GepWrite *writes, uint32_t nwrites, const uint8_t *blobs, uint32_t nblobs) {
     for (uint32_t i = 0; i < nwrites; ++i) {
         const P3GepWrite *w = &writes[i];
-        uint32_t off = w->to & 0x1fffffu;
-        if (w->from + w->size > nblobs) continue;
-        if (w->rows <= 1u || w->pitch == 0u) {
-            uint32_t n = w->size;
-            if (off < KZODG_VRAM_SIZE) {
-                if (n > KZODG_VRAM_SIZE - off) n = KZODG_VRAM_SIZE - off;
-                memcpy(g_vram + off, blobs + w->from, n);
-            }
-        } else {
-            uint32_t row_bytes = w->size / w->rows;
-            for (uint32_t y = 0; y < w->rows; ++y) {
-                uint32_t dst = off + y * w->pitch;
-                uint32_t src = w->from + y * row_bytes;
-                if (dst + row_bytes <= KZODG_VRAM_SIZE && src + row_bytes <= nblobs)
-                    memcpy(g_vram + dst, blobs + src, row_bytes);
-            }
+        const uint32_t off = w->to & 0x1fffffu;
+        for (uint32_t y = 0; y < w->rows; ++y) {
+            const uint64_t dst = off + (uint64_t)y * w->pitch, src = w->from + (uint64_t)y * w->pitch;
+            if (dst + w->size > KZODG_VRAM_SIZE || src + w->size > nblobs) break;
+            memcpy(g_vram + dst, blobs + src, w->size);
         }
     }
 }
@@ -864,20 +854,21 @@ int run_probe_m05_bc(void) {
     return rc_gow ? rc_gow : rc_nfs;
 }
 
-int run_probe_m06_gpu(void) {
-    const char *tag = "gow";
-    SceUID fd = sceIoOpen(PROBE_GEP_PATH, SCE_O_RDONLY, 0);
+/* `base` numbers the frame's pictures: B1, B5, B6, B7. */
+static int run_m06_one_frame(const char *tag, const char *path, uint32_t base, int is_gow) {
+    SceUID fd = sceIoOpen(path, SCE_O_RDONLY, 0);
     if (fd < 0) {
-        probe_log("M06_GPU skipped reason=missing_gep\n");
+        probe_log("M06_GPU tag=%s skipped reason=missing_gep\n", tag);
         return 0;
     }
-    sceIoRemove(PROBE_PIXELS_PATH);
     probe_set_game_clocks(); /* 333/222/222/111 matching GoW */
-    probe_log("M06_GPU start\n");
+    probe_log("M06_GPU tag=%s start\n", tag);
     probe_log_clocks("m06_gpu_start");
     probe_log_memory("m06_gpu_start");
 
     int rc = 0;
+    P3GepWrite *writes = NULL;
+    uint8_t *blobs = NULL, *init_vram = NULL;
     uint32_t *img_full1 = NULL, *img_mrg1 = NULL;
     uint32_t *img_b1 = NULL, *img_tmp = NULL;
     P3Ctx ctx;
@@ -888,7 +879,7 @@ int run_probe_m06_gpu(void) {
         sceIoClose(fd);
         return -30;
     }
-    if (g_hdr.memory == 0 || g_hdr.memory > P3_GEP_MAX || g_hdr.writes != 0) {
+    if (g_hdr.memory == 0 || g_hdr.memory > P3_GEP_MAX) {
         probe_log("M06_GPU err=unsupported_gep mem=%u writes=%u\n", (unsigned)g_hdr.memory, (unsigned)g_hdr.writes);
         sceIoClose(fd);
         return -31;
@@ -906,6 +897,14 @@ int run_probe_m06_gpu(void) {
     }
     if (sceIoRead(fd, g_guest_mem, g_guest_len) != (int)g_guest_len) {
         sceIoClose(fd); rc = -33; goto cleanup;
+    }
+    if (g_hdr.writes) {
+        const uint32_t bytes = g_hdr.writes * (uint32_t)sizeof *writes;
+        writes = g_hdr.writes <= 65536u && g_hdr.blobs <= P3_GEP_MAX ? (P3GepWrite *)malloc(bytes) : NULL;
+        blobs = writes ? (uint8_t *)malloc(g_hdr.blobs + 1u) : NULL;
+        if (!blobs || sceIoRead(fd, writes, bytes) != (int)bytes || sceIoRead(fd, blobs, g_hdr.blobs) != (int)g_hdr.blobs) {
+            sceIoClose(fd); rc = -33; goto cleanup;
+        }
     }
     sceIoClose(fd);
 
@@ -930,8 +929,14 @@ int run_probe_m06_gpu(void) {
 
     /* 1. Prep at scale=1 (exact, CDRAM) to capture VRAM snapshots + verify 1x merge. */
     if ((rc = p3_ctx_open(&ctx, 1, 16u * 1024u * 1024u)) < 0) goto cleanup;
+    if (g_hdr.writes) {
+        memset(g_vram, 0, KZODG_VRAM_SIZE);
+        apply_gep_writes_to_vram(writes, g_hdr.writes, blobs, g_hdr.blobs);
+        memcpy(g_vram_prep, g_vram, KZODG_VRAM_SIZE);
+        init_vram = g_vram_prep;
+    }
     uint32_t crc_f1 = 0, nb_f1 = 0, crc_m1 = 0, nb_m1 = 0;
-    rc = p3_run_once(&ctx, g_guest_mem, g_guest_len, NULL, 1u, 0, 1, 0, img_full1, &crc_f1, &nb_f1);
+    rc = p3_run_once(&ctx, g_guest_mem, g_guest_len, init_vram, 1u, 0, 1, 0, img_full1, &crc_f1, &nb_f1);
     if (rc < 0) { probe_log("M06_GPU err=prep_full rc=%d\n", rc); goto cleanup; }
     memcpy(g_vram_prep, g_vram, KZODG_VRAM_SIZE);
     {
@@ -945,6 +950,11 @@ int run_probe_m06_gpu(void) {
             if (zb_bytes > KZODG_VRAM_SIZE - g_plan.main_zb_addr) zb_bytes = KZODG_VRAM_SIZE - g_plan.main_zb_addr;
             memset(g_vram_prep + g_plan.main_zb_addr, 0, zb_bytes);
         }
+    }
+    if (g_hdr.writes) {
+        memcpy(g_vram, g_vram_prep, KZODG_VRAM_SIZE);
+        apply_gep_writes_to_vram(writes, g_hdr.writes, blobs, g_hdr.blobs);
+        memcpy(g_vram_prep, g_vram, KZODG_VRAM_SIZE);
     }
     for (uint32_t si = 0; si < g_plan.num_snapshots; ++si) {
         const KzodgSnapshot *sn = &g_plan.snapshots[si];
@@ -1024,8 +1034,8 @@ int run_probe_m06_gpu(void) {
         uint32_t pcrc = m05_rect_crc(col_ptr, live_w, live_h, live_stride, img_b1, &b1_nb);
         probe_log("M05_PIC tag=%s mode=B1_base crc=%08x nonblack=%u/%u mean_x100=0 max_diff=0\n",
                   tag, (unsigned)pcrc, b1_nb, live_w * live_h);
-        int prc = probe_write_pixf_rect(0u, col_ptr, live_w, live_h, live_stride);
-        if (prc < 0) probe_log("M05_PIC_WRITE_FAIL tag=%s idx=0 rc=%d\n", tag, prc);
+        int prc = probe_write_pixf_rect(base, col_ptr, live_w, live_h, live_stride);
+        if (prc < 0) probe_log("M05_PIC_WRITE_FAIL tag=%s idx=%u rc=%d\n", tag, (unsigned)base, prc);
     }
 
     /* Hardware S8D24 stencil proof on M06_B6 (real P08 stencil writes + P10 EQUAL 0x10). */
@@ -1058,32 +1068,38 @@ int run_probe_m06_gpu(void) {
     static const struct {
         SwapMode mode;
         int pic_idx;
-    } k_modes[5] = {
+    } k_modes[] = {
         { SWAP_B5_REALISTIC,     1 },
         { SWAP_M06_B5_NOSTORE,  -1 },
         { SWAP_M06_B5_NOPRECISE,-1 },
         { SWAP_M06_VXFOG,       -1 },
         { SWAP_M06_B6,           2 },
+        { SWAP_M07_B7,           3 },
     };
-    for (unsigned mi = 0; mi < 5; ++mi) {
+    for (unsigned mi = 0; mi < sizeof k_modes / sizeof k_modes[0]; ++mi) {
         SwapMode m = k_modes[mi].mode;
+        if (!is_gow && m != SWAP_B5_REALISTIC && m != SWAP_M06_B6 && m != SWAP_M07_B7) continue;
         if ((rc = probe_swap_replay_single(tag, g_gpu.ctx, m, reps, NULL, 0, 0, 0, NULL, NULL)) < 0) goto cleanup;
         if (col_ptr && k_modes[mi].pic_idx >= 0) {
-            if ((rc = m05_pic_check(tag, m, col_ptr, live_w, live_h, live_stride, img_b1, img_tmp, k_modes[mi].pic_idx)) < 0) goto cleanup;
+            if ((rc = m05_pic_check(tag, m, col_ptr, live_w, live_h, live_stride, img_b1, img_tmp, (int)base + k_modes[mi].pic_idx)) < 0) goto cleanup;
         }
         if ((rc = probe_swap_replay_b2b(tag, g_gpu.ctx, m, b2b_n, b2b_ahead)) < 0) goto cleanup;
+        /* M0.5 allowed four pictures ahead: the same here, to compare within one run. */
+        if (is_gow && m != SWAP_M06_B5_NOSTORE && m != SWAP_M06_B5_NOPRECISE && m != SWAP_M06_VXFOG
+            && (rc = probe_swap_replay_b2b("gow_ahead4", g_gpu.ctx, m, b2b_n, 4u)) < 0) goto cleanup;
     }
 
     /* Part B5: CPU time for issuing B6 draws + uniform copy breakdown */
     unsigned b5_reps = g_gpu.fast_mode ? 3u : 30u;
-    if ((rc = probe_swap_bench_cpu_b5(g_gpu.ctx, b5_reps)) < 0) goto cleanup;
+    if (is_gow && (rc = probe_swap_bench_cpu_b5(g_gpu.ctx, b5_reps)) < 0) goto cleanup;
 
-    probe_log("M06_GPU done rc=0\n");
+    probe_log("M06_GPU tag=%s done rc=0\n", tag);
 
 cleanup:
     probe_swap_rec_free();
     p3_ctx_close(&ctx);
     for (uint32_t i = 0; i < KZODG_MAX_SNAPSHOTS; ++i) { free(g_snap_data[i]); g_snap_data[i] = NULL; }
+    free(blobs); free(writes);
     free(img_tmp); free(img_b1);
     free(img_mrg1); free(img_full1);
     free(g_vram_prep); g_vram_prep = NULL;
@@ -1092,4 +1108,11 @@ cleanup:
     free(g_guest_mem); g_guest_mem = NULL;
     probe_log_memory("after_m06_gpu");
     return rc;
+}
+
+int run_probe_m06_gpu(void) {
+    sceIoRemove(PROBE_PIXELS_PATH);
+    const int gow = run_m06_one_frame("gow", PROBE_GEP_PATH, 0u, 1);
+    const int nfs = run_m06_one_frame("nfs", PROBE_NFS_GEP_PATH, 10u, 0);
+    return gow ? gow : nfs;
 }

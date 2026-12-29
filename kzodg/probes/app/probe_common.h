@@ -99,5 +99,6 @@ int run_probe_m05_a(void);
 int run_probe_m05_bc(void);
 int run_probe_m06_gpu(void);
 int run_probe_m06_cpu(void);
+int run_probe_m07_pipe(const char *tag, const char *path, uint32_t picture);
 
 #endif

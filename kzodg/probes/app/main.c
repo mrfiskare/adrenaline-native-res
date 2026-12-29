@@ -1,5 +1,5 @@
 /* SPDX-License-Identifier: GPL-3.0-or-later */
-/* kzodg_probe (M0.6): GoW 11953 shader micro-probe + CPU stage benchmark. */
+/* kzodg_probe (M0.7): GoW 11953 shader micro-probe + CPU stage benchmark. */
 #include "probe_common.h"
 #include "probe_swap.h"
 #include <psp2/kernel/processmgr.h>
@@ -22,11 +22,16 @@ int main(void) {
     /* Show a clean frame so the screen isn't blank while running. */
     probe_present_clear(0xff203040u);
 
-    int rc_gpu = run_probe_m06_gpu();
-    int rc_cpu = run_probe_m06_cpu();
+    int rc_gpu = 0, rc_cpu = 0;
+#ifndef PROBE_ONLY_PIPE /* for a quick look in Vita3K */
+    rc_gpu = run_probe_m06_gpu();
+    rc_cpu = run_probe_m06_cpu();
+#endif
+    int rc_gow = run_probe_m07_pipe("gow", PROBE_GEP_PATH, 20u);
+    int rc_nfs = run_probe_m07_pipe("nfs", PROBE_NFS_GEP_PATH, 30u);
 
-    probe_log("PROBE_SUMMARY rc_gpu=%d rc_cpu=%d\n", rc_gpu, rc_cpu);
-    if (rc_gpu || rc_cpu) rc = rc_gpu ? rc_gpu : rc_cpu;
+    probe_log("PROBE_SUMMARY rc_gpu=%d rc_cpu=%d rc_pipe_gow=%d rc_pipe_nfs=%d\n", rc_gpu, rc_cpu, rc_gow, rc_nfs);
+    rc = rc_gpu ? rc_gpu : rc_cpu ? rc_cpu : rc_gow ? rc_gow : rc_nfs;
 
 done:
     probe_log("STOP rc=%d\n", rc);

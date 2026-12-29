@@ -78,6 +78,11 @@ enum {
     SWAP_B6_TEX_ATEST_2X,
     SWAP_B6_VXFOG_TEX_ATEST_2X,
     SWAP_B6_P10_FIX,
+    SWAP_B7_FOG,
+    SWAP_B7_FOG_RGB,
+    SWAP_B7_TEX_RGB,
+    SWAP_B7_FOG_ATEST,
+    SWAP_B7_ATEST,
     SWAP_NUM_SHADERS,
 };
 
@@ -750,6 +755,11 @@ int probe_swap_init(SceGxmShaderPatcher *patch) {
         kz_b6_tex_atest_2x_f_gxp,
         kz_b6_vxfog_tex_atest_2x_f_gxp,
         kz_b6_p10_fix_f_gxp,
+        kz_b7_fog_f_gxp,
+        kz_b7_fog_rgb_f_gxp,
+        kz_b7_tex_rgb_f_gxp,
+        kz_b7_fog_atest_f_gxp,
+        kz_b7_atest_f_gxp,
     };
     for (unsigned i = 0; i < SWAP_NUM_SHADERS; ++i) {
         const SceGxmProgram *hdr = (const SceGxmProgram *)bins[i];
@@ -964,6 +974,7 @@ const char *probe_swap_mode_name(SwapMode mode) {
     case SWAP_M06_B5_NOPRECISE: return "B5_noprecise";
     case SWAP_M06_VXFOG:        return "M06_vxfog";
     case SWAP_M06_B6:           return "M06_B6";
+    case SWAP_M07_B7:           return "M07_B7";
     default:                    return "unknown";
     }
 }
@@ -1004,12 +1015,12 @@ static const SceGxmBlendInfo k_blend_p10 = {
 static int mode_uses_s8d24(SwapMode mode) {
     return mode == SWAP_B4_LOWER || mode == SWAP_B5_REALISTIC ||
            mode == SWAP_M06_B5_NOSTORE || mode == SWAP_M06_B5_NOPRECISE ||
-           mode == SWAP_M06_VXFOG || mode == SWAP_M06_B6;
+           mode == SWAP_M06_VXFOG || mode == SWAP_M06_B6 || mode == SWAP_M07_B7;
 }
 
 static int mode_uses_nostore(SwapMode mode) {
     return mode == SWAP_M06_B5_NOSTORE || mode == SWAP_M06_B5_NOPRECISE ||
-           mode == SWAP_M06_VXFOG || mode == SWAP_M06_B6;
+           mode == SWAP_M06_VXFOG || mode == SWAP_M06_B6 || mode == SWAP_M07_B7;
 }
 
 static int emit_recorded_scene_ex(SceGxmContext *ctx, SwapMode mode,
@@ -1122,7 +1133,7 @@ static int emit_recorded_scene_ex(SceGxmContext *ctx, SwapMode mode,
                 int is_b5_family = (mode == SWAP_B5_REALISTIC || mode == SWAP_M06_B5_NOSTORE ||
                                     mode == SWAP_M06_B5_NOPRECISE || mode == SWAP_M06_VXFOG);
 
-                if (kind == GE_KIND_HELPER || (kind == GE_KIND_PIXEL_FALLBACK && (is_b5_family || mode == SWAP_M06_B6))) {
+                if (kind == GE_KIND_HELPER || (kind == GE_KIND_PIXEL_FALLBACK && (is_b5_family || mode == SWAP_M06_B6 || mode == SWAP_M07_B7))) {
                     if (orig_fp && bound_fp != orig_fp) { __real_sceGxmSetFragmentProgram(ctx, orig_fp); bound_fp = orig_fp; }
                     if (!(emit_flags & EMIT_SKIP_UBUF) && c->d.draw.fu_len) {
                         void *fub = NULL;
@@ -1133,7 +1144,7 @@ static int emit_recorded_scene_ex(SceGxmContext *ctx, SwapMode mode,
                     if (kind == GE_KIND_HELPER && !first_helper_done && g_has_s8d24 && mode_uses_s8d24(mode)) {
                         /* B6 clears stencil to 0x00 so real P08 writes define the P10 mask.
                          * B4/B5/nostore/noprecise/vxfog prefill 0x10 matching M0.5. */
-                        unsigned init_st = (mode == SWAP_M06_B6) ? 0x00u : 0x10u;
+                        unsigned init_st = (mode == SWAP_M06_B6 || mode == SWAP_M07_B7) ? 0x00u : 0x10u;
                         __real_sceGxmSetFrontStencilFunc(ctx, SCE_GXM_STENCIL_FUNC_ALWAYS,
                             SCE_GXM_STENCIL_OP_KEEP, SCE_GXM_STENCIL_OP_KEEP, SCE_GXM_STENCIL_OP_REPLACE, 0xff, 0xff);
                         __real_sceGxmSetFrontStencilRef(ctx, init_st);
@@ -1188,7 +1199,7 @@ static int emit_recorded_scene_ex(SceGxmContext *ctx, SwapMode mode,
                     } else {
                         slot = SWAP_TEX;
                     }
-                } else { /* SWAP_M06_B6 */
+                } else { /* SWAP_M06_B6, SWAP_M07_B7 */
                     if (kind == GE_KIND_PLAIN) {
                         slot = SWAP_FLAT;
                     } else if (c->d.draw.is_p10_ff) {
@@ -1223,6 +1234,17 @@ static int emit_recorded_scene_ex(SceGxmContext *ctx, SwapMode mode,
                     }
                 }
 
+                if (mode == SWAP_M07_B7) {
+                    /* What B6 does in the pixel program and B7 does not: doubling. What B7's
+                     * does right and B6's only costs: fog. (ge-gxm's vertices do neither the
+                     * doubling nor the fog color, so the picture is too dark.) */
+                    const int fogged = c->d.draw.fog_active, rgb = c->d.draw.is_tcc_rgb;
+                    if (slot == SWAP_B6_VXFOG_TEX_ATEST_2X || slot == SWAP_TEX_FOG_ATEST) slot = SWAP_B7_FOG_ATEST;
+                    else if (slot == SWAP_B6_TEX_ATEST_2X || slot == SWAP_TEX_ATEST) slot = SWAP_B7_ATEST;
+                    else if (slot == SWAP_B6_VXFOG_TEX_2X || slot == SWAP_B6_VXFOG_TEX_RGB_2X || slot == SWAP_VXFOG_TEX
+                        || slot == SWAP_B6_TEX_2X || slot == SWAP_B6_TEX_RGB_2X || slot == SWAP_B6_TEX)
+                        slot = fogged ? (rgb ? SWAP_B7_FOG_RGB : SWAP_B7_FOG) : (rgb ? SWAP_B7_TEX_RGB : SWAP_B6_TEX);
+                }
                 SceGxmFragmentProgram *fp = get_swap_fp(slot, blend);
                 if (!fp) { __real_sceGxmEndScene(ctx, NULL, NULL); return -95; }
                 if (bound_fp != fp) { __real_sceGxmSetFragmentProgram(ctx, fp); bound_fp = fp; }

@@ -17,6 +17,7 @@ typedef enum {
     SWAP_M06_B5_NOPRECISE,     /* B5 nostore + fog shader without "precise" */
     SWAP_M06_VXFOG,            /* B5 nostore + half-precision vertex fog (COST ONLY) */
     SWAP_M06_B6,               /* M0.6 B6: nostore + vxfog + 2x/texfuncs + real P08/P10 stencil */
+    SWAP_M07_B7,               /* B6 with fog as its own varying (cut before fog) and the doubling in the vertex color */
 } SwapMode;
 
 typedef struct {
