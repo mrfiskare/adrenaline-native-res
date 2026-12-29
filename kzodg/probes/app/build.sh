@@ -46,7 +46,7 @@ mkdir -p "$WORK"
 
 arm-vita-eabi-gcc -std=gnu11 -O2 -Wall -Wextra -Werror $EXTRA_DEFS \
     -I"$DIR" -I"$OUT" -I"$GXM/include" \
-    "$DIR/main.c" "$DIR/probe_common.c" "$DIR/probe2.c" "$DIR/probe5.c" "$DIR/probe3.c" \
+    "$DIR/main.c" "$DIR/probe_common.c" "$DIR/probe2.c" "$DIR/probe3.c" \
     -Wl,-q -Wl,--defsym,__sce_headroom=0x2000 \
     -o "$WORK/kzodg_probe.elf" \
     "$GXM/build/vita/libgegxm.a" "$GXM/build/rust/$TARGET/release/libgefront.a" \

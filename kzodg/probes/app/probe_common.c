@@ -34,6 +34,7 @@ ProbeGpu g_gpu;
 static ProbeBlock g_sys_blocks[16];
 static unsigned g_sys_nblocks;
 static int g_display_rc;
+static SceGxmContextParams g_ctx_params;
 
 void probe_log_init(void) {
     sceIoMkdir("ux0:data", 0777);
@@ -106,6 +107,7 @@ int probe_alloc_block(const char *name, uint32_t bytes, int kind, ProbeBlock *ou
     void *ptr = NULL;
     int rc = sceKernelGetMemBlockBase(id, &ptr);
     if (rc < 0) {
+        probe_log("BASE_FAIL name=%s bytes=%u kind=%d rc=%08x\n", name, (unsigned)bytes, kind, (unsigned)rc);
         sceKernelFreeMemBlock(id);
         return rc;
     }
@@ -182,7 +184,10 @@ int probe_gpu_init(void) {
     g.displayQueueCallbackDataSize = sizeof(void *);
     g.parameterBufferSize = PROBE_PARAM_BYTES;
     int rc = sceGxmInitialize(&g);
-    if (rc) return rc;
+    if (rc) {
+        probe_log("GXM_INIT_FAIL rc=%08x\n", (unsigned)rc);
+        return rc;
+    }
     g_gpu.initialized = 1;
 
     SceGxmContextParams c;
@@ -197,14 +202,23 @@ int probe_gpu_init(void) {
     c.vertexRingBufferMem = sys_alloc("kz-vertex", c.vertexRingBufferMemSize, PROBE_MEM_MAIN_RW, NULL);
     c.fragmentRingBufferMem = sys_alloc("kz-frag", c.fragmentRingBufferMemSize, PROBE_MEM_MAIN_RW, NULL);
     c.fragmentUsseRingBufferMem = sys_alloc("kz-fusse-ring", c.fragmentUsseRingBufferMemSize, PROBE_MEM_MAIN_FUSSE, &c.fragmentUsseRingBufferOffset);
-    if (!c.hostMem || !c.vdmRingBufferMem || !c.vertexRingBufferMem || !c.fragmentRingBufferMem || !c.fragmentUsseRingBufferMem)
+    if (!c.hostMem || !c.vdmRingBufferMem || !c.vertexRingBufferMem || !c.fragmentRingBufferMem || !c.fragmentUsseRingBufferMem) {
+        probe_log("GXM_CTX_ALLOC_FAIL\n");
         return -10;
-    rc = sceGxmCreateContext(&c, &g_gpu.ctx);
-    if (rc) return rc;
+    }
+    g_ctx_params = c;
+    rc = sceGxmCreateContext(&g_ctx_params, &g_gpu.ctx);
+    if (rc) {
+        probe_log("GXM_CTX_FAIL rc=%08x\n", (unsigned)rc);
+        return rc;
+    }
 
     for (unsigned i = 0; i < 2; ++i) {
         rc = sceGxmSyncObjectCreate(&g_gpu.display_sync[i]);
-        if (rc) return rc;
+        if (rc) {
+            probe_log("GXM_SYNC_FAIL i=%u rc=%08x\n", i, (unsigned)rc);
+            return rc;
+        }
         g_gpu.display[i] = (uint32_t *)sys_alloc("kz-display", 960u * 544u * 4u, PROBE_MEM_CDRAM_UNMAP, NULL);
         if (!g_gpu.display[i]) return -11;
     }
@@ -219,11 +233,37 @@ int probe_gpu_init(void) {
     pp.bufferMem = sys_alloc("kz-patch", pp.bufferMemSize, PROBE_MEM_MAIN_RW, NULL);
     pp.vertexUsseMem = sys_alloc("kz-vusse", pp.vertexUsseMemSize, PROBE_MEM_MAIN_VUSSE, &pp.vertexUsseOffset);
     pp.fragmentUsseMem = sys_alloc("kz-fusse", pp.fragmentUsseMemSize, PROBE_MEM_MAIN_FUSSE, &pp.fragmentUsseOffset);
-    if (!pp.bufferMem || !pp.vertexUsseMem || !pp.fragmentUsseMem) return -12;
+    if (!pp.bufferMem || !pp.vertexUsseMem || !pp.fragmentUsseMem) {
+        probe_log("GXM_PATCH_ALLOC_FAIL\n");
+        return -12;
+    }
     rc = sceGxmShaderPatcherCreate(&pp, &g_gpu.patch);
-    if (rc) return rc;
+    if (rc) {
+        probe_log("GXM_PATCH_FAIL rc=%08x\n", (unsigned)rc);
+        return rc;
+    }
 
     probe_log_memory("after_gxm_init");
+    return 0;
+}
+
+int probe_gpu_reset_context(void) {
+    if (!g_gpu.initialized || !g_ctx_params.hostMem) return -1;
+    if (g_gpu.ctx) {
+        sceGxmFinish(g_gpu.ctx);
+        int rc = sceGxmDestroyContext(g_gpu.ctx);
+        g_gpu.ctx = NULL;
+        if (rc < 0) {
+            probe_log("CTX_RESET_DESTROY_FAIL rc=%08x\n", (unsigned)rc);
+            return rc;
+        }
+    }
+    memset(g_ctx_params.hostMem, 0, g_ctx_params.hostMemSize);
+    int rc = sceGxmCreateContext(&g_ctx_params, &g_gpu.ctx);
+    if (rc < 0) {
+        probe_log("CTX_RESET_CREATE_FAIL rc=%08x\n", (unsigned)rc);
+        return rc;
+    }
     return 0;
 }
 

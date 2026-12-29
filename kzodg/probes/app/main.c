@@ -15,12 +15,14 @@ int main(void) {
     /* Show a clean frame so the screen isn't blank while running. */
     probe_present_clear(0xff203040u);
 
-    int rc2 = run_probe2();
-    int rc5 = run_probe5();
+    /* Run Probe 3 first in a fresh process with a clean SceGxmContext, then
+     * run the minimal __nativecolor read+writeback isolation test. Full Probe 2
+     * (34 configs) and Probe 5 (0B/0C finished; 5E left out) are skipped. */
     int rc3 = run_probe3();
+    int rcfb = run_probe2_min_fbread();
 
-    probe_log("PROBE_SUMMARY rc2=%d rc5=%d rc3=%d\n", rc2, rc5, rc3);
-    if (rc2 || rc5 || rc3) rc = rc2 ? rc2 : (rc5 ? rc5 : rc3);
+    probe_log("PROBE_SUMMARY rc3=%d rcfb=%d\n", rc3, rcfb);
+    if (rc3 || rcfb) rc = rc3 ? rc3 : rcfb;
 
 done:
     probe_log("STOP rc=%d\n", rc);

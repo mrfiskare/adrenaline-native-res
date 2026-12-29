@@ -18,6 +18,7 @@ ASSETS = [
     ("gxm_quick_short_tested_f", gxm_shaders / "quick_short_tested_f.gxp"),
     ("gxm_quick_tex_read_f", gxm_shaders / "quick_textured_read_f.gxp"),
     ("kz_instanced_v", probe_shaders / "kzodg_instanced_v.gxp"),
+    ("kz_min_fbread_f", probe_shaders / "kzodg_min_fbread_f.gxp"),
 ]
 
 lines = ["/* SPDX-License-Identifier: GPL-3.0-or-later */",

@@ -1,0 +1,10 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// M0 Probe 2 minimal framebuffer-read fragment shader:
+// Reads the current framebuffer pixel via __nativecolor and writes it back
+// unchanged, isolating programmable-blend readback cost from the rest of
+// ge-gxm's quick_textured_read_f shader.
+__nativecolor __regformat unsigned char4 main(
+    __regformat unsigned char4 target : FRAGCOLOR) : COLOR
+{
+    return target;
+}

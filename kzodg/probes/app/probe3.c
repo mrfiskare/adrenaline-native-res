@@ -136,6 +136,7 @@ typedef struct {
 
 static int p3_ctx_open(P3Ctx *c, int buf_cdram, uint32_t buf_bytes) {
     memset(c, 0, sizeof(*c));
+    probe_log_memory(buf_cdram ? "p3_open_cdram" : "p3_open_main");
     int rc = 0;
     if ((rc = probe_alloc_block("p3-arena", P3_ARENA_B, PROBE_MEM_MAIN_RW, &c->b_arena, NULL)) < 0) goto fail;
     if ((rc = probe_alloc_block("p3-buf",   buf_bytes,  buf_cdram ? PROBE_MEM_CDRAM_RW : PROBE_MEM_MAIN_RW, &c->b_buf, NULL)) < 0) goto fail;
@@ -155,9 +156,16 @@ static int p3_ctx_open(P3Ctx *c, int buf_cdram, uint32_t buf_bytes) {
     mem.vdm_ring = PROBE_VDM_RING;
 
     c->ge = ge_create();
-    if (!c->ge) { rc = -1; goto fail; }
+    if (!c->ge) {
+        probe_log("P3_CTX_FAIL step=ge_create\n");
+        rc = -1;
+        goto fail;
+    }
     rc = ge_gxm_create(&c->backend, g_gpu.ctx, g_gpu.patch, &mem);
-    if (rc < 0) goto fail;
+    if (rc < 0) {
+        probe_log("P3_CTX_FAIL step=ge_gxm_create rc=%08x\n", (unsigned)rc);
+        goto fail;
+    }
     volatile uint32_t *slot = sceGxmGetNotificationRegion() + PROBE_NOTIFY_GEGXM;
     *slot = 0;
     ge_gxm_set_notification(c->backend, slot);
@@ -171,16 +179,19 @@ fail:
     probe_free_block(&c->b_tex);
     probe_free_block(&c->b_buf);
     probe_free_block(&c->b_arena);
+    probe_gpu_reset_context();
     return rc;
 }
 
 static void p3_ctx_close(P3Ctx *c) {
+    int had_ctx = (c->backend != NULL || c->ge != NULL);
     if (c->backend) { ge_gxm_end(c->backend); ge_gxm_destroy(c->backend); c->backend = NULL; }
     if (c->ge) { ge_destroy(c->ge); c->ge = NULL; }
     probe_free_block(&c->b_readback);
     probe_free_block(&c->b_tex);
     probe_free_block(&c->b_buf);
     probe_free_block(&c->b_arena);
+    if (had_ctx) probe_gpu_reset_context();
 }
 
 static int p3_run_once(P3Ctx *c, uint8_t *mem_buf, uint32_t mem_len,
@@ -271,7 +282,7 @@ static int p3_bench_variant(P3Ctx *c, const char *label, uint8_t *mem_buf, uint3
                             const uint8_t *init_vram, unsigned reps,
                             uint32_t *out480, int dump_idx,
                             uint32_t *out_total_med, uint32_t *out_main_med, uint32_t *out_scenes) {
-    uint32_t total_px[P3_MAX_REPS], main_px[P3_MAX_REPS], total_vx[P3_MAX_REPS];
+    uint32_t total_px[P3_MAX_REPS], main_px[P3_MAX_REPS], total_vx[P3_MAX_REPS], main_vx[P3_MAX_REPS];
     uint32_t crc = 0, nb = 0, last_scenes = 0;
     int rc = 0;
     for (unsigned r = 0; r < reps; ++r) {
@@ -284,12 +295,14 @@ static int p3_bench_variant(P3Ctx *c, const char *label, uint8_t *mem_buf, uint3
         total_px[r] = g_scene_total_px_us;
         main_px[r] = g_scene_main_px_us;
         total_vx[r] = g_scene_total_vx_us;
+        main_vx[r] = g_scene_main_vx_us;
         last_scenes = g_scene_count;
     }
-    uint32_t t_med = 0, t_max = 0, m_med = 0, m_max = 0, v_med = 0, v_max = 0;
+    uint32_t t_med = 0, t_max = 0, m_med = 0, m_max = 0, v_med = 0, v_max = 0, mv_med = 0, mv_max = 0;
     probe_stats_u32(total_px, reps, &t_med, &t_max);
     probe_stats_u32(main_px, reps, &m_med, &m_max);
     probe_stats_u32(total_vx, reps, &v_med, &v_max);
+    probe_stats_u32(main_vx, reps, &mv_med, &mv_max);
     if (out_total_med) *out_total_med = t_med;
     if (out_main_med) *out_main_med = m_med;
     if (out_scenes) *out_scenes = last_scenes;
@@ -298,8 +311,10 @@ static int p3_bench_variant(P3Ctx *c, const char *label, uint8_t *mem_buf, uint3
         probe_write_pixf((uint32_t)dump_idx, out480, 480u, 272u, 480u);
 
     probe_log("P3_RUN label=%s rc=0 scenes=%u reps=%u total_px_med_us=%u total_px_max_us=%u "
-              "main_px_med_us=%u main_px_max_us=%u total_vx_med_us=%u px_crc=%08x px_nonblack=%u\n",
-              label, last_scenes, reps, t_med, t_max, m_med, m_max, v_med, (unsigned)crc, nb);
+              "main_px_med_us=%u main_px_max_us=%u total_vx_med_us=%u total_vx_max_us=%u "
+              "main_vx_med_us=%u main_vx_max_us=%u px_crc=%08x px_nonblack=%u\n",
+              label, last_scenes, reps, t_med, t_max, m_med, m_max, v_med, v_max,
+              mv_med, mv_max, (unsigned)crc, nb);
     return 0;
 }
 
@@ -317,6 +332,7 @@ int run_probe3(void) {
     }
     probe_log("PROBE3 start\n");
     probe_log_clocks("probe3_start");
+    probe_log_memory("before_probe3");
 
     int rc = 0;
     uint32_t *img_full1 = NULL, *img_mrg1 = NULL, *img_tmp = NULL;
@@ -341,6 +357,7 @@ int run_probe3(void) {
     img_mrg1    = (uint32_t *)malloc(480u * 272u * 4u);
     img_tmp     = (uint32_t *)malloc(480u * 272u * 4u);
     if (!g_guest_mem || !g_vram || !g_vram_prep || !img_full1 || !img_mrg1 || !img_tmp) {
+        probe_log("PROBE3 err=malloc_fail mem=%u\n", (unsigned)g_guest_len);
         sceIoClose(fd);
         rc = -32;
         goto cleanup;
@@ -379,7 +396,11 @@ int run_probe3(void) {
     uint32_t filt_cap_bytes = extra_words * 4u + tail_bytes;
     g_list_only = (uint32_t *)malloc(filt_cap_bytes);
     g_list_merged = (uint32_t *)malloc(filt_cap_bytes);
-    if (!g_list_only || !g_list_merged) { rc = -35; goto cleanup; }
+    if (!g_list_only || !g_list_merged) {
+        probe_log("PROBE3 err=filter_malloc_fail bytes=%u\n", (unsigned)filt_cap_bytes);
+        rc = -35;
+        goto cleanup;
+    }
     memset(g_list_only, 0, filt_cap_bytes);
     memset(g_list_merged, 0, filt_cap_bytes);
 

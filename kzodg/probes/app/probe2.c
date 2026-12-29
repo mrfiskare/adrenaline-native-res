@@ -132,8 +132,12 @@ static int p2_check_pixel(uint32_t actual, uint32_t expect, int is_565) {
 }
 
 static uint32_t p2_pack_565_col_bgr(uint8_t r, uint8_t g, uint8_t b) {
-    /* SCE_GXM_COLOR_FORMAT_U5U6U5_BGR stores R in high 5 bits, G in middle 6, B in low 5. */
-    return ((uint32_t)(r >> 3) << 11) | ((uint32_t)(g >> 2) << 5) | (uint32_t)(b >> 3);
+    /* Real PS Vita SCE_GXM_COLOR_FORMAT_U5U6U5_BGR stores B in high 5 bits,
+     * G in middle 6, R in low 5 (0x00e508 for R=64, G=160, B=224).
+     * Vita3K 4691 reverses R/B (0x00451c). */
+    if (g_gpu.is_vita3k_build)
+        return ((uint32_t)(r >> 3) << 11) | ((uint32_t)(g >> 2) << 5) | (uint32_t)(b >> 3);
+    return ((uint32_t)(b >> 3) << 11) | ((uint32_t)(g >> 2) << 5) | (uint32_t)(r >> 3);
 }
 
 static uint32_t p2_expand_565_bgr_to_abgr(uint16_t v) {
@@ -570,6 +574,230 @@ cleanup:
     probe_free_block(&b_dep_cd);
     probe_free_block(&b_col_mn);
     probe_free_block(&b_col_cd);
+    probe_gpu_reset_context();
     probe_log_memory("after_probe2");
+    return rc;
+}
+
+int run_probe2_min_fbread(void) {
+    probe_log("PROBE2_MIN_FBREAD start\n");
+    probe_log_clocks("min_fbread_start");
+    probe_log_memory("before_min_fbread");
+
+    ProbeBlock b_col_cd, b_col_mn, b_geom;
+    memset(&b_col_cd, 0, sizeof(b_col_cd));
+    memset(&b_col_mn, 0, sizeof(b_col_mn));
+    memset(&b_geom, 0, sizeof(b_geom));
+
+    int rc = 0;
+    SceGxmShaderPatcher *patch = g_gpu.patch;
+    SceGxmContext *ctx = g_gpu.ctx;
+    SceGxmShaderPatcherId id_cv = 0, id_cf = 0, id_min_fb = 0;
+    SceGxmVertexProgram *vp_col = NULL;
+    SceGxmFragmentProgram *fp_col = NULL, *fp_min_fb = NULL;
+    SceGxmRenderTarget *rt960 = NULL;
+
+    if ((rc = probe_alloc_block("p2m-col-cd", 2560u * 1024u, PROBE_MEM_CDRAM_RW, &b_col_cd, NULL)) < 0) goto cleanup;
+    if ((rc = probe_alloc_block("p2m-col-mn", 2560u * 1024u, PROBE_MEM_MAIN_RW,  &b_col_mn, NULL)) < 0) goto cleanup;
+    if ((rc = probe_alloc_block("p2m-geom",   64u * 1024u,   PROBE_MEM_MAIN_RW,  &b_geom,   NULL)) < 0) goto cleanup;
+
+    uint8_t *gp = (uint8_t *)b_geom.ptr;
+    P2ColorVert *cv960 = (P2ColorVert *)(gp + 0x0000);
+    uint16_t *indices  = (uint16_t    *)(gp + 0x0100);
+    static const uint16_t quad_idx[6] = { 0, 1, 2, 0, 2, 3 };
+    memcpy(indices, quad_idx, sizeof(quad_idx));
+
+    const uint32_t flat_col = 0xffe0a040u;
+    const float cx[4] = { 0, 1, 1, 0 }, cy[4] = { 0, 0, 1, 1 };
+    for (int i = 0; i < 4; ++i)
+        cv960[i] = (P2ColorVert){ cx[i] * 960.0f, cy[i] * 544.0f, 0.5f, flat_col };
+
+    if ((rc = sceGxmShaderPatcherRegisterProgram(patch, (const SceGxmProgram *)nr_color_v_gxp, &id_cv)) < 0) {
+        probe_log("P2M_ERR reg_cv rc=%08x\n", (unsigned)rc); goto cleanup;
+    }
+    if ((rc = sceGxmShaderPatcherRegisterProgram(patch, (const SceGxmProgram *)nr_color_f_gxp, &id_cf)) < 0) {
+        probe_log("P2M_ERR reg_cf rc=%08x\n", (unsigned)rc); goto cleanup;
+    }
+    if ((rc = sceGxmShaderPatcherRegisterProgram(patch, (const SceGxmProgram *)kz_min_fbread_f_gxp, &id_min_fb)) < 0) {
+        probe_log("P2M_ERR reg_min_fb rc=%08x\n", (unsigned)rc); goto cleanup;
+    }
+
+    const SceGxmProgram *p_cv = (const SceGxmProgram *)nr_color_v_gxp;
+    {
+        SceGxmVertexAttribute attrs[2] = {
+            { .streamIndex = 0, .offset = 0, .format = SCE_GXM_ATTRIBUTE_FORMAT_F32, .componentCount = 3,
+              .regIndex = sceGxmProgramParameterGetResourceIndex(sceGxmProgramFindParameterByName(p_cv, "aPosition")) },
+            { .streamIndex = 0, .offset = 12, .format = SCE_GXM_ATTRIBUTE_FORMAT_U8N, .componentCount = 4,
+              .regIndex = sceGxmProgramParameterGetResourceIndex(sceGxmProgramFindParameterByName(p_cv, "aColor")) },
+        };
+        SceGxmVertexStream st = { .stride = sizeof(P2ColorVert), .indexSource = SCE_GXM_INDEX_SOURCE_INDEX_16BIT };
+        if ((rc = sceGxmShaderPatcherCreateVertexProgram(patch, id_cv, attrs, 2, &st, 1, &vp_col)) < 0) {
+            probe_log("P2M_ERR vp_col rc=%08x\n", (unsigned)rc); goto cleanup;
+        }
+    }
+
+    SceGxmBlendInfo blend_off = { .colorMask = SCE_GXM_COLOR_MASK_ALL, .colorFunc = SCE_GXM_BLEND_FUNC_NONE, .alphaFunc = SCE_GXM_BLEND_FUNC_NONE };
+    if ((rc = sceGxmShaderPatcherCreateFragmentProgram(patch, id_cf, SCE_GXM_OUTPUT_REGISTER_FORMAT_UCHAR4, SCE_GXM_MULTISAMPLE_NONE, NULL, p_cv, &fp_col)) < 0) {
+        probe_log("P2M_ERR fp_col rc=%08x\n", (unsigned)rc); goto cleanup;
+    }
+    if ((rc = sceGxmShaderPatcherCreateFragmentProgram(patch, id_min_fb, SCE_GXM_OUTPUT_REGISTER_FORMAT_UCHAR4, SCE_GXM_MULTISAMPLE_NONE, &blend_off, p_cv, &fp_min_fb)) < 0) {
+        probe_log("P2M_ERR fp_min_fb rc=%08x\n", (unsigned)rc); goto cleanup;
+    }
+
+    SceGxmRenderTargetParams rtp;
+    memset(&rtp, 0, sizeof(rtp));
+    rtp.width = 960; rtp.height = 544; rtp.scenesPerFrame = 1; rtp.driverMemBlock = -1; rtp.multisampleMode = SCE_GXM_MULTISAMPLE_NONE;
+    if ((rc = sceGxmCreateRenderTarget(&rtp, &rt960)) < 0) {
+        probe_log("P2M_ERR rt960 rc=%08x\n", (unsigned)rc); goto cleanup;
+    }
+
+    const SceGxmProgramParameter *wvp_col = sceGxmProgramFindParameterByName(p_cv, "wvp");
+    float ortho[16];
+    probe_make_ortho(ortho, 960.0f, 544.0f);
+
+    volatile uint32_t *nv = sceGxmGetNotificationRegion() + PROBE_NOTIFY_P2_V;
+    volatile uint32_t *nf = sceGxmGetNotificationRegion() + PROBE_NOTIFY_P2_F;
+    uint32_t seq_v = *nv, seq_f = *nf;
+
+    unsigned reps = g_gpu.fast_mode ? 2u : P2_MAX_REPS;
+    unsigned px_fails = 0;
+
+    static const struct { const char *name; int col_cdram; } cfgs[2] = {
+        { "960_min_fbread_cdram_8888", 1 },
+        { "960_min_fbread_main_8888",  0 },
+    };
+    static const unsigned layer_list[5] = { 0, 1, 2, 4, 8 };
+
+    for (unsigned ci = 0; ci < 2; ++ci) {
+        sceKernelPowerTick(SCE_KERNEL_POWER_TICK_DEFAULT);
+        void *col_mem = cfgs[ci].col_cdram ? b_col_cd.ptr : b_col_mn.ptr;
+        SceGxmColorSurface csurf;
+        memset(&csurf, 0, sizeof(csurf));
+        rc = sceGxmColorSurfaceInit(&csurf,
+                                    SCE_GXM_COLOR_FORMAT_A8B8G8R8,
+                                    SCE_GXM_COLOR_SURFACE_LINEAR,
+                                    SCE_GXM_COLOR_SURFACE_SCALE_NONE,
+                                    SCE_GXM_OUTPUT_REGISTER_SIZE_32BIT,
+                                    960u, 544u, 960u, col_mem);
+        if (rc < 0) { probe_log("P2M_ERR cfg=%s csurf rc=%08x\n", cfgs[ci].name, (unsigned)rc); goto cleanup; }
+
+        for (unsigned li = 0; li < 5; ++li) {
+            unsigned layers = layer_list[li];
+            uint32_t v_times[P2_MAX_REPS];
+            uint32_t f_times[P2_MAX_REPS];
+            const uint32_t sentinel32 = 0xff112233u;
+            const uint32_t drawn_exp = flat_col & 0x00ffffffu;
+
+            if (layers == 0) {
+                uint32_t *p = (uint32_t *)col_mem;
+                for (unsigned i = 0; i < 960u * 544u; ++i) p[i] = sentinel32;
+            } else if (layers == 1) {
+                /* Untimed GPU pre-fill so surface holds flat_col before min_fbread runs. */
+                sceGxmBeginScene(ctx, 0, rt960, NULL, NULL, NULL, &csurf, NULL);
+                sceGxmSetViewport(ctx, 480.0f, 480.0f, 272.0f, -272.0f, 0.0f, 1.0f);
+                sceGxmSetRegionClip(ctx, SCE_GXM_REGION_CLIP_NONE, 0, 0, 959u, 543u);
+                sceGxmSetCullMode(ctx, SCE_GXM_CULL_NONE);
+                sceGxmSetFrontDepthFunc(ctx, SCE_GXM_DEPTH_FUNC_ALWAYS);
+                sceGxmSetFrontDepthWriteEnable(ctx, SCE_GXM_DEPTH_WRITE_DISABLED);
+                sceGxmSetVertexProgram(ctx, vp_col);
+                sceGxmSetFragmentProgram(ctx, fp_col);
+                void *vu = NULL;
+                sceGxmReserveVertexDefaultUniformBuffer(ctx, &vu);
+                sceGxmSetUniformDataF(vu, wvp_col, 0, 16, ortho);
+                sceGxmSetVertexStream(ctx, 0, cv960);
+                sceGxmDraw(ctx, SCE_GXM_PRIMITIVE_TRIANGLES, SCE_GXM_INDEX_FORMAT_U16, indices, 6);
+                sceGxmEndScene(ctx, NULL, NULL);
+                sceGxmFinish(ctx);
+            }
+
+            for (unsigned rep = 0; rep <= reps; ++rep) {
+                sceGxmBeginScene(ctx, 0, rt960, NULL, NULL, NULL, &csurf, NULL);
+                sceGxmSetViewport(ctx, 480.0f, 480.0f, 272.0f, -272.0f, 0.0f, 1.0f);
+                sceGxmSetRegionClip(ctx, SCE_GXM_REGION_CLIP_NONE, 0, 0, 959u, 543u);
+                sceGxmSetCullMode(ctx, SCE_GXM_CULL_NONE);
+                sceGxmSetFrontDepthFunc(ctx, SCE_GXM_DEPTH_FUNC_ALWAYS);
+                sceGxmSetFrontDepthWriteEnable(ctx, SCE_GXM_DEPTH_WRITE_DISABLED);
+
+                for (unsigned d = 0; d < layers; ++d) {
+                    sceGxmSetVertexProgram(ctx, vp_col);
+                    sceGxmSetFragmentProgram(ctx, fp_min_fb);
+                    void *vu = NULL;
+                    sceGxmReserveVertexDefaultUniformBuffer(ctx, &vu);
+                    sceGxmSetUniformDataF(vu, wvp_col, 0, 16, ortho);
+                    sceGxmSetVertexStream(ctx, 0, cv960);
+                    sceGxmDraw(ctx, SCE_GXM_PRIMITIVE_TRIANGLES, SCE_GXM_INDEX_FORMAT_U16, indices, 6);
+                }
+
+                uint32_t target_v = ++seq_v;
+                uint32_t target_f = ++seq_f;
+                SceGxmNotification nvn = { .address = nv, .value = target_v };
+                SceGxmNotification nfn = { .address = nf, .value = target_f };
+                uint64_t t0 = sceKernelGetProcessTimeWide();
+                sceGxmEndScene(ctx, &nvn, &nfn);
+                if (probe_wait_notify(nv, target_v, 5000000u) < 0) {
+                    probe_log("P2M_TIMEOUT_V cfg=%s layers=%u\n", cfgs[ci].name, layers);
+                    rc = -60; goto cleanup;
+                }
+                uint32_t vt = (uint32_t)(sceKernelGetProcessTimeWide() - t0);
+                if (probe_wait_notify(nf, target_f, 5000000u) < 0) {
+                    probe_log("P2M_TIMEOUT_F cfg=%s layers=%u\n", cfgs[ci].name, layers);
+                    rc = -61; goto cleanup;
+                }
+                uint32_t ft = (uint32_t)(sceKernelGetProcessTimeWide() - t0);
+                if (rep > 0) {
+                    v_times[rep - 1u] = vt;
+                    f_times[rep - 1u] = ft;
+                }
+            }
+
+            int px_ok = 1;
+            uint32_t sample = 0, expect = (layers == 0) ? (sentinel32 & 0x00ffffffu) : drawn_exp;
+            if (layers == 0 || layers == 1) {
+                sceGxmFinish(ctx);
+                static const int xs[5] = { 1, 958, 1, 958, 480 };
+                static const int ys[5] = { 1, 1, 542, 542, 272 };
+                uint32_t sent_exp = sentinel32 & 0x00ffffffu;
+                for (int k = 0; k < 5; ++k) {
+                    uint32_t px = ((uint32_t *)col_mem)[ys[k] * 960 + xs[k]] & 0x00ffffffu;
+                    if (k == 4) sample = px;
+                    if (layers == 0) {
+                        int ok0 = !p2_check_pixel(px, drawn_exp, 0) && (px == sent_exp || px == 0u);
+                        if (!ok0) { px_ok = 0; sample = px; }
+                    } else if (!p2_check_pixel(px, drawn_exp, 0)) {
+                        px_ok = 0;
+                        sample = px;
+                    }
+                }
+                if (!px_ok) px_fails++;
+            }
+
+            uint32_t v_med = 0, v_max = 0, f_med = 0, f_max = 0;
+            probe_stats_u32(v_times, reps, &v_med, &v_max);
+            probe_stats_u32(f_times, reps, &f_med, &f_max);
+            probe_log("P2_MIN_FBREAD cfg=%s layers=%u reps=%u v_med_us=%u v_max_us=%u f_med_us=%u f_max_us=%u "
+                      "px_ok=%d px=%06x exp=%06x cpu=%d gpu=%d bus=%d\n",
+                      cfgs[ci].name, layers, reps, v_med, v_max, f_med, f_max,
+                      px_ok, (unsigned)sample, (unsigned)expect,
+                      scePowerGetArmClockFrequency(), scePowerGetGpuClockFrequency(), scePowerGetBusClockFrequency());
+        }
+    }
+
+    rc = px_fails ? -21 : 0;
+    probe_log("PROBE2_MIN_FBREAD done px_fails=%u rc=%d\n", px_fails, rc);
+
+cleanup:
+    sceGxmFinish(ctx);
+    if (rt960) sceGxmDestroyRenderTarget(rt960);
+    if (fp_min_fb) sceGxmShaderPatcherReleaseFragmentProgram(patch, fp_min_fb);
+    if (fp_col) sceGxmShaderPatcherReleaseFragmentProgram(patch, fp_col);
+    if (vp_col) sceGxmShaderPatcherReleaseVertexProgram(patch, vp_col);
+    if (id_min_fb) sceGxmShaderPatcherUnregisterProgram(patch, id_min_fb);
+    if (id_cf) sceGxmShaderPatcherUnregisterProgram(patch, id_cf);
+    if (id_cv) sceGxmShaderPatcherUnregisterProgram(patch, id_cv);
+    probe_free_block(&b_geom);
+    probe_free_block(&b_col_mn);
+    probe_free_block(&b_col_cd);
+    probe_gpu_reset_context();
+    probe_log_memory("after_min_fbread");
     return rc;
 }

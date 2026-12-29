@@ -165,8 +165,12 @@ def main() -> int:
 
     ok = (
         "INIT rc=0" in log_text
+        and "P3_VERIFY_MERGED_1X" in log_text
+        and "exact=130560/130560" in log_text
+        and "mrg_cd_scenes=1" in log_text
+        and "mrg_mn_scenes=1" in log_text
+        and "PROBE2_MIN_FBREAD done px_fails=0 rc=0" in log_text
         and "DONE rc=0 cleanup=0" in log_text
-        and "px_fails=0" in log_text
     )
     print("VITA3K CHECK:", "PASS" if ok else "FAIL")
     return 0 if ok else 1

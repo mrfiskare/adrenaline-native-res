@@ -77,6 +77,7 @@ int probe_alloc_block(const char *name, uint32_t bytes, int kind, ProbeBlock *ou
 void probe_free_block(ProbeBlock *blk);
 
 int probe_gpu_init(void);
+int probe_gpu_reset_context(void);
 int probe_gpu_shutdown(void);
 int probe_present_clear(uint32_t argb);
 
@@ -87,6 +88,7 @@ void probe_make_ortho(float m[16], float width, float height);
 
 /* Sub-probes */
 int run_probe2(void);
+int run_probe2_min_fbread(void);
 int run_probe3(void);
 int run_probe5(void);
 
