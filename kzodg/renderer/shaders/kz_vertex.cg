@@ -1,0 +1,215 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// KZODG's vertex program: reads the PSP's vertices as the game left them in
+// memory and moves, lights and textures them on the GPU. After ge-gxm's
+// mesh.cg and NativeRes' nativeres_raw_v.cg (GPL-3.0-or-later), but made for
+// speed: plain float colors, no rounding to the GE's whole values, and the
+// GPU's own perspective division.
+//
+// Its outputs are those the kzodg_b7_*_f programs take: the color already
+// doubled, fog as a factor and what is added after it.
+//
+// Variants, #defined before this is included:
+// LIGHTS 0 none, 1 directional, 2 any
+// BONES  1 (or none), 4, 8
+// NARROW 1: a color of 16 bits, 0: of 32 bits or none
+// TEXGEN 1: the texture matrix
+//
+// Three buffers, so that a draw only brings what it changes (kz_state.h fills
+// them, in the same places).
+
+uniform float4 uDraw[KZ_DRAW_VECTORS] : BUFFER[0];
+#define uClipX uDraw[0]
+#define uClipY uDraw[1]
+#define uClipZ uDraw[2]
+#define uClipW uDraw[3]
+// Fog factor of a model position, before it is cut to 0..1.
+#define uFogRow uDraw[4]
+#define uFogColor uDraw[5].xyz
+#define uPositionScale uDraw[5].w
+#define uTexcoord uDraw[6]
+// How much of the vertex's color and of the material there is.
+#define uColorFrom uDraw[7].x
+#define uColorBase uDraw[8]
+// Last of all: doubling, FIX A, "replace", an alpha of its own.
+#define uColorTimes uDraw[9]
+#define uColorPlus uDraw[10]
+// Weights to numbers, and 1 for a format without any.
+#define uWeightScale uDraw[7].y
+#define uWeightNone uDraw[7].z
+// Through mode: 65536 for a depth the signed format made negative.
+#define uDepthTurn uDraw[7].w
+// A color of 16 bits: 1 over how many values each channel has before the next,
+// those, and what widens each to 0..1.
+#define uNarrowOver uDraw[11]
+#define uNarrowStep uDraw[12]
+#define uNarrowTimes uDraw[13]
+#define uTexgenU uDraw[14]
+#define uTexgenV uDraw[15]
+#define uTexgenQ uDraw[16]
+// Position, coordinates or normal; w: the normal at length 1.
+#define uTexgenFrom uDraw[17]
+
+uniform float4 uBones[3*BONES] : BUFFER[1];
+#if LIGHTS
+uniform float4 uLight[37] : BUFFER[2];
+#define uWorld(i) uLight[i]
+#define uEmissive uLight[3].xyz
+#define uExponent uLight[3].w
+#define uAmbient uLight[4]
+#define uMaterialAmbient uLight[5]
+#define uMaterialDiffuse uLight[6].xyz
+#define uMaterialSpecular uLight[7].xyz
+// Which materials are the vertex's color; w: the specular part goes out alone.
+#define uFrom uLight[8]
+#define uView uLight[9].xyz
+#define uNormalTurn uLight[9].w
+// LIGHTS 1, a light a channel.
+#define uToX uLight[10]
+#define uToY uLight[11]
+#define uToZ uLight[12]
+#define uHalfX uLight[13]
+#define uHalfY uLight[14]
+#define uHalfZ uLight[15]
+#define uPowered uLight[16]
+#define uShiny uLight[17]
+#define uDiffuse(i) uLight[18+(i)].xyz
+#define uSpecular(i) uLight[22+(i)].xyz
+// LIGHTS 2: a place or direction and whether it is a place; attenuation; the
+// spot's direction and cutoff; ambient color and spot exponent; whether it is
+// a spot. Directions and colors as above.
+#define uPlace(i) uLight[10+(i)]
+#define uFall(i) uLight[26+(i)]
+#define uSpot(i) uLight[30+(i)]
+#define uLightAmbient(i) uLight[(i)==0 ? 14 : (i)==1 ? 15 : (i)==2 ? 34 : 35]
+#define uIsSpot uLight[36]
+
+float Power(float x, float e)
+{
+	// The GE's: a straight line between powers of two.
+	float k = floor(log2(max(x, 1.0e-6f)));
+	float t = e * (k + x * exp2(-k) - 1.0f);
+	float whole = floor(t);
+	return e <= 0.0f ? 1.0f : x > 0.0f ? exp2(whole) * (1.0f + (t - whole)) : 0.0f;
+}
+#endif
+
+void main(
+	float3 aPosition,
+	float2 aTexcoord,
+	float4 aColor,
+#if LIGHTS || TEXGEN
+	float3 aNormal,
+#endif
+#if BONES == 1
+	float aWeight,
+#else
+	float4 aWeights0,
+#endif
+#if BONES == 8
+	float4 aWeights1,
+#endif
+	out float4 vPosition : POSITION,
+	out float3 vTexcoord : TEXCOORD0,
+	out float4 vColor : TEXCOORD1,
+	out float vFog : TEXCOORD2,
+	out float3 vAdd : TEXCOORD4)
+{
+	float3 model = aPosition * uPositionScale;
+	model.z += model.z < 0.0f ? uDepthTurn : 0.0f;
+	float4 raw = float4(model, 1.0f);
+#if BONES == 1
+	float weight = aWeight * uWeightScale + uWeightNone;
+	float4 bone0 = weight * uBones[0], bone1 = weight * uBones[1], bone2 = weight * uBones[2];
+#else
+	float4 w = aWeights0 * uWeightScale + float4(uWeightNone, 0.0f, 0.0f, 0.0f);
+	float4 bone0 = w.x * uBones[0] + w.y * uBones[3] + w.z * uBones[6] + w.w * uBones[9];
+	float4 bone1 = w.x * uBones[1] + w.y * uBones[4] + w.z * uBones[7] + w.w * uBones[10];
+	float4 bone2 = w.x * uBones[2] + w.y * uBones[5] + w.z * uBones[8] + w.w * uBones[11];
+#if BONES == 8
+	w = aWeights1 * uWeightScale;
+	bone0 += w.x * uBones[12] + w.y * uBones[15] + w.z * uBones[18] + w.w * uBones[21];
+	bone1 += w.x * uBones[13] + w.y * uBones[16] + w.z * uBones[19] + w.w * uBones[22];
+	bone2 += w.x * uBones[14] + w.y * uBones[17] + w.z * uBones[20] + w.w * uBones[23];
+#endif
+#endif
+	float4 v = float4(dot(bone0, raw), dot(bone1, raw), dot(bone2, raw), 1.0f);
+	vPosition = float4(dot(uClipX, v), dot(uClipY, v), dot(uClipZ, v), dot(uClipW, v));
+#if LIGHTS || TEXGEN
+	float3 normal = float3(dot(bone0.xyz, aNormal), dot(bone1.xyz, aNormal), dot(bone2.xyz, aNormal));
+#endif
+
+#if NARROW
+	float pair = aColor.x + 256.0f * aColor.y;
+	float above0 = floor(pair * uNarrowOver.x + 0.001f);
+	float above1 = floor(above0 * uNarrowOver.y + 0.001f);
+	float above2 = floor(above1 * uNarrowOver.z + 0.001f);
+	float4 color = float4(pair - above0 * uNarrowStep.x, above0 - above1 * uNarrowStep.y, above1 - above2 * uNarrowStep.z, above2);
+	color = color * uNarrowTimes + uColorBase;
+#else
+	float4 color = aColor * uColorFrom + uColorBase;
+#endif
+
+	float3 separate = float3(0.0f, 0.0f, 0.0f);
+#if LIGHTS
+	float3 n = float3(dot(uWorld(0).xyz, normal), dot(uWorld(1).xyz, normal), dot(uWorld(2).xyz, normal));
+	float squared = dot(n, n);
+	n = squared > 0.0f ? n * (rsqrt(squared) * uNormalTurn) : float3(0.0f, 0.0f, 1.0f);
+	float4 ambient = lerp(uMaterialAmbient, color, uFrom.x);
+	float3 diffuse = lerp(uMaterialDiffuse, color.xyz, uFrom.y);
+	float3 specular = lerp(uMaterialSpecular, color.xyz, uFrom.z);
+	float3 sum = uEmissive + uAmbient.xyz * ambient.xyz;
+	float3 shine = float3(0.0f, 0.0f, 0.0f), lit = float3(0.0f, 0.0f, 0.0f);
+#if LIGHTS == 1
+	float4 faces = n.x * uToX + n.y * uToY + n.z * uToZ;
+	float4 amount = saturate(faces);
+	if (dot(uPowered, float4(1.0f, 1.0f, 1.0f, 1.0f)) > 0.5f) {
+		float4 powered = float4(Power(faces.x, uExponent), Power(faces.y, uExponent), Power(faces.z, uExponent), Power(faces.w, uExponent));
+		amount = lerp(amount, powered, uPowered);
+	}
+	lit = amount.x * uDiffuse(0) + amount.y * uDiffuse(1) + amount.z * uDiffuse(2) + amount.w * uDiffuse(3);
+	if (dot(uShiny, float4(1.0f, 1.0f, 1.0f, 1.0f)) > 0.5f) {
+		float4 between = n.x * uHalfX + n.y * uHalfY + n.z * uHalfZ;
+		float4 s = float4(Power(between.x, uExponent), Power(between.y, uExponent), Power(between.z, uExponent), Power(between.w, uExponent));
+		s = saturate(s) * uShiny * (faces >= 0.0f ? float4(1.0f, 1.0f, 1.0f, 1.0f) : float4(0.0f, 0.0f, 0.0f, 0.0f));
+		shine = s.x * uSpecular(0) + s.y * uSpecular(1) + s.z * uSpecular(2) + s.w * uSpecular(3);
+	}
+#else
+	float3 at = float3(dot(uWorld(0), v), dot(uWorld(1), v), dot(uWorld(2), v));
+	for (int i = 0; i < 4; i++) {
+		float3 away = uPlace(i).xyz - uPlace(i).w * at;
+		float far2 = max(dot(away, away), 1.0e-12f);
+		float over = rsqrt(far2);
+		away *= over;
+		float fall = saturate(1.0f / max(dot(uFall(i).xyz, float3(1.0f, far2 * over, far2)), 1.0e-6f));
+		float inside = dot(uSpot(i).xyz, away);
+		float spot = inside >= uSpot(i).w ? saturate(Power(inside, uLightAmbient(i).w)) : 0.0f;
+		fall *= lerp(1.0f, spot, uIsSpot[i]);
+		float faces = dot(away, n);
+		float amount = lerp(saturate(faces), saturate(Power(faces, uExponent)), uPowered[i]);
+		float3 between = away + uView;
+		float s = saturate(Power(dot(between, n) * rsqrt(max(dot(between, between), 1.0e-12f)), uExponent));
+		sum += fall * uLightAmbient(i).xyz * ambient.xyz;
+		lit += (fall * amount) * uDiffuse(i);
+		shine += (faces >= 0.0f ? fall * s * uShiny[i] : 0.0f) * uSpecular(i);
+	}
+#endif
+	sum += lit * diffuse;
+	shine *= specular;
+	separate = saturate(shine) * uFrom.w;
+	sum += shine * (1.0f - uFrom.w);
+	color = float4(saturate(sum), uAmbient.w * ambient.w);
+#endif
+	vColor = color * uColorTimes + uColorPlus;
+
+#if TEXGEN
+	float3 long1 = aNormal * lerp(1.0f, rsqrt(max(dot(aNormal, aNormal), 1.0e-12f)), uTexgenFrom.w);
+	float3 from = uTexgenFrom.x * v.xyz + uTexgenFrom.y * float3(aTexcoord * uTexcoord.xy, 1.0f) + uTexgenFrom.z * long1;
+	float4 source = float4(from, 1.0f);
+	vTexcoord = float3(dot(uTexgenU, source), dot(uTexgenV, source), dot(uTexgenQ, source));
+#else
+	vTexcoord = float3(aTexcoord * uTexcoord.xy + uTexcoord.zw, 1.0f);
+#endif
+	float fog = saturate(dot(uFogRow, v));
+	vFog = fog;
+	vAdd = uFogColor * (1.0f - fog) + separate * fog;
+}

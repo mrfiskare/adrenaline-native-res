@@ -1,0 +1,8 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// shacc: precise
+#define LIGHTS 2
+#define BONES 8
+#define NARROW 1
+#define TEXGEN 0
+#define KZ_DRAW_VECTORS 14
+#include "kz_vertex.cg"

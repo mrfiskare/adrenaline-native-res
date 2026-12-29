@@ -1,0 +1,75 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// KZODG's fragment programs: texture function, fog, alpha test, and the part
+// of the GE's blending that GXM has no factor for. Few instructions matter
+// more here than the GE's last rounding: God of War's picture is limited by
+// these programs.
+//
+// FUNC  0 no texture, 1 modulate, 2 decal, 3 blend, 4 replace, 5 add
+// TCC   1: the texture's alpha counts, 0: only the vertex's
+// FOG   1: fog, or a separate specular color (kz_vertex.cg puts it in fogAdd)
+// TEST  1: alpha test: test.x < alpha < test.y, or outside with test.z -1
+// FIX   1: constant or doubled factors: the source is multiplied here, and
+//          the alpha that goes out is the destination's factor
+//
+// Modulate (and no texture) take a vertex color that is doubled already; the
+// others take env.w as the doubling, env.rgb is the GE's TEXENVCOLOR.
+half4 main(
+	float3 uv : TEXCOORD0,
+	half4 color : TEXCOORD1,
+#if FOG
+	half fog : TEXCOORD2,
+	half3 fogAdd : TEXCOORD4,
+#endif
+#if FUNC
+	uniform sampler2D tex : TEXUNIT0,
+#endif
+	uniform float4 test,
+	uniform float4 env,
+	uniform float4 fixColor,
+	uniform float4 fixAlpha) : COLOR
+{
+#if FUNC
+	half4 t = tex2Dproj<half4>(tex, uv);
+#endif
+	half4 c;
+#if FUNC == 0
+	c = color;
+#elif FUNC == 1
+#if TCC
+	c = t * color;
+#else
+	c = half4(t.rgb * color.rgb, color.a);
+#endif
+#else
+	half twice = (half)env.w;
+#if FUNC == 2
+#if TCC
+	c.rgb = lerp(color.rgb, t.rgb, t.a) * twice;
+#else
+	c.rgb = t.rgb * twice;
+#endif
+	c.a = color.a;
+#elif FUNC == 3
+	c.rgb = lerp(color.rgb, (half3)env.rgb, t.rgb) * twice;
+	c.a = TCC ? t.a * color.a : color.a;
+#elif FUNC == 4
+	c.rgb = t.rgb * twice;
+	c.a = TCC ? t.a : color.a;
+#else
+	c.rgb = (color.rgb + t.rgb) * twice;
+	c.a = TCC ? t.a * color.a : color.a;
+#endif
+#endif
+#if FOG
+	c.rgb = saturate(c.rgb) * fog + fogAdd;
+#endif
+#if TEST
+	half a = floor(c.a * 255.0h + 0.5h);
+	if ((a - (half)test.x) * ((half)test.y - a) * (half)test.z < 0.0h) discard;
+#endif
+#if FIX
+	c.rgb = saturate(c.rgb) * saturate((half3)fixColor.rgb + (half)fixColor.w * c.a);
+	c.a = saturate(c.a * (half)fixAlpha.x + (half)fixAlpha.y);
+#endif
+	return c;
+}
