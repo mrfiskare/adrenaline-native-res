@@ -72,6 +72,7 @@ pub mod heap;
 pub mod hidden_draws;
 pub mod index_memo;
 pub mod kept;
+pub mod kept_vram;
 pub mod lighting;
 pub mod line;
 pub mod list_memo;

@@ -22,6 +22,7 @@ use crate::frame::TextureDescriptor;
 use crate::ge_state::{clut_address, GeState};
 use crate::ge_writes::{GeWrites, Overlaid};
 use crate::drawn_pages::{VramPages, VRAM_PAGES};
+use crate::kept_vram::KeptVram;
 use crate::state_asks::{Ask, AskCounts, StateAsks};
 use crate::memory::{physical, PspMemory, RAM_END, RAM_START, VRAM_END, VRAM_START};
 use crate::texture;
@@ -2421,9 +2422,8 @@ pub struct GeCapture {
     has_left_out: bool,
     /// Lists of the frame so far.
     lists: u32,
-    /// Pages of video memory the last whole frame held, a bit each: they are
-    /// asked for in frames whose list isn't read as well.
-    vram_pages: VramPages,
+    /// Video memory to ask for in frames whose list isn't read.
+    kept_vram: KeptVram,
     /// Worked out at the first walk.
     actions: Option<PlainActions>,
     frames_completed: u32,
@@ -2494,7 +2494,7 @@ impl GeCapture {
             is_put_aside: false,
             has_left_out: false,
             lists: 0,
-            vram_pages: VramPages::new(),
+            kept_vram: KeptVram::new(),
             actions: None,
             frames_completed: 0,
             session_reset_pending: true,
@@ -2550,7 +2550,7 @@ impl GeCapture {
         self.follows_only = false;
         self.asks = StateAsks::new();
         self.is_put_aside = false;
-        self.vram_pages.clear();
+        self.kept_vram.clear();
         self.reset_frame_counters();
         self.last_targets.clear();
         (self.shown, self.late_flips) = ([0; SHOWN_BUFFERS], 0);
@@ -2682,7 +2682,7 @@ impl GeCapture {
                 self.clut_blocks = blocks;
                 self.clut_words[..words].copy_from_slice(&palette[..words]);
             }
-            for page in self.vram_pages.iter() {
+            for page in self.kept_vram.ask().iter() {
                 source.note_vram_read(VRAM_START + (page * PAGE_SIZE) as u32, PAGE_SIZE as u32);
             }
             return;
@@ -3182,11 +3182,9 @@ impl GeCapture {
         }
         if !self.follows_only {
             self.used_pages[self.frames_completed as usize % 2].note_frame(&frame.snapshot);
-            self.vram_pages.clear();
-            for page in frame.snapshot.vram_pages() {
-                self.vram_pages.insert(page);
-            }
+            self.kept_vram.note_whole(frame.snapshot.vram_pages());
         }
+        self.kept_vram.frame_done();
         self.last_transfers = self.transfers;
         self.pre_frame_state = self.ge.clone();
         self.pre_frame_clut_blocks = self.clut_blocks;

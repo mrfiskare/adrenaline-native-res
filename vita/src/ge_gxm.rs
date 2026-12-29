@@ -1996,7 +1996,7 @@ unsafe extern "C" fn capture_thread(_args: u32, _argp: *mut c_void) -> i32 {
                 let [given_frames, given_pages] = GIVEN_BACK.each_ref().map(|sum| sum.swap(0, Ordering::Relaxed));
                 if given_frames != 0 {
                     user_log::report(format_args!(
-                        "OK: ge-gxm {} KB of video memory in {} frames taken from the PSP, as the game drew it in frames left out",
+                        "OK: ge-gxm {} KB of video memory in {} frames taken from the PSP, as the game drew it in frames ge-gxm did not draw",
                         given_pages, given_frames
                     ));
                 }
