@@ -1,0 +1,13 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// M0.6 Part A3 (COST ONLY): vertex-fog pixel cost (tex*input1 + input2, half, no fog uniform).
+// Uses TEXCOORD1 (vColor) and TEXCOORD4 (vSpecular, 0 on quick_short draws) as inputs.
+half4 main(
+    float3 uv : TEXCOORD0,
+    half4 color : TEXCOORD1,
+    half3 fogAdd : TEXCOORD4,
+    uniform sampler2D tex : TEXUNIT0) : COLOR
+{
+    half4 c = tex2Dproj<half4>(tex, uv) * color;
+    c.rgb += fogAdd;
+    return c;
+}

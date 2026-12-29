@@ -2,6 +2,7 @@
 /* PC host unit tests for kzodg_probe pure logic (pass_filter.h, probe_math.h).
  * Optional argv[1]: path to a GEPF file (e.g. GoW 11953) to verify real pass sorting. */
 #include "pass_filter.h"
+#include "probe_cpu.h"
 #include "probe_math.h"
 #include <assert.h>
 #include <stdio.h>
@@ -203,6 +204,35 @@ static void test_gep_file(const char *path) {
         }
     }
     assert(actual_draws == expected_draws);
+
+    /* Test M0.6 CPU B1/B2/B3 walkers on real GEP data. */
+    KzodgCpuB1Result b1;
+    KzodgCpuB2Result b2;
+    KzodgCpuB3Result b3d, b3r;
+    uint16_t *idx_buf = (uint16_t *)malloc(262144u * sizeof(uint16_t));
+    KzodgByteRange *ranges = (KzodgByteRange *)malloc(32768u * sizeof(KzodgByteRange));
+    uint8_t *prev = (uint8_t *)malloc(hdr.memory);
+    assert(idx_buf && ranges && prev);
+    memcpy(prev, mem, hdr.memory);
+
+    kzodg_cpu_b1_walk(mem, hdr.words, &b1);
+    kzodg_cpu_b2_group(mem, hdr.words, (const uint8_t *)mem, hdr.memory, 0x08000000u, idx_buf, 262144u, &b2);
+    kzodg_cpu_b3_diff(mem, hdr.words, (const uint8_t *)mem, prev, hdr.memory, 0x08000000u, ranges, 32768u, 1, &b3d);
+    kzodg_cpu_b3_diff(mem, hdr.words, (const uint8_t *)mem, prev, hdr.memory, 0x08000000u, NULL, 0, 0, &b3r);
+    printf("  cpu_b1: words=%u prims=%u verts=%u tris=%u\n", b1.words_read, b1.prims, b1.verts, b1.tris);
+    printf("  cpu_b2: draws=%u prims=%u verts=%u tris=%u indices=%u ovf=%u\n", b2.draws, b2.prims, b2.verts, b2.tris, b2.indices, b2.overflow);
+    printf("  cpu_b3_dedup: list=%u vdata=%u total=%u ranges=%u diffs=%u\n", b3d.list_bytes, b3d.vdata_bytes, b3d.total_bytes, b3d.ranges, b3d.diffs);
+    printf("  cpu_b3_raw:   list=%u vdata=%u total=%u ranges=%u diffs=%u\n", b3r.list_bytes, b3r.vdata_bytes, b3r.total_bytes, b3r.ranges, b3r.diffs);
+    assert(b1.words_read == hdr.words);
+    assert(b1.prims == b2.prims && b1.tris == b2.tris && b1.verts == b2.verts);
+    assert(b2.overflow == 0 && b2.indices == b2.tris * 3u);
+    assert(b3d.diffs == 0 && b3r.diffs == 0);
+    /* Flip 1 byte in list and confirm diff detects it. */
+    prev[0] ^= 1u;
+    kzodg_cpu_b3_diff(mem, hdr.words, (const uint8_t *)mem, prev, hdr.memory, 0x08000000u, ranges, 32768u, 1, &b3d);
+    assert(b3d.diffs > 0);
+    free(prev); free(ranges); free(idx_buf);
+
     free(out_mrg);
     free(out_only);
     free(mem);

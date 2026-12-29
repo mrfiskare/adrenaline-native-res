@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 # SPDX-License-Identifier: GPL-3.0-or-later
-"""Run kzodg_probe_vita3k.vpk (M0.5) in pinned official Vita3K build 4691 (8041ef142)."""
+"""Run kzodg_probe_vita3k.vpk (M0.6) in pinned official Vita3K build 4691 (8041ef142)."""
 import hashlib
 import pathlib
 import shutil
@@ -20,7 +20,6 @@ RUN_DIR = BUILD_DIR / "vita3k-run"
 
 VITA3K_EXE = pathlib.Path(r"C:\Git\ge-replacement\ge-gxm\build\vita3k-stock-4691\Vita3K.exe")
 GOW_DUMP = pathlib.Path(r"C:\Git\_reference\ppsspp-framedumps-full\dumps\11953 NPUG80325_0001 Performance regression in God Of War 1.8.0.ppdmp")
-NFS_DUMP = pathlib.Path(r"C:\Git\_reference\ppsspp-framedumps-full\dumps\21780 ULUS10114_0001 Need for Speed Carbon.ppdmp")
 
 EXPECTED_VITA3K = "4691-8041ef142"
 CONFIG = """---
@@ -54,8 +53,7 @@ def write_png_rgb(path: pathlib.Path, w: int, h: int, rgba_le: bytes) -> None:
 
 def decode_pixf_to_pngs(pixels_path: pathlib.Path, out_dir: pathlib.Path) -> list[str]:
     names = {
-        0: "gow_b1.png", 1: "gow_b4.png", 2: "gow_b5.png",
-        10: "nfs_b1.png", 11: "nfs_b4.png", 12: "nfs_b5.png",
+        0: "gow_b1.png", 1: "gow_b5.png", 2: "gow_b6.png",
     }
     saved: list[str] = []
     if not pixels_path.is_file():
@@ -104,11 +102,7 @@ def main() -> int:
 
     BUILD_DIR.mkdir(parents=True, exist_ok=True)
     gow_gep = BUILD_DIR / "gow11953.gep"
-    nfs_gep = BUILD_DIR / "nfs21780.gep"
     ensure_gep(GOW_DUMP, gow_gep)
-    include_nfs = NFS_DUMP.is_file()
-    if include_nfs:
-        ensure_gep(NFS_DUMP, nfs_gep)
 
     data_dir = PROFILE / "ux0" / "data"
     app_dir = PROFILE / "ux0" / "app" / "KZODG0001"
@@ -121,8 +115,6 @@ def main() -> int:
         p.unlink(missing_ok=True)
 
     shutil.copyfile(gow_gep, data_dir / "kzodg0001.gep")
-    if include_nfs and nfs_gep.is_file():
-        shutil.copyfile(nfs_gep, data_dir / "kzodg0001_nfs.gep")
     (data_dir / "kzodg0001.fast").write_bytes(b"1\n")
 
     if RUN_DIR.exists():
@@ -155,7 +147,7 @@ def main() -> int:
             if proc.poll() is None:
                 proc.kill()
                 proc.wait()
-            for p in (data_dir / "kzodg0001.fast", data_dir / "kzodg0001.gep", data_dir / "kzodg0001_nfs.gep"):
+            for p in (data_dir / "kzodg0001.fast", data_dir / "kzodg0001.gep"):
                 p.unlink(missing_ok=True)
 
     elapsed = time.monotonic() - t0
@@ -170,29 +162,46 @@ def main() -> int:
     print("=== GUEST LOG ===")
     print(log_text)
 
-    def pic_ok(tag: str, mode: str) -> bool:
-        prefix = f"M05_PIC tag={tag} mode={mode} "
-        for line in log_lines:
-            if line.startswith(prefix) and "nonblack=" in line:
-                nb_part = line.split("nonblack=", 1)[1].split("/", 1)[0]
-                return nb_part.isdigit() and int(nb_part) > 0
-        return False
-
     log_lines = log_text.splitlines()
+
+    def pic_val(mode: str, key: str):
+        prefix = f"M05_PIC tag=gow mode={mode} "
+        for line in log_lines:
+            if line.startswith(prefix) and f"{key}=" in line:
+                return line.split(f"{key}=", 1)[1].split()[0]
+        return None
+
+    def pic_ok(mode: str) -> bool:
+        v = pic_val(mode, "nonblack")
+        if not v or "/" not in v:
+            return False
+        nb = v.split("/", 1)[0]
+        return nb.isdigit() and int(nb) > 0
+
+    b5_mean = pic_val("B5_realistic", "mean_x100")
+    b6_mean = pic_val("M06_B6", "mean_x100")
+    b6_closer = (b5_mean is not None and b6_mean is not None and int(b6_mean) < int(b5_mean))
+
     checks = {
         "INIT": "INIT rc=0" in log_text,
-        "M05A": "M05A done px_fails=0 rc=0" in log_text,
         "GOW_EXACT": any(l.startswith("M05_VERIFY_1X tag=gow ") and "exact=130560/130560" in l for l in log_lines),
         "GOW_CRC": any(l.startswith("M05_CRC_CHECK tag=gow ") and "crc_match=1" in l for l in log_lines),
-        "GOW_STENCIL": any(l.startswith("M05_STENCIL_PROOF tag=gow ") and "pass=1 status=VALID" in l for l in log_lines),
-        "GOW_PICS": all(pic_ok("gow", m) for m in ("B1_base", "B3_flat", "B4_lower_bound", "B5_realistic")),
-        "GOW_DONE": "M05_FRAME tag=gow done rc=0" in log_text,
+        "GOW_STENCIL_B6": any(l.startswith("M05_STENCIL_PROOF tag=gow mode=M06_B6 ") and "pass=1 status=VALID" in l for l in log_lines),
+        "GOW_PICS": all(pic_ok(m) for m in ("B1_base", "B5_realistic", "M06_B6")),
+        "B6_CLOSER_TO_B1": b6_closer,
+        "M06_GPU_DONE": "M06_GPU done rc=0" in log_text,
+        "CPU_B1": any(l.startswith("M06_CPU_B1 ") for l in log_lines),
+        "CPU_B2": any(l.startswith("M06_CPU_B2 ") for l in log_lines),
+        "CPU_B3": any(l.startswith("M06_CPU_B3 mode=dedup ") for l in log_lines),
+        "CPU_B4": any(l.startswith("M06_CPU_B4 ") for l in log_lines),
+        "CPU_B5": any(l.startswith("M06_CPU_B5 case=b5_b6_full ") for l in log_lines),
+        "CPU_B1_B2_RAW": any(l.startswith("M06_CPU_B1 ") and "prims=9451 " in l and "tris=41966 " in l for l in log_lines)
+                         and any(l.startswith("M06_CPU_B2 ") and "prims=9451 " in l and "tris=41966 " in l and "ovf=0 " in l for l in log_lines),
+        "CPU_MATCH_LOGGED": any(l.startswith("M06_CPU_MATCH ") for l in log_lines),
+        "M06_CPU_DONE": "M06_CPU done rc=0" in log_text,
         "DONE": "DONE rc=0 cleanup=0" in log_text,
     }
-    if include_nfs:
-        checks["NFS_CRC"] = any(l.startswith("M05_CRC_CHECK tag=nfs ") and "crc_match=1" in l for l in log_lines)
-        checks["NFS_PICS"] = all(pic_ok("nfs", m) for m in ("B1_base", "B4_lower_bound", "B5_realistic"))
-        checks["NFS_DONE"] = "M05_FRAME tag=nfs done rc=0" in log_text
+    print(f"B5 mean_x100={b5_mean} vs B6 mean_x100={b6_mean}")
     print("CHECKS:", checks)
     ok = all(checks.values())
     print("VITA3K CHECK:", "PASS" if ok else "FAIL")

@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 # SPDX-License-Identifier: GPL-3.0-or-later
-"""Embed existing GXP shaders + M0.5 probe shaders."""
+"""Embed existing GXP shaders + M0.5/M0.6 probe shaders."""
 import pathlib
 import sys
 
@@ -23,9 +23,20 @@ ASSETS = [
     ("kz_flat_col_f", probe_shaders / "kzodg_flat_col_f.gxp"),
     ("kz_simple_tex_f", probe_shaders / "kzodg_simple_tex_f.gxp"),
     ("kz_simple_tex_fog_f", probe_shaders / "kzodg_simple_tex_fog_f.gxp"),
+    ("kz_simple_tex_fog_noprecise_f", probe_shaders / "kzodg_simple_tex_fog_noprecise_f.gxp"),
     ("kz_simple_tex_atest_f", probe_shaders / "kzodg_simple_tex_atest_f.gxp"),
     ("kz_simple_tex_fog_atest_f", probe_shaders / "kzodg_simple_tex_fog_atest_f.gxp"),
     ("kz_simple_fbread_f", probe_shaders / "kzodg_simple_fbread_f.gxp"),
+    ("kz_vxfog_tex_f", probe_shaders / "kzodg_vxfog_tex_f.gxp"),
+    ("kz_b6_tex_f", probe_shaders / "kzodg_b6_tex_f.gxp"),
+    ("kz_b6_tex_2x_f", probe_shaders / "kzodg_b6_tex_2x_f.gxp"),
+    ("kz_b6_tex_rgb_2x_f", probe_shaders / "kzodg_b6_tex_rgb_2x_f.gxp"),
+    ("kz_b6_vxfog_tex_2x_f", probe_shaders / "kzodg_b6_vxfog_tex_2x_f.gxp"),
+    ("kz_b6_vxfog_tex_rgb_2x_f", probe_shaders / "kzodg_b6_vxfog_tex_rgb_2x_f.gxp"),
+    ("kz_b6_replace_rgb_f", probe_shaders / "kzodg_b6_replace_rgb_f.gxp"),
+    ("kz_b6_tex_atest_2x_f", probe_shaders / "kzodg_b6_tex_atest_2x_f.gxp"),
+    ("kz_b6_vxfog_tex_atest_2x_f", probe_shaders / "kzodg_b6_vxfog_tex_atest_2x_f.gxp"),
+    ("kz_b6_p10_fix_f", probe_shaders / "kzodg_b6_p10_fix_f.gxp"),
 ]
 
 lines = ["/* SPDX-License-Identifier: GPL-3.0-or-later */",

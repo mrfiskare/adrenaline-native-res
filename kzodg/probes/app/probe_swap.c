@@ -1,6 +1,6 @@
 /* SPDX-License-Identifier: GPL-3.0-or-later */
 /* Link-time SceGxm wrapper, 1-scene recorder, and fragment shader swapper
- * for kzodg_probe M0.5. All calls from libgegxm.a are intercepted via
+ * for kzodg_probe M0.5/M0.6. All calls from libgegxm.a are intercepted via
  * -Wl,--wrap=... without modifying ge-gxm. */
 #include "probe_swap.h"
 #include "probe_common.h"
@@ -60,14 +60,30 @@ enum {
     MAX_PROGS = 128,
     MAX_FPS   = 256,
     MAX_VPS   = 256,
-    MAX_SWAP_CACHE = 128,
+    MAX_SWAP_CACHE = 192,
     SWAP_FLAT = 0,
     SWAP_TEX,
     SWAP_TEX_FOG,
+    SWAP_TEX_FOG_NOPRECISE,
     SWAP_TEX_ATEST,
     SWAP_TEX_FOG_ATEST,
     SWAP_FBREAD,
+    SWAP_VXFOG_TEX,
+    SWAP_B6_TEX,
+    SWAP_B6_TEX_2X,
+    SWAP_B6_TEX_RGB_2X,
+    SWAP_B6_VXFOG_TEX_2X,
+    SWAP_B6_VXFOG_TEX_RGB_2X,
+    SWAP_B6_REPLACE_RGB,
+    SWAP_B6_TEX_ATEST_2X,
+    SWAP_B6_VXFOG_TEX_ATEST_2X,
+    SWAP_B6_P10_FIX,
     SWAP_NUM_SHADERS,
+};
+
+enum {
+    EMIT_SKIP_DRAW = 1,
+    EMIT_SKIP_UBUF = 2,
 };
 
 typedef struct {
@@ -75,7 +91,11 @@ typedef struct {
     const SceGxmProgram *hdr;
     uint32_t ubuf_bytes;
     GeKind kind;
+    int slot_part;       /* float offset of part, or -1 */
+    int slot_least;      /* float offset of least, or -1 */
+    int slot_alpha;      /* float offset of alpha, or -1 */
     int slot_fog;        /* float offset of fogColor, or -1 */
+    int slot_fixed_src;  /* float offset of fixedSource, or -1 */
     int slot_test;       /* float offset of test, or -1 */
     int slot_stencil;    /* float offset of stencil, or -1 */
     int slot_src_from;   /* float offset of sourceFrom, or -1 */
@@ -84,8 +104,10 @@ typedef struct {
     int has_discard;
     int has_tex;
     int has_fog_param;
+    int has_scissor;
     int is_read;
     int is_fallback;
+    int is_spec_prog;
     uint32_t rec_draws;
 } ProgInfo;
 
@@ -107,6 +129,14 @@ typedef struct {
     SceGxmBlendInfo blend;
     SceGxmFragmentProgram *fp;
 } SwapCacheEnt;
+
+typedef struct {
+    uint32_t draws;
+    uint32_t vub_calls;
+    uint32_t vub_bytes;
+    uint32_t fub_calls;
+    uint32_t fub_bytes;
+} B5Counters;
 
 static ProgInfo g_progs[MAX_PROGS];
 static unsigned g_nprogs;
@@ -132,9 +162,10 @@ static SceGxmFragmentProgram *g_clr_fp;
 static const SceGxmProgramParameter *g_clr_wvp;
 static ProbeBlock g_clr_geom;
 
-/* Dedicated S8D24 depth-stencil surface for B4/B5 (ge-gxm's own surface is DF32). */
+/* Dedicated S8D24 depth-stencil surfaces for B4/B5/B6 (ge-gxm's own surface is DF32). */
 static ProbeBlock g_s8d24_blk;
 static SceGxmDepthStencilSurface g_s8d24_dsurf;
+static SceGxmDepthStencilSurface g_s8d24_dsurf_nostore;
 static int g_has_s8d24;
 
 static const float k_zero4[4] = { 0, 0, 0, 0 };
@@ -165,7 +196,8 @@ static const FpInfo *find_fp(const SceGxmFragmentProgram *fp) {
     return NULL;
 }
 
-static GeKind classify_prog(const SceGxmProgram *hdr, int *has_tex, int *has_fog, int *has_disc, int *is_read, int *is_fallback) {
+static GeKind classify_prog(const SceGxmProgram *hdr, int *has_tex, int *has_fog, int *has_disc,
+                            int *has_scis, int *is_read, int *is_fallback, int *is_spec_prog) {
     int tex = (sceGxmProgramFindParameterByName(hdr, "tex") != NULL);
     int disc = (sceGxmProgramIsDiscardUsed(hdr) != 0);
     int rd = (sceGxmProgramFindParameterByName(hdr, "sourceFixed") != NULL);
@@ -173,7 +205,11 @@ static GeKind classify_prog(const SceGxmProgram *hdr, int *has_tex, int *has_fog
     int least_p = (sceGxmProgramFindParameterByName(hdr, "least") != NULL);
     int size_p = (sceGxmProgramFindParameterByName(hdr, "sizeInfo") != NULL);
     int st_p = (sceGxmProgramFindParameterByName(hdr, "stencil") != NULL);
-    *has_tex = tex; *has_fog = fog_p; *has_disc = disc; *is_read = rd; *is_fallback = (!least_p && !rd && (size_p || st_p));
+    int scis_p = (sceGxmProgramFindParameterByName(hdr, "scissor") != NULL);
+    *has_tex = tex; *has_fog = fog_p; *has_disc = disc; *has_scis = scis_p;
+    *is_read = rd; *is_fallback = (!least_p && !rd && (size_p || st_p));
+    /* quick_textured_f / quick_textured_tested_f / quick_*_read_f carry scissor and read vSpecular. */
+    *is_spec_prog = (least_p && scis_p && tex) ? 1 : 0;
     if (!least_p && !rd) return (size_p || st_p) ? GE_KIND_PIXEL_FALLBACK : GE_KIND_HELPER;
     if (rd) return tex ? GE_KIND_READ_TEX : GE_KIND_READ_PLAIN;
     if (!tex) return GE_KIND_PLAIN;
@@ -222,6 +258,13 @@ typedef struct {
             uint8_t fog_active;
             uint8_t atest_active;
             uint8_t kind;
+            uint8_t is_2x;
+            uint8_t is_tcc_rgb;
+            uint8_t is_replace;
+            uint8_t is_p08_stwrite;
+            uint8_t p08_stencil_ref;
+            uint8_t p08_is_add;
+            uint8_t pad0, pad1;
             float fog_rgb[4];
             float test_v[4];
         } draw;
@@ -254,7 +297,7 @@ static int g_vub_dirty;
 static int g_fub_dirty;
 static SwapCounts g_rec_counts;
 
-/* Mirror stencil/depth state during replay so we can cleanly restore after P10. */
+/* Mirror stencil/depth state during replay so we can cleanly restore after P08/P10. */
 static int g_last_st_func;
 static int g_last_st_sfail, g_last_st_dfail, g_last_st_dpass;
 static unsigned char g_last_st_cmask, g_last_st_wmask;
@@ -300,8 +343,13 @@ int __wrap_sceGxmShaderPatcherRegisterProgram(SceGxmShaderPatcher *p, const SceG
         pi->id = *id;
         pi->hdr = hdr;
         pi->ubuf_bytes = (sceGxmProgramGetDefaultUniformBufferSize(hdr) + 15u) & ~15u;
-        pi->kind = classify_prog(hdr, &pi->has_tex, &pi->has_fog_param, &pi->has_discard, &pi->is_read, &pi->is_fallback);
+        pi->kind = classify_prog(hdr, &pi->has_tex, &pi->has_fog_param, &pi->has_discard,
+                                 &pi->has_scissor, &pi->is_read, &pi->is_fallback, &pi->is_spec_prog);
+        pi->slot_part = param_float_slot(hdr, "part");
+        pi->slot_least = param_float_slot(hdr, "least");
+        pi->slot_alpha = param_float_slot(hdr, "alpha");
         pi->slot_fog = param_float_slot(hdr, "fogColor");
+        pi->slot_fixed_src = param_float_slot(hdr, "fixedSource");
         pi->slot_test = param_float_slot(hdr, "test");
         pi->slot_stencil = param_float_slot(hdr, "stencil");
         pi->slot_src_from = param_float_slot(hdr, "sourceFrom");
@@ -314,7 +362,6 @@ int __wrap_sceGxmShaderPatcherRegisterProgram(SceGxmShaderPatcher *p, const SceG
 int __wrap_sceGxmShaderPatcherUnregisterProgram(SceGxmShaderPatcher *p, SceGxmShaderPatcherId id) {
     for (unsigned i = 0; i < g_nprogs; ++i) {
         if (g_progs[i].id == id) {
-            /* Keep g_fps[].pi pointing to valid entries by shifting/clearing only dead ones. */
             const ProgInfo *dead = &g_progs[i];
             for (unsigned j = 0; j < g_nfps; ++j) {
                 if (g_fps[j].pi == dead) g_fps[j].pi = NULL;
@@ -584,7 +631,7 @@ int __wrap_sceGxmDraw(SceGxmContext *ctx, SceGxmPrimitiveType ptype, SceGxmIndex
             c.d.draw.fu_off = g_last_fu_off;
             c.d.draw.fu_len = g_last_fu_len;
         }
-        /* General GE rule classification for B4/B5 shader swapping. */
+        /* General GE rule classification for B4/B5/B6 shader swapping. */
         GeKind kind = (fi && fi->pi) ? fi->pi->kind : GE_KIND_HELPER;
         if (fi && fi->pi) ((ProgInfo *)fi->pi)->rec_draws++;
         c.d.draw.kind = (uint8_t)kind;
@@ -592,10 +639,27 @@ int __wrap_sceGxmDraw(SceGxmContext *ctx, SceGxmPrimitiveType ptype, SceGxmIndex
         const float *fuf = c.d.draw.fu_len ? (const float *)(g_rec_ublob + c.d.draw.fu_off) : NULL;
         if (fi && fi->pi && fuf) {
             const ProgInfo *pi = fi->pi;
+            if (pi->is_spec_prog) g_rec_counts.n_specular_prog++;
+            if (pi->slot_part >= 0 && (uint32_t)(pi->slot_part + 4) * 4u <= c.d.draw.fu_len) {
+                const float *pt = fuf + pi->slot_part;
+                if (pt[2] > 1.5f) c.d.draw.is_2x = 1;
+            }
+            if (pi->slot_alpha >= 0 && (uint32_t)(pi->slot_alpha + 4) * 4u <= c.d.draw.fu_len) {
+                const float *al = fuf + pi->slot_alpha;
+                if (al[0] > 0.5f) c.d.draw.is_tcc_rgb = 1;
+            }
+            if (pi->slot_least >= 0 && (uint32_t)(pi->slot_least + 4) * 4u <= c.d.draw.fu_len) {
+                const float *ls = fuf + pi->slot_least;
+                if (ls[0] > 0.5f) c.d.draw.is_replace = 1;
+            }
+            if (pi->slot_fixed_src >= 0 && (uint32_t)(pi->slot_fixed_src + 4) * 4u <= c.d.draw.fu_len) {
+                const float *fs = fuf + pi->slot_fixed_src;
+                if (fs[0] != 1.0f || fs[1] != 1.0f || fs[2] != 1.0f)
+                    g_rec_counts.n_nontriv_fixedsrc++;
+            }
             if (pi->slot_fog >= 0 && (uint32_t)(pi->slot_fog + 4) * 4u <= c.d.draw.fu_len) {
                 memcpy(c.d.draw.fog_rgb, fuf + pi->slot_fog, 16);
                 if (kind == GE_KIND_TEX_FOG || kind == GE_KIND_TEX_FOG_ATEST) {
-                    /* quick_short_fog always has fog active; quick_read_f/quick_textured_f use fogColor.w < 0.5. */
                     c.d.draw.fog_active = (pi->slot_src_from >= 0 || pi->has_discard) ? (c.d.draw.fog_rgb[3] < 0.5f) : 1;
                 } else if (kind == GE_KIND_READ_TEX || kind == GE_KIND_READ_PLAIN) {
                     c.d.draw.fog_active = (c.d.draw.fog_rgb[3] < 0.5f);
@@ -614,22 +678,41 @@ int __wrap_sceGxmDraw(SceGxmContext *ctx, SceGxmPrimitiveType ptype, SceGxmIndex
                 const float *ao = fuf + pi->slot_alpha_out;
                 int const_blend = (sf[0] == 0 && sf[1] == 0 && sf[2] == 0 && df[0] == 0 && df[1] == 0 && df[2] == 0);
                 int stencil_keep = (ao[0] > 0.5f);
-                if (const_blend && stencil_keep) c.d.draw.is_p10_ff = 1;
+                if (const_blend && stencil_keep) {
+                    c.d.draw.is_p10_ff = 1;
+                } else if (ao[2] > 0.5f) {
+                    c.d.draw.is_p08_stwrite = 1;
+                    c.d.draw.p08_stencil_ref = (uint8_t)(ao[2] + 0.5f);
+                    c.d.draw.p08_is_add = (df[1] > -0.5f) ? 1 : 0;
+                }
                 if (g_rec_counts.n_p10_s8d24 + g_rec_counts.n_fbread_other < 32u) {
                     const float *st = (pi->slot_stencil >= 0 && (uint32_t)(pi->slot_stencil + 4) * 4u <= c.d.draw.fu_len)
                         ? (fuf + pi->slot_stencil) : k_zero4;
-                    probe_log("M05_READ_DRAW idx=%u kind=%d ic=%u p10=%d fog=%d st=(%.0f,%.0f,%.0f,%.0f) "
-                              "sf=(%.2f,%.2f,%.2f) df=(%.2f,%.2f,%.2f) ao=(%.2f,%.2f,%.2f)\n",
-                              g_rec_counts.draws, (int)kind, icount, (int)c.d.draw.is_p10_ff, (int)c.d.draw.fog_active,
+                    const float *pt = (pi->slot_part >= 0 && (uint32_t)(pi->slot_part + 4) * 4u <= c.d.draw.fu_len)
+                        ? (fuf + pi->slot_part) : k_zero4;
+                    float lv = (pi->slot_least >= 0 && (uint32_t)(pi->slot_least + 4) * 4u <= c.d.draw.fu_len)
+                        ? fuf[pi->slot_least] : 0.0f;
+                    float av = (pi->slot_alpha >= 0 && (uint32_t)(pi->slot_alpha + 4) * 4u <= c.d.draw.fu_len)
+                        ? fuf[pi->slot_alpha] : 0.0f;
+                    probe_log("M05_READ_DRAW idx=%u kind=%d ic=%u p10=%d p08=%d fog=%d st=(%.0f,%.0f,%.0f,%.0f) "
+                              "sf=(%.2f,%.2f,%.2f) df=(%.2f,%.2f,%.2f) ao=(%.2f,%.2f,%.2f) "
+                              "part=(%.3f,%.3f,%.1f) least=%.1f alpha=%.1f\n",
+                              g_rec_counts.draws, (int)kind, icount, (int)c.d.draw.is_p10_ff,
+                              (int)c.d.draw.is_p08_stwrite, (int)c.d.draw.fog_active,
                               st[0], st[1], st[2], st[3],
-                              sf[0], sf[1], sf[2], df[0], df[1], df[2], ao[0], ao[1], ao[2]);
+                              sf[0], sf[1], sf[2], df[0], df[1], df[2], ao[0], ao[1], ao[2],
+                              pt[0], pt[1], pt[2], lv, av);
                 }
             }
         }
-        /* Also mark fog_active on quick_short_fog when its uniform was constant/absent. */
         if (kind == GE_KIND_TEX_FOG && !c.d.draw.fog_active) c.d.draw.fog_active = 1;
 
         g_rec_counts.draws++;
+        if (c.d.draw.is_2x) g_rec_counts.n_2x++;
+        if (c.d.draw.is_tcc_rgb) g_rec_counts.n_tcc_rgb++;
+        if (c.d.draw.is_replace) g_rec_counts.n_replace++;
+        if (c.d.draw.is_p08_stwrite) g_rec_counts.n_p08_stwrite++;
+
         if (kind == GE_KIND_HELPER) g_rec_counts.n_helper++;
         else if (kind == GE_KIND_PIXEL_FALLBACK) g_rec_counts.n_fallback++;
         else if (kind == GE_KIND_PLAIN) g_rec_counts.n_plain++;
@@ -653,9 +736,20 @@ int probe_swap_init(SceGxmShaderPatcher *patch) {
         kz_flat_col_f_gxp,
         kz_simple_tex_f_gxp,
         kz_simple_tex_fog_f_gxp,
+        kz_simple_tex_fog_noprecise_f_gxp,
         kz_simple_tex_atest_f_gxp,
         kz_simple_tex_fog_atest_f_gxp,
         kz_simple_fbread_f_gxp,
+        kz_vxfog_tex_f_gxp,
+        kz_b6_tex_f_gxp,
+        kz_b6_tex_2x_f_gxp,
+        kz_b6_tex_rgb_2x_f_gxp,
+        kz_b6_vxfog_tex_2x_f_gxp,
+        kz_b6_vxfog_tex_rgb_2x_f_gxp,
+        kz_b6_replace_rgb_f_gxp,
+        kz_b6_tex_atest_2x_f_gxp,
+        kz_b6_vxfog_tex_atest_2x_f_gxp,
+        kz_b6_p10_fix_f_gxp,
     };
     for (unsigned i = 0; i < SWAP_NUM_SHADERS; ++i) {
         const SceGxmProgram *hdr = (const SceGxmProgram *)bins[i];
@@ -773,13 +867,19 @@ int probe_swap_rec_end(SwapCounts *counts_out) {
     for (unsigned i = 0; i < g_nprogs; ++i) {
         const ProgInfo *pi = &g_progs[i];
         if (!pi->rec_draws) continue;
-        probe_log("SWAP_PROG kind=%d draws=%u tex=%d fog=%d disc=%d rd=%d fb=%d ubuf=%u "
-                  "slots=(fog:%d test:%d st:%d sf:%d df:%d ao:%d)\n",
+        probe_log("SWAP_PROG kind=%d draws=%u tex=%d fog=%d disc=%d scis=%d rd=%d fb=%d spec=%d ubuf=%u "
+                  "slots=(part:%d least:%d alpha:%d fog:%d fsrc:%d test:%d st:%d sf:%d df:%d ao:%d)\n",
                   (int)pi->kind, pi->rec_draws, pi->has_tex, pi->has_fog_param,
-                  pi->has_discard, pi->is_read, pi->is_fallback, pi->ubuf_bytes,
-                  pi->slot_fog, pi->slot_test, pi->slot_stencil,
+                  pi->has_discard, pi->has_scissor, pi->is_read, pi->is_fallback, pi->is_spec_prog,
+                  pi->ubuf_bytes, pi->slot_part, pi->slot_least, pi->slot_alpha,
+                  pi->slot_fog, pi->slot_fixed_src, pi->slot_test, pi->slot_stencil,
                   pi->slot_src_from, pi->slot_dst_from, pi->slot_alpha_out);
     }
+    probe_log("M06_DRAW_STATS draws=%u n_2x=%u n_tcc_rgb=%u n_replace=%u n_p08_stwrite=%u "
+              "n_p10_ff=%u n_nontriv_fixedsrc=%u n_specular_prog=%u\n",
+              g_rec_counts.draws, g_rec_counts.n_2x, g_rec_counts.n_tcc_rgb,
+              g_rec_counts.n_replace, g_rec_counts.n_p08_stwrite, g_rec_counts.n_p10_s8d24,
+              g_rec_counts.n_nontriv_fixedsrc, g_rec_counts.n_specular_prog);
     if (counts_out) *counts_out = g_rec_counts;
     if (g_rec_err) {
         probe_log("SWAP_REC_ERR rc=%d\n", g_rec_err);
@@ -795,6 +895,7 @@ int probe_swap_rec_end(SwapCounts *counts_out) {
 void probe_swap_rec_free(void) {
     probe_free_block(&g_s8d24_blk);
     memset(&g_s8d24_dsurf, 0, sizeof(g_s8d24_dsurf));
+    memset(&g_s8d24_dsurf_nostore, 0, sizeof(g_s8d24_dsurf_nostore));
     g_has_s8d24 = 0;
     free(g_rec_cmds); g_rec_cmds = NULL;
     g_rec_ncmds = g_rec_cap = 0;
@@ -808,6 +909,7 @@ void probe_swap_rec_free(void) {
 int probe_swap_setup_s8d24(uint32_t height) {
     probe_free_block(&g_s8d24_blk);
     memset(&g_s8d24_dsurf, 0, sizeof(g_s8d24_dsurf));
+    memset(&g_s8d24_dsurf_nostore, 0, sizeof(g_s8d24_dsurf_nostore));
     g_has_s8d24 = 0;
     if (!g_rec_has_dsurf) {
         probe_log("M05_S8D24 skipped reason=no_recorded_dsurf\n");
@@ -841,20 +943,28 @@ int probe_swap_setup_s8d24(uint32_t height) {
     sceGxmDepthStencilSurfaceSetBackgroundStencil(&g_s8d24_dsurf, 0u);
     sceGxmDepthStencilSurfaceSetForceLoadMode(&g_s8d24_dsurf, fload);
     sceGxmDepthStencilSurfaceSetForceStoreMode(&g_s8d24_dsurf, fstore);
+
+    g_s8d24_dsurf_nostore = g_s8d24_dsurf;
+    sceGxmDepthStencilSurfaceSetForceStoreMode(&g_s8d24_dsurf_nostore, SCE_GXM_DEPTH_STENCIL_FORCE_STORE_DISABLED);
     g_has_s8d24 = 1;
-    probe_log("M05_S8D24 stride=%u th=%u bytes=%u orig_fmt=%08x fload=%d fstore=%d rc=0\n",
-              stride, th, bytes, (unsigned)orig_fmt, (int)fload, (int)fstore);
+    probe_log("M05_S8D24 stride=%u th=%u bytes=%u orig_fmt=%08x fload=%d fstore=%d nostore=%d rc=0\n",
+              stride, th, bytes, (unsigned)orig_fmt, (int)fload, (int)fstore,
+              (int)SCE_GXM_DEPTH_STENCIL_FORCE_STORE_DISABLED);
     return 0;
 }
 
 const char *probe_swap_mode_name(SwapMode mode) {
     switch (mode) {
-    case SWAP_B1_BASE:      return "B1_base";
-    case SWAP_B2_NO_FRAG:   return "B2_no_frag";
-    case SWAP_B3_FLAT:      return "B3_flat";
-    case SWAP_B4_LOWER:     return "B4_lower_bound";
-    case SWAP_B5_REALISTIC: return "B5_realistic";
-    default:                return "unknown";
+    case SWAP_B1_BASE:          return "B1_base";
+    case SWAP_B2_NO_FRAG:       return "B2_no_frag";
+    case SWAP_B3_FLAT:          return "B3_flat";
+    case SWAP_B4_LOWER:         return "B4_lower_bound";
+    case SWAP_B5_REALISTIC:     return "B5_realistic";
+    case SWAP_M06_B5_NOSTORE:   return "B5_nostore";
+    case SWAP_M06_B5_NOPRECISE: return "B5_noprecise";
+    case SWAP_M06_VXFOG:        return "M06_vxfog";
+    case SWAP_M06_B6:           return "M06_B6";
+    default:                    return "unknown";
     }
 }
 
@@ -872,6 +982,15 @@ static const SceGxmBlendInfo k_blend_alpha = {
     .alphaSrc  = SCE_GXM_BLEND_FACTOR_ONE,
     .alphaDst  = SCE_GXM_BLEND_FACTOR_ZERO,
 };
+static const SceGxmBlendInfo k_blend_p08_add = {
+    .colorMask = SCE_GXM_COLOR_MASK_ALL,
+    .colorFunc = SCE_GXM_BLEND_FUNC_ADD,
+    .alphaFunc = SCE_GXM_BLEND_FUNC_ADD,
+    .colorSrc  = SCE_GXM_BLEND_FACTOR_SRC_ALPHA,
+    .colorDst  = SCE_GXM_BLEND_FACTOR_ONE,
+    .alphaSrc  = SCE_GXM_BLEND_FACTOR_ONE,
+    .alphaDst  = SCE_GXM_BLEND_FACTOR_ZERO,
+};
 static const SceGxmBlendInfo k_blend_p10 = {
     .colorMask = SCE_GXM_COLOR_MASK_ALL,
     .colorFunc = SCE_GXM_BLEND_FUNC_ADD,
@@ -882,13 +1001,25 @@ static const SceGxmBlendInfo k_blend_p10 = {
     .alphaDst  = SCE_GXM_BLEND_FACTOR_ZERO,
 };
 
-static int emit_recorded_scene(SceGxmContext *ctx, SwapMode mode,
-                               const SceGxmNotification *vn, const SceGxmNotification *fn,
-                               unsigned p10_ref, int skip_p10, uint64_t *t_end_out) {
+static int mode_uses_s8d24(SwapMode mode) {
+    return mode == SWAP_B4_LOWER || mode == SWAP_B5_REALISTIC ||
+           mode == SWAP_M06_B5_NOSTORE || mode == SWAP_M06_B5_NOPRECISE ||
+           mode == SWAP_M06_VXFOG || mode == SWAP_M06_B6;
+}
+
+static int mode_uses_nostore(SwapMode mode) {
+    return mode == SWAP_M06_B5_NOSTORE || mode == SWAP_M06_B5_NOPRECISE ||
+           mode == SWAP_M06_VXFOG || mode == SWAP_M06_B6;
+}
+
+static int emit_recorded_scene_ex(SceGxmContext *ctx, SwapMode mode,
+                                  const SceGxmNotification *vn, const SceGxmNotification *fn,
+                                  unsigned p10_ref, int skip_p10, uint64_t *t_end_out,
+                                  int emit_flags, B5Counters *cnt) {
     const SceGxmDepthStencilSurface *dsurf = NULL;
     if (g_rec_has_dsurf) {
-        if ((mode == SWAP_B4_LOWER || mode == SWAP_B5_REALISTIC) && g_has_s8d24)
-            dsurf = &g_s8d24_dsurf;
+        if (mode_uses_s8d24(mode) && g_has_s8d24)
+            dsurf = mode_uses_nostore(mode) ? &g_s8d24_dsurf_nostore : &g_s8d24_dsurf;
         else
             dsurf = &g_rec_dsurf;
     }
@@ -901,7 +1032,6 @@ static int emit_recorded_scene(SceGxmContext *ctx, SwapMode mode,
     else
         sceGxmSetFrontFragmentProgramEnable(ctx, SCE_GXM_FRAGMENT_PROGRAM_ENABLED);
 
-    /* Track last original FP from CMD_SET_FP so CMD_DRAW can resolve it cleanly. */
     const SceGxmFragmentProgram *orig_fp = NULL;
     const SceGxmFragmentProgram *bound_fp = NULL;
     int first_helper_done = 0;
@@ -966,16 +1096,18 @@ static int emit_recorded_scene(SceGxmContext *ctx, SwapMode mode,
                 __real_sceGxmSetFragmentUniformBuffer(ctx, c->u32_a, c->d.ptr.ptr);
             break;
         case CMD_DRAW: {
-            if (c->d.draw.vu_len) {
+            if (!(emit_flags & EMIT_SKIP_UBUF) && c->d.draw.vu_len) {
                 void *vub = NULL;
                 if (__real_sceGxmReserveVertexDefaultUniformBuffer(ctx, &vub) == 0 && vub)
                     memcpy(vub, g_rec_ublob + c->d.draw.vu_off, c->d.draw.vu_len);
+                if (cnt) { cnt->vub_calls++; cnt->vub_bytes += c->d.draw.vu_len; }
             }
             if (mode == SWAP_B1_BASE) {
-                if (c->d.draw.fu_len) {
+                if (!(emit_flags & EMIT_SKIP_UBUF) && c->d.draw.fu_len) {
                     void *fub = NULL;
                     if (__real_sceGxmReserveFragmentDefaultUniformBuffer(ctx, &fub) == 0 && fub)
                         memcpy(fub, g_rec_ublob + c->d.draw.fu_off, c->d.draw.fu_len);
+                    if (cnt) { cnt->fub_calls++; cnt->fub_bytes += c->d.draw.fu_len; }
                 }
             } else if (mode == SWAP_B2_NO_FRAG) {
                 SceGxmFragmentProgram *fp = get_swap_fp(SWAP_FLAT, NULL);
@@ -986,25 +1118,32 @@ static int emit_recorded_scene(SceGxmContext *ctx, SwapMode mode,
                 int slot = SWAP_FLAT;
                 const SceGxmBlendInfo *blend = (fi && fi->has_blend) ? &fi->blend : NULL;
                 int use_p10_stencil = 0;
+                int use_p08_stencil = 0;
+                int is_b5_family = (mode == SWAP_B5_REALISTIC || mode == SWAP_M06_B5_NOSTORE ||
+                                    mode == SWAP_M06_B5_NOPRECISE || mode == SWAP_M06_VXFOG);
 
-                if (kind == GE_KIND_HELPER || (kind == GE_KIND_PIXEL_FALLBACK && mode == SWAP_B5_REALISTIC)) {
-                    /* Keep initial depth-clear helper untouched (and in B4/B5 write stencil 0x10
-                     * so P10 hardware stencil test genuinely passes and shades every pixel). */
+                if (kind == GE_KIND_HELPER || (kind == GE_KIND_PIXEL_FALLBACK && (is_b5_family || mode == SWAP_M06_B6))) {
                     if (orig_fp && bound_fp != orig_fp) { __real_sceGxmSetFragmentProgram(ctx, orig_fp); bound_fp = orig_fp; }
-                    if (c->d.draw.fu_len) {
+                    if (!(emit_flags & EMIT_SKIP_UBUF) && c->d.draw.fu_len) {
                         void *fub = NULL;
                         if (__real_sceGxmReserveFragmentDefaultUniformBuffer(ctx, &fub) == 0 && fub)
                             memcpy(fub, g_rec_ublob + c->d.draw.fu_off, c->d.draw.fu_len);
+                        if (cnt) { cnt->fub_calls++; cnt->fub_bytes += c->d.draw.fu_len; }
                     }
-                    if (kind == GE_KIND_HELPER && !first_helper_done && g_has_s8d24 && (mode == SWAP_B4_LOWER || mode == SWAP_B5_REALISTIC)) {
+                    if (kind == GE_KIND_HELPER && !first_helper_done && g_has_s8d24 && mode_uses_s8d24(mode)) {
+                        /* B6 clears stencil to 0x00 so real P08 writes define the P10 mask.
+                         * B4/B5/nostore/noprecise/vxfog prefill 0x10 matching M0.5. */
+                        unsigned init_st = (mode == SWAP_M06_B6) ? 0x00u : 0x10u;
                         __real_sceGxmSetFrontStencilFunc(ctx, SCE_GXM_STENCIL_FUNC_ALWAYS,
                             SCE_GXM_STENCIL_OP_KEEP, SCE_GXM_STENCIL_OP_KEEP, SCE_GXM_STENCIL_OP_REPLACE, 0xff, 0xff);
-                        __real_sceGxmSetFrontStencilRef(ctx, 0x10u);
+                        __real_sceGxmSetFrontStencilRef(ctx, init_st);
                         stencil_forced = 1;
                     }
                     if (kind == GE_KIND_HELPER) first_helper_done = 1;
-                    __real_sceGxmDraw(ctx, (SceGxmPrimitiveType)c->d.draw.primType,
-                        (SceGxmIndexFormat)c->d.draw.indexType, c->d.draw.indexData, c->d.draw.indexCount);
+                    if (!(emit_flags & EMIT_SKIP_DRAW))
+                        __real_sceGxmDraw(ctx, (SceGxmPrimitiveType)c->d.draw.primType,
+                            (SceGxmIndexFormat)c->d.draw.indexType, c->d.draw.indexData, c->d.draw.indexCount);
+                    if (cnt) cnt->draws++;
                     if (stencil_forced) {
                         __real_sceGxmSetFrontStencilFunc(ctx, (SceGxmStencilFunc)g_last_st_func,
                             (SceGxmStencilOp)g_last_st_sfail, (SceGxmStencilOp)g_last_st_dfail,
@@ -1028,7 +1167,7 @@ static int emit_recorded_scene(SceGxmContext *ctx, SwapMode mode,
                     } else if (kind == GE_KIND_READ_TEX || kind == GE_KIND_READ_PLAIN) {
                         blend = &k_blend_alpha;
                     }
-                } else { /* SWAP_B5_REALISTIC */
+                } else if (is_b5_family) {
                     if (kind == GE_KIND_PLAIN) {
                         slot = SWAP_FLAT;
                     } else if (c->d.draw.is_p10_ff) {
@@ -1043,9 +1182,44 @@ static int emit_recorded_scene(SceGxmContext *ctx, SwapMode mode,
                     } else if (c->d.draw.atest_active) {
                         slot = SWAP_TEX_ATEST;
                     } else if (c->d.draw.fog_active) {
-                        slot = SWAP_TEX_FOG;
+                        if (mode == SWAP_M06_B5_NOPRECISE) slot = SWAP_TEX_FOG_NOPRECISE;
+                        else if (mode == SWAP_M06_VXFOG) slot = SWAP_VXFOG_TEX;
+                        else slot = SWAP_TEX_FOG;
                     } else {
                         slot = SWAP_TEX;
+                    }
+                } else { /* SWAP_M06_B6 */
+                    if (kind == GE_KIND_PLAIN) {
+                        slot = SWAP_FLAT;
+                    } else if (c->d.draw.is_p10_ff) {
+                        slot = SWAP_B6_P10_FIX;
+                        blend = &k_blend_p10;
+                        use_p10_stencil = g_has_s8d24;
+                    } else if (c->d.draw.is_p08_stwrite) {
+                        if (c->d.draw.is_2x && c->d.draw.is_tcc_rgb)
+                            slot = c->d.draw.fog_active ? SWAP_B6_VXFOG_TEX_RGB_2X : SWAP_B6_TEX_RGB_2X;
+                        else if (c->d.draw.is_2x)
+                            slot = c->d.draw.fog_active ? SWAP_B6_VXFOG_TEX_2X : SWAP_B6_TEX_2X;
+                        else
+                            slot = c->d.draw.fog_active ? SWAP_VXFOG_TEX : SWAP_B6_TEX;
+                        blend = c->d.draw.p08_is_add ? &k_blend_p08_add : &k_blend_alpha;
+                        use_p08_stencil = g_has_s8d24;
+                    } else if (kind == GE_KIND_READ_TEX || kind == GE_KIND_READ_PLAIN) {
+                        slot = SWAP_FBREAD;
+                        blend = &k_blend_off;
+                    } else if (c->d.draw.is_replace) {
+                        slot = SWAP_B6_REPLACE_RGB;
+                    } else if (c->d.draw.atest_active) {
+                        if (c->d.draw.is_2x)
+                            slot = c->d.draw.fog_active ? SWAP_B6_VXFOG_TEX_ATEST_2X : SWAP_B6_TEX_ATEST_2X;
+                        else
+                            slot = c->d.draw.fog_active ? SWAP_TEX_FOG_ATEST : SWAP_TEX_ATEST;
+                    } else if (c->d.draw.is_2x && c->d.draw.is_tcc_rgb) {
+                        slot = c->d.draw.fog_active ? SWAP_B6_VXFOG_TEX_RGB_2X : SWAP_B6_TEX_RGB_2X;
+                    } else if (c->d.draw.is_2x) {
+                        slot = c->d.draw.fog_active ? SWAP_B6_VXFOG_TEX_2X : SWAP_B6_TEX_2X;
+                    } else {
+                        slot = c->d.draw.fog_active ? SWAP_VXFOG_TEX : SWAP_B6_TEX;
                     }
                 }
 
@@ -1053,7 +1227,7 @@ static int emit_recorded_scene(SceGxmContext *ctx, SwapMode mode,
                 if (!fp) { __real_sceGxmEndScene(ctx, NULL, NULL); return -95; }
                 if (bound_fp != fp) { __real_sceGxmSetFragmentProgram(ctx, fp); bound_fp = fp; }
 
-                if (g_swap_ubuf[slot] > 0) {
+                if (!(emit_flags & EMIT_SKIP_UBUF) && g_swap_ubuf[slot] > 0) {
                     void *fub = NULL;
                     if (__real_sceGxmReserveFragmentDefaultUniformBuffer(ctx, &fub) == 0 && fub) {
                         memset(fub, 0, g_swap_ubuf[slot]);
@@ -1063,9 +1237,15 @@ static int emit_recorded_scene(SceGxmContext *ctx, SwapMode mode,
                         if (g_swap_test_slot[slot] >= 0)
                             memcpy(ff + g_swap_test_slot[slot], c->d.draw.atest_active ? c->d.draw.test_v : k_pass_test, 16);
                     }
+                    if (cnt) { cnt->fub_calls++; cnt->fub_bytes += g_swap_ubuf[slot]; }
                 }
 
-                if (use_p10_stencil) {
+                if (use_p08_stencil) {
+                    __real_sceGxmSetFrontStencilFunc(ctx, SCE_GXM_STENCIL_FUNC_ALWAYS,
+                        SCE_GXM_STENCIL_OP_KEEP, SCE_GXM_STENCIL_OP_KEEP, SCE_GXM_STENCIL_OP_REPLACE, 0xffu, 0xffu);
+                    __real_sceGxmSetFrontStencilRef(ctx, (unsigned)c->d.draw.p08_stencil_ref);
+                    stencil_forced = 1;
+                } else if (use_p10_stencil) {
                     __real_sceGxmSetFrontStencilFunc(ctx, SCE_GXM_STENCIL_FUNC_EQUAL,
                         SCE_GXM_STENCIL_OP_KEEP, SCE_GXM_STENCIL_OP_KEEP, SCE_GXM_STENCIL_OP_KEEP, 0xffu, 0x00u);
                     __real_sceGxmSetFrontStencilRef(ctx, p10_ref);
@@ -1073,8 +1253,10 @@ static int emit_recorded_scene(SceGxmContext *ctx, SwapMode mode,
                 }
             }
 
-            __real_sceGxmDraw(ctx, (SceGxmPrimitiveType)c->d.draw.primType,
-                (SceGxmIndexFormat)c->d.draw.indexType, c->d.draw.indexData, c->d.draw.indexCount);
+            if (!(emit_flags & EMIT_SKIP_DRAW))
+                __real_sceGxmDraw(ctx, (SceGxmPrimitiveType)c->d.draw.primType,
+                    (SceGxmIndexFormat)c->d.draw.indexType, c->d.draw.indexData, c->d.draw.indexCount);
+            if (cnt) cnt->draws++;
 
             if (stencil_forced) {
                 __real_sceGxmSetFrontStencilFunc(ctx, (SceGxmStencilFunc)g_last_st_func,
@@ -1095,6 +1277,12 @@ static int emit_recorded_scene(SceGxmContext *ctx, SwapMode mode,
 
     if (t_end_out) *t_end_out = sceKernelGetProcessTimeWide();
     return __real_sceGxmEndScene(ctx, vn, fn);
+}
+
+static int emit_recorded_scene(SceGxmContext *ctx, SwapMode mode,
+                               const SceGxmNotification *vn, const SceGxmNotification *fn,
+                               unsigned p10_ref, int skip_p10, uint64_t *t_end_out) {
+    return emit_recorded_scene_ex(ctx, mode, vn, fn, p10_ref, skip_p10, t_end_out, 0, NULL);
 }
 
 static int clear_recorded_target(SceGxmContext *ctx) {
@@ -1206,7 +1394,6 @@ int probe_swap_replay_b2b(const char *tag, SceGxmContext *ctx, SwapMode mode,
     volatile uint32_t *nf = sceGxmGetNotificationRegion() + PROBE_NOTIFY_P2_F;
     uint32_t seq = *nf;
 
-    /* Warmup 2 scenes and drain idle. */
     for (unsigned w = 0; w < 2; ++w) {
         uint32_t tf = ++seq;
         SceGxmNotification nfn = { .address = nf, .value = tf };
@@ -1253,5 +1440,121 @@ int probe_swap_replay_b2b(const char *tag, SceGxmContext *ctx, SwapMode mode,
               (unsigned)total_us, per_pic_us, cpu_per_pic_us, wait_per_pic_us, limit,
               scePowerGetArmClockFrequency(), scePowerGetGpuClockFrequency(),
               scePowerGetBusClockFrequency(), scePowerGetGpuXbarClockFrequency());
+    return 0;
+}
+
+static volatile uint32_t g_b5_evict_sink;
+static void b5_evict_caches(uint8_t *buf, size_t bytes, uint32_t seed) {
+    uint32_t s = seed;
+    for (size_t i = 0; i < bytes; i += 32u) {
+        buf[i] ^= (uint8_t)(s & 0xffu);
+        s += buf[i];
+    }
+    g_b5_evict_sink = s;
+}
+
+int probe_swap_bench_cpu_b5(SceGxmContext *ctx, unsigned reps) {
+    if (!g_rec_done || reps == 0 || reps > 64) return -1;
+    const size_t evict_bytes = 4u * 1024u * 1024u;
+    uint8_t *evict = (uint8_t *)malloc(evict_bytes);
+    uint8_t *copy_dst = (uint8_t *)malloc(g_rec_ulen ? g_rec_ulen : 4096u);
+    if (!evict || !copy_dst) {
+        free(evict); free(copy_dst);
+        probe_log("M06_CPU_B5_ERR malloc_fail\n");
+        return -70;
+    }
+    memset(evict, 0x5a, evict_bytes);
+
+    /* Ensure all swapped FPs for B6/B5 are already patched into g_swap_cache before timing. */
+    sceGxmFinish(ctx);
+    if (emit_recorded_scene_ex(ctx, SWAP_M06_B6, NULL, NULL, 0x10u, 0, NULL, 0, NULL) < 0) {
+        free(evict); free(copy_dst); return -71;
+    }
+    sceGxmFinish(ctx);
+    if (emit_recorded_scene_ex(ctx, SWAP_B5_REALISTIC, NULL, NULL, 0x10u, 0, NULL, 0, NULL) < 0) {
+        free(evict); free(copy_dst); return -72;
+    }
+    sceGxmFinish(ctx);
+
+    const struct {
+        const char *name;
+        SwapMode mode;
+        int emit_flags;
+    } cases[4] = {
+        { "b5_b6_full",           SWAP_M06_B6,       0 },
+        { "b5_b5_full",           SWAP_B5_REALISTIC, 0 },
+        { "b5_b6_no_draw",        SWAP_M06_B6,       EMIT_SKIP_DRAW },
+        { "b5_b6_no_ubuf_no_draw", SWAP_M06_B6,      EMIT_SKIP_DRAW | EMIT_SKIP_UBUF },
+    };
+
+    uint32_t times[64];
+    uint32_t med_out[4] = { 0, 0, 0, 0 };
+    B5Counters last_cnt;
+    memset(&last_cnt, 0, sizeof(last_cnt));
+
+    for (unsigned ci = 0; ci < 4; ++ci) {
+        for (unsigned r = 0; r < reps; ++r) {
+            B5Counters cnt;
+            memset(&cnt, 0, sizeof(cnt));
+            b5_evict_caches(evict, evict_bytes, ci * 97u + r + 1u);
+            uint64_t t0 = sceKernelGetProcessTimeWide();
+            int rc = emit_recorded_scene_ex(ctx, cases[ci].mode, NULL, NULL, 0x10u, 0, NULL,
+                                            cases[ci].emit_flags, &cnt);
+            uint64_t t1 = sceKernelGetProcessTimeWide();
+            if (rc < 0) {
+                free(evict); free(copy_dst);
+                probe_log("M06_CPU_B5_ERR case=%s rc=%d\n", cases[ci].name, rc);
+                return rc;
+            }
+            sceGxmFinish(ctx);
+            times[r] = (uint32_t)(t1 - t0);
+            last_cnt = cnt;
+        }
+        uint32_t mn = 0, md = 0, mx = 0;
+        probe_stats_minmax_u32(times, reps, &mn, &md, &mx);
+        med_out[ci] = md;
+        probe_log("M06_CPU_B5 case=%s reps=%u min_us=%u med_us=%u max_us=%u "
+                  "draws=%u vub_calls=%u vub_bytes=%u fub_calls=%u fub_bytes=%u "
+                  "cpu=%d gpu=%d bus=%d xbar=%d\n",
+                  cases[ci].name, reps, mn, md, mx,
+                  last_cnt.draws, last_cnt.vub_calls, last_cnt.vub_bytes,
+                  last_cnt.fub_calls, last_cnt.fub_bytes,
+                  scePowerGetArmClockFrequency(), scePowerGetGpuClockFrequency(),
+                  scePowerGetBusClockFrequency(), scePowerGetGpuXbarClockFrequency());
+    }
+
+    /* Pure memcpy of the exact B6 uniform stream into a cached buffer. */
+    for (unsigned r = 0; r < reps; ++r) {
+        b5_evict_caches(evict, evict_bytes, 500u + r);
+        uint64_t t0 = sceKernelGetProcessTimeWide();
+        uint32_t off = 0;
+        for (unsigned i = 0; i < g_rec_ncmds; ++i) {
+            const RecCmd *c = &g_rec_cmds[i];
+            if (c->type != CMD_DRAW) continue;
+            if (c->d.draw.vu_len) {
+                memcpy(copy_dst + off, g_rec_ublob + c->d.draw.vu_off, c->d.draw.vu_len);
+                off += (c->d.draw.vu_len + 15u) & ~15u;
+                if (off >= g_rec_ulen) off = 0;
+            }
+            if (c->d.draw.fu_len && c->d.draw.kind != GE_KIND_HELPER) {
+                uint32_t n = c->d.draw.fu_len;
+                if (off + n > g_rec_ulen) off = 0;
+                memcpy(copy_dst + off, g_rec_ublob + c->d.draw.fu_off, n);
+                off += (n + 15u) & ~15u;
+            }
+        }
+        uint64_t t1 = sceKernelGetProcessTimeWide();
+        times[r] = (uint32_t)(t1 - t0);
+    }
+    uint32_t mc_min = 0, mc_med = 0, mc_max = 0;
+    probe_stats_minmax_u32(times, reps, &mc_min, &mc_med, &mc_max);
+    int32_t ubuf_delta = (int32_t)med_out[2] - (int32_t)med_out[3];
+    int32_t draw_delta = (int32_t)med_out[0] - (int32_t)med_out[2];
+    probe_log("M06_CPU_B5 case=b5_b6_memcpy_only reps=%u min_us=%u med_us=%u max_us=%u "
+              "ubuf_reserve_copy_med_us=%d draw_call_med_us=%d\n",
+              reps, mc_min, mc_med, mc_max, (int)ubuf_delta, (int)draw_delta);
+
+    free(evict);
+    free(copy_dst);
     return 0;
 }

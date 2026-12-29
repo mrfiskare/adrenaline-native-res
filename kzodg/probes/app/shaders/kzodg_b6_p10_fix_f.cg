@@ -1,0 +1,11 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// M0.6 B6: P10 exact fixed-factor blend (FIXA=0x666666 -> 102.5/256, FIXB=0x999999 -> 153.5/256).
+// Paired with fixed-function ONE * src + SRC_ALPHA * dst and S8D24 EQUAL 0x10.
+half4 main(
+    float3 uv : TEXCOORD0,
+    half4 color : TEXCOORD1,
+    uniform sampler2D tex : TEXUNIT0) : COLOR
+{
+    half4 c = tex2Dproj<half4>(tex, uv) * color;
+    return half4(c.rgb * (102.5h / 256.0h), 153.5h / 256.0h);
+}

@@ -1,6 +1,6 @@
 # KZODG Milestone M0 Evidence Ledger
 
-Status: **M0 Complete (`STOP`, `52.10 ms`) | M0.5 Complete — Fixed-Rule Verdict: `CHOOSE` (GoW `B4 b2b = 22.17 ms`, `B5 b2b = 31.52 ms` at `333/222/222/111 MHz`)**
+Status: **M0 Complete (`STOP`, `52.10 ms`) | M0.5 Complete (`CHOOSE`, `B4 b2b = 22.17 ms`, `B5 b2b = 31.52 ms`) | M0.6 Ready on PC (`VITA3K CHECK: PASS`, Awaiting Vita Approval for `723593a7...`)**
 
 No renderer code has been written. `ge-gxm` remains unmodified. This ledger strictly separates **PHYSICAL_VITA**, **VITA3K**, **HOST**, and **ESTIMATE** evidence across both physical Vita sessions (Run 1a Probes 2/5 + Run 1b Probe 3 / Minimal FB-Read / Probe 1 plugin in God of War and Need for Speed).
 
@@ -33,6 +33,8 @@ No renderer code has been written. `ge-gxm` remains unmodified. This ledger stri
 | `kzodg_probe_vita3k.vpk` (M0.5, superseded `c593c5c`) | `516,853` | `b73658bb7236a72940bb5509c1fd60c728212f078a097fd0835d6a786b0f0d0f` | Superseded by `84a26571...` |
 | `kzodg_probe.vpk` (M0.5 final) | `520,314` | `2614b8be7ef413425d1b400bc4659239207934a9cf0aea371f78a67e211b1ec4` | **PASS** on physical Vita (`DONE rc=0 cleanup=0`, `VALID`) |
 | `kzodg_probe_vita3k.vpk` (M0.5 final) | `520,307` | `84a26571d50de7b69d5162ea6b9c7742fd7ef725f5b970cb16cae0b01fb6256d` | **PASS** in Vita3K 4691 (incl. stencil proof & PNG check) |
+| `kzodg_probe.vpk` (M0.6) | `532,125` | `723593a7e2d21a6823890523ff870c6302798f0a65ddaec79863adfeab748079` | Ready — awaiting Roland's approval before physical Vita run |
+| `kzodg_probe_vita3k.vpk` (M0.6) | `532,156` | `37f35acd94d56a903e7aab8c410d208855de0cba4fc3a37f2c95868c74dd175d` | **PASS** in Vita3K 4691 (`GOW_STENCIL_B6 VALID`, `B6 mean_x100=463`) |
 
 #### M0.5 New `.gxp` Shaders (compiled from `kzodg/probes/app/shaders/*.cg`, `COMPILE_GXP_RC=0`, `GXP\0`)
 
@@ -302,7 +304,7 @@ From physical Vita Run 1b (`main_merged_main = 52.10 ms`, `main_only_main = 39.0
 - At **`333/222/222/111 MHz`** in MAIN memory (`60` pictures back to back, `ahead=4`, `limit=GPU`):
   - **GoW `B4` (`LOWER BOUND`)**: **`22.165 ms`** (`<= 33.3 ms`, so NOT final stop).
   - **GoW `B5` (`REALISTIC`)**: **`31.516 ms`** (`> 28.0 ms`, so NOT automatic GO).
-  - **Estimated `B5` with remaining inaccuracies fixed** (below): **`~32.1–34.1 ms` b2b** (main pass alone, no room yet for 14 effect passes).
+  - **Estimated `B5` with remaining inaccuracies fixed** (below): **`~32.1–34.1 ms` b2b** (main pass alone; the 14 effect passes are drawn by the PSP's GE chip in the approved plan, not extra Vita GPU rendering work — only copying/uploading snapshots and showing them costs Vita time).
 
 ### Validity Checks & Console Restoration
 
@@ -369,9 +371,117 @@ From physical Vita Run 1b (`main_merged_main = 52.10 ms`, `main_only_main = 39.0
 | GE 8-bit color truncation/dithering | `0.0 ms` (GPU rounding) | `+8–15 ms` if bit-exact `floor(c*255)` is forced |
 | **Total added to `B5` (`31.52 ms`)** | **`+0.6 to +2.6 ms`** | **`B5_fixed` ESTIMATE = `~32.1–34.1 ms` b2b (main pass alone)** |
 
-- **Verdict impact**: **`CHOOSE` holds** — `B5_fixed` sits right at/above `33.3 ms` for the main pass alone (no room for 14 effect passes + GE CPU decoding on top of `15.7 ms` GXM submission).
+- **Verdict impact**: **`CHOOSE` holds** — `B5_fixed` sits right at/above `33.3 ms` for the main pass alone (note: in the approved plan, the 14 effect passes are **not** extra work for the Vita's GPU because the PSP's GE chip draws them; only copying/uploading snapshots and showing them costs time on the Vita).
 - **Options for Roland**:
   1. **Stop GXM/SGX 960×544 GoW-30fps**: `B5_fixed` `~32.1–34.1 ms` b2b main pass alone.
   2. **One targeted micro-probe on the `+9.35 ms` `B4 -> B5` fog gap**: test non-`precise` fog + `2x` doubling + shared/vertex fog to check if `B5_fixed` can drop toward `~24–27 ms` b2b.
   3. **Proceed to M1 with a lower target** (e.g., 20–25 fps GoW / 30 fps lighter games, or lower resolution such as `720x408`).
   4. **Revisit Plan B** (PSP GE at `960x544`, separate approval).
+
+---
+
+## M0.6 (Pre-Vita PC & Vita3K Verification — Awaiting Roland's Approval)
+
+Throwaway probe code only (`kzodg/probes/app`), `ge-gxm` untouched (`a864ca5`), zero renderer code. Built for physical Vita at `333/222/222/111 MHz` (`kzodg_probe.vpk`: `532,125` B, SHA-256 `723593a7e2d21a6823890523ff870c6302798f0a65ddaec79863adfeab748079`). **Do NOT run on the physical Vita until Roland approves this SHA-256.**
+
+### Pixel Shader Instruction Counts & Hashes (GXP Header `0x3c` Primary / `0x44` Secondary)
+
+| Shader | Size (B) | Primary | Secondary | PA | Tmp | SHA-256 |
+| --- | ---: | ---: | ---: | ---: | ---: | --- |
+| `kzodg_b6_p10_fix_f.gxp` | `368` | `8` | `0` | `112` | `6` | `62ed5dd1d85d1afbfa784e34553f8bf08df434e2103bf2705a0cdd48e4020ebe` |
+| `kzodg_b6_replace_rgb_f.gxp` | `320` | `6` | `0` | `112` | `4` | `8e78cb93019f4dd2f3bc27f82da28362131323e81542a1dfe06bb1a4a6cf31ac` |
+| `kzodg_b6_tex_2x_f.gxp` | `368` | `9` | `0` | `112` | `6` | `a8272cc4192ba8da219772c6a48eafcab758c80a1516bdeba177f32e566f261a` |
+| `kzodg_b6_tex_atest_2x_f.gxp` | `508` | `18` | `1` | `112` | `6` | `f3c00177bc1c1ab444a9e1bedc1fb0f2be26f5c99db261a8796789c7d093df2d` |
+| `kzodg_b6_tex_f.gxp` | `336` | `6` | `0` | `112` | `6` | `c35bd202261e0f5114630ca961a9ed30242003e0da8f464c088b34e792535a2a` |
+| `kzodg_b6_tex_rgb_2x_f.gxp` | `368` | `9` | `0` | `112` | `6` | `393e30f95db89a273e6538ad6dbdeaf8c2244f5fc71748fe06c40ad461c6a01b` |
+| `kzodg_b6_vxfog_tex_2x_f.gxp` | `392` | `10` | `0` | `112` | `8` | `a5fe909fd4b08f061daf0e0d1b851c2eaaed7654091ae4e41e68d5d335038e9d` |
+| `kzodg_b6_vxfog_tex_atest_2x_f.gxp` | `532` | `19` | `1` | `112` | `8` | `bcd756afe0b32588476aeb7c495b98f0d9561ed857cb77640c81b267095d3cd0` |
+| `kzodg_b6_vxfog_tex_rgb_2x_f.gxp` | `392` | `10` | `0` | `112` | `8` | `d76c8be0f133757a1fd64e2f720e3c5bed1e1f940b48ec27d77813463e9f68cf` |
+| `kzodg_simple_tex_fog_noprecise_f.gxp` | `444` | `11` | `1` | `112` | `7` | `1675f87fdc003897edd2cf7ca5a7ffd04202eddbb012650c13d0815f07526964` |
+| `kzodg_vxfog_tex_f.gxp` | `360` | `7` | `0` | `112` | `8` | `03ddad6b97c9627f7fc1ce99dfd43787cd270860a51c7a3f012202740d646f01` |
+| `kzodg_simple_tex_fog_f.gxp` (M0.5) | `444` | `11` | `1` | `112` | `7` | `5b332ed3e8e9c7a2ece4701566d4a00923a167b09a405c339cf881f1fcbe48a2` |
+| `kzodg_simple_tex_f.gxp` (M0.5) | `336` | `6` | `0` | `112` | `6` | `c35bd202261e0f5114630ca961a9ed30242003e0da8f464c088b34e792535a2a` |
+| `kzodg_simple_tex_atest_f.gxp` (M0.5) | `476` | `15` | `1` | `112` | `6` | `17eef54967d346764cf6375eb39148c5ce3bc8962dd809ecb4c9939f731ef2bf` |
+| `kzodg_simple_tex_fog_atest_f.gxp` (M0.5) | `572` | `20` | `2` | `112` | `7` | `9960c661ac6bbbc03f7039b9b1d808a75e293e6aa323d190757c814c842f68bf` |
+| `kzodg_simple_fbread_f.gxp` (M0.5) | `432` | `15` | `0` | `112` | `6` | `4e5b9a6fb5a6f6d74a433a38dd180f95a03f154dc0cfe71b57ae9a672e653792` |
+| `kzodg_flat_col_f.gxp` (M0.5) | `204` | `1` | `0` | `112` | `2` | `9c5a8c8d019cd3eac783603a0347ebf1434b259d967c3ddd75dee160afdfd75f` |
+| `kzodg_fbread_inc_f.gxp` (M0.5) | `284` | `10` | `0` | `112` | `0` | `d9d70414a4c276ab82f5ec3d77422fc845249c97de610e7e5c36764aa5570887` |
+| `kzodg_min_fbread_f.gxp` (M0) | `188` | `1` | `0` | `112` | `0` | `8a3783120fd47d3dc13e6b5f75f9d8191fb3f0a5a65dee8010d03ea5708d201b` |
+| `nativeres_texture_tint_f.gxp` | `308` | `2` | `1` | `112` | `2` | `5f8e1c6a8e921e323efd4c08d7722b5a8e14887eb4d4804709cb833410043bfe` |
+| `quick_short_f.gxp` (`ge-gxm`) | `560` | `12` | `9` | `112` | `6` | `1c2102c78cf221c8940220010021643f83a87c2ad0ef8b24148f996a40fdae69` |
+| `quick_short_fog_f.gxp` (`ge-gxm`) | `656` | `17` | `10` | `112` | `7` | `7c27256fdc9eaf69f091e58b53e5cdc49c6ee4fb4140ef86bfa198a560ec3297` |
+| `quick_short_tested_f.gxp` (`ge-gxm`) | `688` | `21` | `10` | `112` | `6` | `b2c2cf39854d7601e23adcb8a8cbe360f4834a8fc824d884b5357b1da6fd92b9` |
+| `quick_short_fog_tested_f.gxp` (`ge-gxm`) | `784` | `26` | `11` | `112` | `7` | `3f13425c899f11d2a9a96d800f61cd34ef756542b541fd33a9642d09c4179f8d` |
+| `quick_plain_f.gxp` (`ge-gxm`) | `548` | `14` | `8` | `112` | `5` | `5670fe75d5b40abb9fa38f9f6bc9aecefa33867a83748abe06f7983cb6ac65a6` |
+| `quick_plain_tested_f.gxp` (`ge-gxm`) | `772` | `28` | `11` | `112` | `7` | `7edf9abedd56a8b900f88f250ff1565be408db901c922a7e04bc9ccbf9b2d5c9` |
+| `quick_textured_f.gxp` (`ge-gxm`) | `680` | `20` | `8` | `112` | `10` | `b2c97806f60c690395f2ebcb153f6a1d67d9ed0cad1d2884c8d0aa78a35afae1` |
+| `quick_textured_tested_f.gxp` (`ge-gxm`) | `928` | `36` | `12` | `112` | `12` | `2fce020fc24f863c1add89f7299237a078eceb356e56a008fa30cf74702ca391` |
+| `quick_plain_read_f.gxp` (`ge-gxm`) | `1,320` | `78` | `13` | `112` | `7` | `734de7b8e24da2849515b57a80d3755a65f14da35b86874bdba4382464754d37` |
+| `quick_textured_read_f.gxp` (`ge-gxm`) | `1,484` | `84` | `14` | `112` | `12` | `09dff4452231d90775063b4c748db0b21b50dc60d72cba0d7437978d83a8dc6d` |
+
+- Removing `// shacc: precise` in `kzodg_simple_tex_fog_noprecise_f.gxp` keeps `11` prim / `1` sec instructions (`444` B) but changes 24 instruction/literal bytes (fp32 fog `1.0f` -> fp16 fog `1.0h`).
+- `kzodg_b6_tex_f.gxp` is byte-identical to `kzodg_simple_tex_f.gxp` (`6` prim / `0` sec).
+- Vertex-fog `COST ONLY` shaders eliminate the fog uniform completely: `kzodg_vxfog_tex_f.gxp` drops from `11/1` to `7/0` instructions, and `kzodg_b6_vxfog_tex_*_2x_f.gxp` uses `10/0` instructions.
+
+### General Rule for Skipping Depth/Stencil Store (`SCE_GXM_DEPTH_STENCIL_FORCE_STORE_DISABLED`)
+
+- **Safe iff** nothing reads, samples, copies, or loads that depth/stencil buffer in any later scene or CPU sync within the same frame or a subsequent frame (e.g., a single merged main scene whose depth and stencil are discarded at frame end, and the next frame clears depth/stencil before testing).
+- **Otherwise** (if `depth_loaded` occurs in a later pass, the game samples/copies depth as a texture or reads it back on the CPU, or rendering splits across multiple scenes on the same buffer without clearing), `FORCE_STORE_ENABLED` **must** remain set on the writing scene and `FORCE_LOAD_ENABLED` **must** be set on the consuming scene.
+
+### Where Moving Fog to Vertices Differs Visibly (and 2× Clamp-Before-Fog)
+
+1. **Triangles straddling fog near (`fog=1`) or far (`fog=0`) clip boundaries**: clamping `saturate(fog)` per vertex interpolates linearly across the triangle instead of clamping per pixel (`saturate(fog.x)`), shifting the fog boundary on large or close geometry.
+2. **Perspective/color variation across large triangles**: linearly interpolating `color * fog` and `fogColor * (1 - fog)` differs slightly from per-pixel `(tex * color) * fog + fogColor * (1 - fog)` when vertex color or lighting varies steeply across depth.
+3. **2× color doubling (`cdbl=1`) clamp-before-fog**: PSP GE computes `saturate(tex * color * 2) * fog + fogColor * (1 - fog)` (clamping to `1.0` *before* fog). Premultiplying `input1 = color * fog` in the vertex shader computes `saturate(tex * color * fog * 2) + fogColor * (1 - fog)` instead — failing to clamp whenever `tex * color > 0.5` and `fog < 1.0`, making fogged highlights visibly too bright. Fixing this exactly requires passing scalar `fog` as a varying (`saturate(tex * color * 2) * f + fogAdd`), still with zero fog uniform.
+4. **M0.6 probe label — `COST ONLY`**: `M06_vxfog` and `M06_B6` reuse existing `TEXCOORD1` (`vColor`) and `TEXCOORD4` (`vSpecular = 0` on `quick_short_*` draws) with no fog uniform, matching the exact pixel shader instruction count and varying traffic of vertex fog while leaving fog un-applied visually (accounting for most of `B6`'s `top_mae = 7.92` vs `bot_mae = 1.34`).
+
+### Remaining Inaccuracies in `B6`
+
+1. Vertex fog is `COST ONLY` (adds `0` from `vSpecular`, omitting distant fog tint in `gow_b6.png`).
+2. Removing `// shacc: precise` lets `shacc` iterate UVs at lower precision on real SGX hardware (to be checked visually on the real Vita `gow_b6.png`).
+3. Specular: `0` main-pass PRIMs in GoW `11953` have non-zero specular (`MSPEC=0`, `LSC=0`, all active light components diffuse-only); games with real specular require a `+ vSpecular` shader variant.
+4. GE 8-bit truncation/dithering (`floor(c*255)` / `-0.4/255` bias) is omitted in favor of GPU rounding; `P10` `cmpMask` uses `0xff` (exact for GoW's `0x00`/`0x10` stencil values; general GE allows arbitrary 8-bit masks); `1` `pixel_quick_textured_f` fallback draw stays as original `ge-gxm`.
+
+### HOST (`test_host` on GoW `11953`)
+
+- `passes=17 main=3 effect=14 snaps=7 snap_bytes=565248 stalls=3`, `filtered: orig=75600 only=73072 merged=75371`
+- `cpu_b1`: `words=75600 prims=9451 verts=62514 tris=41966`
+- `cpu_b2`: `draws=3823 prims=9451 verts=62514 tris=41966 indices=125898 ovf=0`
+- `cpu_b3_dedup`: `list=302400 vdata=1106724 total=1409124 ranges=2684 diffs=0` (1-byte flip detected)
+- `cpu_b3_raw`: `list=302400 vdata=1463376 total=1765776 ranges=9451 diffs=0`
+- Result: **`kzodg_probe host tests: PASS`**
+
+### VITA3K 4691 (`kzodg_probe_vita3k.vpk` `37f35acd...`, `24.9s`)
+
+- **`VITA3K CHECK: PASS`** (`INIT`, `GOW_EXACT 130560/130560`, `GOW_CRC crc_match=1`, `GOW_STENCIL_B6 VALID`, `GOW_PICS`, `B6_CLOSER_TO_B1`, `M06_GPU_DONE`, `CPU_B1..B5`, `CPU_B1_B2_RAW`, `CPU_MATCH_LOGGED`, `M06_CPU_DONE`, `DONE rc=0 cleanup=0`).
+- **GoW `11953` draw stats**: `draws=607`, `n_2x=512`, `n_tcc_rgb=475`, `n_replace=52`, `n_p08_stwrite=4` (`part=(1.0,1.0,2.0)`), `n_p10_ff=8` (`part=(1.0,1.0,1.0)`), `n_nontriv_fixedsrc=0`, `n_specular_prog=12` (read shader carries `vSpecular` parameter; actual GoW specular lights are `0`).
+- **`M05_STENCIL_PROOF mode=M06_B6`**: `pass=1 status=VALID crc_nop10=d86d5801 crc_0x20=d86d5801 changed_0x20=0 crc_0x10=7579653b changed_0x10=926` (draw #0 clears stencil to `0x00`, `P08` writes `0x10`, `P10` tests `EQUAL 0x10` with `cmpMask=0xff`).
+- **Picture comparison vs `B1` (`960x544`, local gitignored PNGs visually inspected)**:
+  - `B5_realistic`: `crc=bf2cda83`, `mean_x100=2460` (`mean_signed=+14.65`, `max_diff=231`, `px>10=70.5%`, `px>40=30.7%`, `top_mae=15.98`, `bot_mae=33.23` — dark & blurred over `491,764` px by `P10`).
+  - **`M06_B6`**: `crc=7579653b`, **`mean_x100=463`** (`mean_signed=-3.00`, `max_diff=142`, `px>10=15.3%`, `px>40=1.4%`, `top_mae=7.92`, **`bot_mae=1.34`** — **5.3× closer to `B1`**, crisp 2× brightness, glow localized to `P08` mask).
+- **Vita3K `M05_SINGLE` / `M05_B2B` (`ahead=2`, host Vulkan/CPU — NOT SGX timing)**: `B5_realistic` `208.0 / 206.2 ms`, `B5_nostore` `212.1 / 206.3 ms`, `B5_noprecise` `213.3 / 201.3 ms`, `M06_vxfog` `203.4 / 202.9 ms`, `M06_B6` `208.9 / 195.2 ms`.
+- **Vita3K `M06_CPU_B5` per-case uniform breakdown (`3` reps)**:
+  - `b5_b6_full`: `med=808 us`, `draws=607`, `vub_calls=299` (`19,136` B), **`fub_calls=15` (`528` B)**
+  - `b5_b5_full`: `med=909 us`, `draws=607`, `vub_calls=299` (`19,136` B), **`fub_calls=498` (`8,416` B)** — `B6` drops `483` fragment uniform reserves/copies!
+  - `b5_b6_no_draw`: `med=539 us`; `b5_b6_no_ubuf_no_draw`: `med=460 us` (`vub_calls=0 fub_calls=0`); `b5_b6_memcpy_only`: `med=114 us` (`ubuf_reserve_copy_med_us=79`, `draw_call_med_us=269`).
+- **Vita3K `M06_CPU_B1..B4` (`3` reps)**: `B1` `1,274 us`, `B2` `1,487 us`, `B3 raw` `2,171 us`, `B3 dedup` `4,080 us`, `B4` (`ge-gxm` walk) `30,238 us`.
+- **Honest `M06_CPU_MATCH` note**: `B1` and `B2` match the exact raw `0x04` command list (`9,451` PRIMs, `41,966` tris). `ge-gxm`'s `B4` callback (`ge_run_memory` with `GE_QUICK | GE_MESHES`) reports `draws=780` (`746` `GeMesh` + `34` CPU), `max_prim=2328` (`unique_prims=776`) because `raster->primitive` increments once per **batched mesh/draw**, not per raw `0x04` `PRIM`, and `tris=36068` (`tri_delta=5,898`, `-14.1%`) because `ge-gxm` filters off-screen/clipped/degenerate triangles before invoking the draw callback.
+
+### ESTIMATE — Real Physical Vita at `333/222/222/111 MHz` (NOT Gate)
+
+| Stage | PC Estimate | Basis |
+| --- | ---: | --- |
+| **GPU `B6` b2b** (GoW `11953`, main_merged, MAIN) | **`~24.5–28.5 ms`** | M0.5 `B5 = 31.52 ms`, minus `nostore` (`-2.0..2.5 ms`), `vxfog` (`-4.0..6.5 ms`), real `P08`/`P10` (`-1.5..2.5 ms`), plus compile-time `2x` doubling (`+2.5..4.5 ms`) |
+| **CPU `B1`** (command walk + state) | **`~7–12 ms`** | `75,600` words on 333 MHz Cortex-A9 with cache eviction |
+| **CPU `B2`** (walk + group + index write) | **`~10–16 ms`** | `B1` + `125,898` u16 index writes, vertices untouched |
+| **CPU `B3`** (byte-by-byte compare) | **`~7–14 ms` raw / `~10–18 ms` dedup** | `1.77 MB` raw / `1.41 MB` dedup + `qsort` (`9,451` ranges) |
+| **CPU `B4`** (`ge-gxm` `ge_run_memory` walk) | **`~60–95 ms`** | Compared to `112 ms` measured in the real game |
+| **CPU `B5`** (`B6` GXM draw issue) | **`~13.0–15.0 ms`** | M0.5 `B5` `15.71 ms` minus `483` dropped `fub` calls (`ubuf_reserve_copy` est. **`~2.0–3.5 ms`**, `15–25%`) |
+
+**ESTIMATE of real-renderer CPU work omitted by Part B (spread across cores)**:
+- Texture cache / decode / upload: `+3–8 ms` steady (`+15–30 ms` on cache misses)
+- Matrix / lighting uniform packing: `+2–5 ms`
+- Dynamic vertex / index dcache clean: `+1–3 ms`
+- Pass split / `565 KB` VRAM snapshot copy / sync: `+2–4 ms`
+- CPU-fallback draws: `+1–3 ms`
+- **Total omitted CPU work**: **`+9 to +23 ms`** steady (so even a passing `B2`/`B5` probe result is **not** a 30 fps promise).

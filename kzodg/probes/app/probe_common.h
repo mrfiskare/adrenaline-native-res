@@ -97,5 +97,7 @@ int run_probe3(void);
 int run_probe5(void);
 int run_probe_m05_a(void);
 int run_probe_m05_bc(void);
+int run_probe_m06_gpu(void);
+int run_probe_m06_cpu(void);
 
 #endif

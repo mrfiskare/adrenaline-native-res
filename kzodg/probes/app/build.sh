@@ -73,7 +73,7 @@ WRAP_FLAGS="\
 
 arm-vita-eabi-gcc -std=gnu11 -O2 -Wall -Wextra -Werror $EXTRA_DEFS \
     -I"$DIR" -I"$OUT" -I"$GXM/include" \
-    "$DIR/main.c" "$DIR/probe_common.c" "$DIR/probe_swap.c" "$DIR/probe2.c" "$DIR/probe3.c" \
+    "$DIR/main.c" "$DIR/probe_common.c" "$DIR/probe_swap.c" "$DIR/probe_cpu.c" "$DIR/probe2.c" "$DIR/probe3.c" \
     $WRAP_FLAGS -Wl,-q -Wl,--defsym,__sce_headroom=0x2000 \
     -o "$WORK/kzodg_probe.elf" \
     "$GXM/build/vita/libgegxm.a" "$GXM/build/rust/$TARGET/release/libgefront.a" \
@@ -83,7 +83,7 @@ arm-vita-eabi-gcc -std=gnu11 -O2 -Wall -Wextra -Werror $EXTRA_DEFS \
 
 vita-elf-create "$WORK/kzodg_probe.elf" "$WORK/kzodg_probe.velf"
 vita-make-fself -c "$WORK/kzodg_probe.velf" "$WORK/eboot.bin"
-vita-mksfoex -s TITLE_ID=KZODG0001 -s APP_VER=01.00 'KZODG M0.5 Probe' "$WORK/param.sfo"
+vita-mksfoex -s TITLE_ID=KZODG0001 -s APP_VER=01.00 'KZODG M0.6 Probe' "$WORK/param.sfo"
 vita-pack-vpk -s "$WORK/param.sfo" -b "$WORK/eboot.bin" \
     -a "$GXM/THIRD_PARTY.md=THIRD_PARTY.md" \
     -a "$ROOT/LICENSE=LICENSE" \

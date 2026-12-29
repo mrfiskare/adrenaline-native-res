@@ -1,6 +1,6 @@
 /* SPDX-License-Identifier: GPL-3.0-or-later */
 /* Link-time SceGxm wrapper, 1-scene recorder, and fragment shader swapper
- * for kzodg_probe M0.5. Leaves ge-gxm completely unmodified. */
+ * for kzodg_probe M0.5/M0.6. Leaves ge-gxm completely unmodified. */
 #ifndef KZODG_PROBE_SWAP_H
 #define KZODG_PROBE_SWAP_H
 
@@ -8,11 +8,15 @@
 #include <stdint.h>
 
 typedef enum {
-    SWAP_B1_BASE = 0,     /* Original ge-gxm fragment programs + uniforms */
-    SWAP_B2_NO_FRAG,      /* SCE_GXM_FRAGMENT_PROGRAM_DISABLED (vertex + tiling) */
-    SWAP_B3_FLAT,         /* Flat vertex color shader for every GE draw */
-    SWAP_B4_LOWER,        /* Simple tex*color + P10 fixed-func & hw S8D24 (LOWER BOUND) */
-    SWAP_B5_REALISTIC,    /* As B4, keeping fog / alpha-test / fb-read shaders (REALISTIC) */
+    SWAP_B1_BASE = 0,          /* Original ge-gxm fragment programs + uniforms */
+    SWAP_B2_NO_FRAG,           /* SCE_GXM_FRAGMENT_PROGRAM_DISABLED (vertex + tiling) */
+    SWAP_B3_FLAT,              /* Flat vertex color shader for every GE draw */
+    SWAP_B4_LOWER,             /* Simple tex*color + P10 fixed-func & hw S8D24 (LOWER BOUND) */
+    SWAP_B5_REALISTIC,         /* As B4, keeping fog / alpha-test / fb-read shaders (REALISTIC) */
+    SWAP_M06_B5_NOSTORE,       /* B5 without storing depth/stencil at end of scene */
+    SWAP_M06_B5_NOPRECISE,     /* B5 nostore + fog shader without "precise" */
+    SWAP_M06_VXFOG,            /* B5 nostore + half-precision vertex fog (COST ONLY) */
+    SWAP_M06_B6,               /* M0.6 B6: nostore + vxfog + 2x/texfuncs + real P08/P10 stencil */
 } SwapMode;
 
 typedef struct {
@@ -26,6 +30,13 @@ typedef struct {
     uint32_t n_p10_s8d24;
     uint32_t n_fbread_other;
     uint32_t n_fallback;
+    /* M0.6 draw breakdown */
+    uint32_t n_2x;
+    uint32_t n_tcc_rgb;
+    uint32_t n_replace;
+    uint32_t n_p08_stwrite;
+    uint32_t n_nontriv_fixedsrc;
+    uint32_t n_specular_prog;
 } SwapCounts;
 
 int probe_swap_init(SceGxmShaderPatcher *patch);
@@ -45,6 +56,8 @@ int probe_swap_replay_single(const char *tag, SceGxmContext *ctx, SwapMode mode,
 
 int probe_swap_replay_b2b(const char *tag, SceGxmContext *ctx, SwapMode mode,
                           unsigned count, unsigned ahead);
+
+int probe_swap_bench_cpu_b5(SceGxmContext *ctx, unsigned reps);
 
 const char *probe_swap_mode_name(SwapMode mode);
 
