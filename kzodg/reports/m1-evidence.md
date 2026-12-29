@@ -1,0 +1,44 @@
+# KZODG M1: evidence
+
+One recorded frame each: God of War 11953 (merged main picture), Underground
+Rivals race 17522 ULUS10007_0001. 960x544, medians. No game was running, effect
+passes are not included, the race lacks slope LOD (677 draws) and sprites in 3D (18).
+
+## PHYSICAL_VITA, 29 December 2026, 333/222/222/111 MHz
+
+Renderer: 3f34f78, `kzodg_m1.vpk` SHA-256
+`e4bdae14b73e45c68dad60a40d5dd9ec039d8f55b77be468e63b55961fed1068`, one run.
+
+| ms | God of War | Race |
+|---|---|---|
+| Two cores, per picture (96 pictures, a sixteenth of the texture bytes checked) | 22.2 | 38.3 |
+| GPU, of it vertices | 21.1, 7.8 | 21.4, 5.0 |
+| Copy the list | 2.5 | 3.2 |
+| Group, alone / beside the other core | 17.1 / 20.5 | 14.3 / 19.2 |
+| Issue alone, textures trusted / sixteenth / all bytes | 17.9 / 19.3 / 35.2 | 30.2 / 33.5 / 55.5 |
+| Issue beside the other core | 22.0 | 38.1 |
+| First picture's CPU time, of it textures | 66.8, 49.1 | 119.9, 77.4 |
+
+- Every repeat gives the same picture (crc e8239cc7, 51c9a2bb). Against Vita3K's
+  236 and 529 of 522,240 pixels are more than 24 levels apart.
+- Checking texture bytes costs 17 to 19 us per KiB, not the modelled 10.5.
+- M0.7's hang did not come back when its scenes ran again one by one. Its cause
+  is still unknown.
+- From M0.7's log: 607 sceGxmDraw calls took 8.6 ms, 14 us each.
+
+Mid-frame copies: `kzodg/probes/midcopy` 4d01256, `EBOOT.PBP` SHA-256
+`6cc2bc405ba37a3f6a3085da03ebd7480c0f97287d4e5049880ce25d460e1ddf`, one run in
+the Adrenaline installed there (8.0.2 with modified kernel, user and vsh modules).
+
+- 24 variants (inline, spliced by call, spliced by jump; TEXSYNC nowhere, before,
+  after, both; next draw covering at once or not), 20 turns each: no wrong pixel
+  in any copy, main picture unchanged.
+- Six copies, 303,104 bytes, add 0.64 ms to a frame. The clock stayed 222/111.
+- One made-up pattern in a list of its own. Not shown: copies spliced into a
+  game's list while the game is still writing it.
+
+## After that run, not on a Vita yet
+
+Only the changed part of a state is made again, and a texture is made once per
+picture. Race: 162 pixel states instead of 797, 126 full texture lookups instead
+of 793. Pictures in Vita3K 4691 equal to the pixel.

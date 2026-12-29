@@ -20,7 +20,7 @@ typedef struct {
 
 typedef struct {
     uint32_t draws, vertex_programs, fragment_programs, textures, uniform_bytes, states, scissors;
-    uint32_t looked_up, converted, converted_bytes, hashed_bytes, copied_bytes, palettes;
+    uint32_t looked_up, converted, converted_bytes, hashed_bytes, copied_bytes, palettes, remembered;
     uint32_t us_texture, us_vertex;         /* only with KzTarget.timed */
     uint32_t missing, skipped;              /* KZ_MISS_*, groups not drawn */
 } KzCounts;

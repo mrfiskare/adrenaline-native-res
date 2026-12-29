@@ -104,6 +104,11 @@ static inline void kz_blend(uint32_t mode, uint32_t fix_a, uint32_t fix_b, KzPix
     if (p->op == KZ_OP_ADD && src_hw == KZ_F_ONE && dst_hw == KZ_F_ZERO && !p->fix) p->op = KZ_OP_NONE;
 }
 
+/* The texture's own part of `missing`. */
+static inline uint32_t kz_texture_missing(const uint32_t *r) {
+    return (r[0xc6] & 4u) && (r[0xc2] >> 16 & 7u) && (r[0xc8] & 3u) != 0u ? KZ_MISS_LOD : 0u;
+}
+
 static inline void kz_pixel(const uint32_t *r, uint32_t kind, KzPixel *p) {
     memset(p, 0, sizeof *p);
     const uint32_t vt = r[0x12], through = vt >> 23 & 1u;
@@ -140,7 +145,6 @@ static inline void kz_pixel(const uint32_t *r, uint32_t kind, KzPixel *p) {
         kz_rgb(p->uniform[1], r[0xca]);
         p->uniform[1][3] = r[0xc9] >> 16 & 1u ? 2.0f : 1.0f;
         if ((r[0xc0] & 3u) == 2u && !through) p->missing |= KZ_MISS_SHADE_MAP;
-        if ((r[0xc6] & 4u) && (r[0xc2] >> 16 & 7u) && (r[0xc8] & 3u) != 0u) p->missing |= KZ_MISS_LOD;
     }
     const uint32_t lit = !through && (r[0x17] & 1u);
     p->fog = (uint8_t)(!through && ((r[0x1f] & 1u) || (lit && (r[0x5e] & 1u))));

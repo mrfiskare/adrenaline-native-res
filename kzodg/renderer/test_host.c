@@ -98,6 +98,38 @@ static void places(void) { /* model to screen, against the GE's steps one by one
     }
 }
 
+/* kz_part names every register that a half of the state reads: whatever is
+ * changed outside of it, the outcome stays. */
+static void parts(void) {
+    static uint32_t r[256], m[52];
+    KzPixel p, q; KzVertex v, w;
+    memset(&v, 0, sizeof v); memset(&w, 0, sizeof w);
+    for (uint32_t turn = 0; turn < 300u; ++turn) {
+        for (uint32_t i = 0; i < 256u; ++i) r[i] = rnd() & 0xffffffu;
+        for (uint32_t i = 0; i < 52u; ++i) m[i] = 0x3f0000u | (rnd() & 0xffffu);
+        if (turn & 1u) r[0x12] |= 0x800000u; else r[0x12] &= 0x7fffffu;
+        if (turn & 2u) r[0xd3] &= ~1u;
+        if (turn & 4u) r[0x17] |= 1u;
+        for (uint32_t kind = 0; kind < 2u; ++kind) for (uint32_t c = 0; c < 256u; ++c) {
+            if (c == 0x12u) continue;
+            const uint32_t was = r[c], part = kz_part(c) | (c == 0xb8u && turn & 1u ? KZ_VERTEX : 0u);
+            memset(&v, 0, sizeof v); memset(&w, 0, sizeof w);
+            kz_pixel(r, kind, &p); kz_vertex(r, m, &p, &v);
+            for (uint32_t bit = 0; bit < 24u; ++bit) {
+                r[c] = was ^ 1u << bit;
+                kz_pixel(r, kind, &q);
+                if (memcmp(&p, &q, sizeof p) && !(part & KZ_PIXEL)) { printf("register %02x is part of the pixel state\n", c); assert(0); }
+                if (part & KZ_VERTEX) continue;
+                memset(&w, 0, sizeof w);
+                kz_vertex(r, m, &q, &w);
+                if (memcmp(&v, &w, sizeof v)) { printf("register %02x is part of the vertex state\n", c); assert(0); }
+            }
+            r[c] = was;
+        }
+        for (uint32_t c = 0; c < 256u; ++c) assert(!kz_part(c) || kz_affects(c));
+    }
+}
+
 static void recording(const char *path) {
     static const char *const miss[KZ_MISS_COUNT] = { "shade_map", "dst_alpha", "fix_color", "blend_op", "scissor", "mask", "logic", "color_test", "flat", "morph", "sprite_3d", "stencil_step", "blend_mix", "lod" };
     FILE *f = fopen(path, "rb");
@@ -122,7 +154,7 @@ static void recording(const char *path) {
         assert(kz_program_index(&p) < 88u);
         ++fragment[kz_program_index(&p)];
         ++vertex[v.lights * 64u + v.bones * 4u + v.narrow * 2u + v.texgen];
-        for (uint32_t k = 0; k < KZ_MISS_COUNT; ++k) count[k] += p.missing >> k & 1u;
+        for (uint32_t k = 0; k < KZ_MISS_COUNT; ++k) count[k] += (p.missing | (p.textured ? kz_texture_missing(r) : 0u)) >> k & 1u;
         for (unsigned a = 0; a < v.draw_vectors; ++a) for (unsigned c = 0; c < 4u; ++c) assert(isfinite(v.draw[a][c]));
     }
     printf("  nothing=%u missing:", nothing);
@@ -136,7 +168,7 @@ static void recording(const char *path) {
 }
 
 int main(int n, char **a) {
-    textures(); blends(); places();
+    textures(); blends(); places(); parts();
     for (int i = 1; i < n; ++i) recording(a[i]);
     puts("kzodg renderer host tests pass");
     return 0;

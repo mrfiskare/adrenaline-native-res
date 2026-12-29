@@ -3,7 +3,7 @@
 #include "kz_shaders.h"
 #include <psp2/kernel/processmgr.h>
 
-enum { FRAGMENTS = 256, VERTICES = 128, TEXTURES = 1024, PALETTES = 1024, LEVELS = 8 };
+enum { FRAGMENTS = 256, VERTICES = 128, TEXTURES = 1024, PALETTES = 1024, LEVELS = 8, MEMO = 512, MEMO_WORDS = 2 + 7 + 3 * LEVELS };
 
 typedef struct { uint32_t key; SceGxmFragmentProgram *fp; uint8_t uniforms; } Fragment;
 typedef struct { uint32_t vtype, step, variant; SceGxmVertexProgram *vp; } Vertex;
@@ -19,6 +19,8 @@ typedef struct {
     uint8_t levels, used;
 } Texture;
 typedef struct { uint64_t hash; uint32_t entries; uint32_t *data; } Palette;
+/* What these registers gave earlier in the same picture. */
+typedef struct { uint32_t key[MEMO_WORDS]; uint32_t scene, change, transfer; SceGxmTexture made; } Memo;
 
 static struct {
     SceGxmShaderPatcher *patcher;
@@ -29,6 +31,7 @@ static struct {
     int slot[88][4];
     Texture textures[TEXTURES];
     Palette palettes[PALETTES];
+    Memo memo[MEMO];
     uint8_t *texels; uint32_t texel_bytes, texel_used;
     uint32_t scene, change; /* change: goes up whenever video memory gets other bytes */
 } R;
@@ -112,7 +115,7 @@ static uint64_t look(const uint8_t *p, uint32_t bytes, int check, uint64_t seed,
     return seed;
 }
 
-static int texture(Events *e, const uint32_t *r, int check, SceGxmTexture *to) {
+static int texture_made(Events *e, const uint32_t *r, int check, SceGxmTexture *to) {
     static const SceGxmTextureFormat formats[5] = {
         SCE_GXM_TEXTURE_FORMAT_U5U6U5_BGR, SCE_GXM_TEXTURE_FORMAT_U1U5U5U5_ABGR, SCE_GXM_TEXTURE_FORMAT_U4U4U4U4_ABGR,
         SCE_GXM_TEXTURE_FORMAT_U8U8U8U8_ABGR, SCE_GXM_TEXTURE_FORMAT_P8_ABGR,
@@ -217,6 +220,34 @@ static int texture(Events *e, const uint32_t *r, int check, SceGxmTexture *to) {
     return 0;
 }
 
+static int texture(Events *e, const uint32_t *r, int check, SceGxmTexture *to) {
+    uint32_t key[MEMO_WORDS] = { 0 }, h = 0, own = 0, n = 0;
+    const uint32_t levels = r[0xc6] & 4u ? (r[0xc2] >> 16 & 7u) + 1u : 1u;
+    for (uint32_t i = 0; i < 7u; ++i) key[n++] = r[0xc2 + i];
+    if ((r[0xc3] & 15u) >= 4u && (r[0xc3] & 15u) <= 7u) {
+        key[n] = r[KZ_CLUT_LOW]; key[n + 1u] = r[KZ_CLUT_HIGH];
+        own |= (r[KZ_CLUT_HIGH] >> 16 & 15u) < 8u;
+    }
+    n += 2u;
+    for (uint32_t i = 0; i < levels; ++i) {
+        key[n++] = r[0xa0 + i]; key[n++] = r[0xa8 + i]; key[n++] = r[0xb8 + i];
+        own |= (r[0xa8 + i] >> 16 & 15u) < 8u; /* in video memory: a transfer may lead elsewhere */
+    }
+    for (uint32_t i = 0; i < n; ++i) h = (h ^ key[i]) * 0x9e3779b1u ^ h >> 15;
+    Memo *m = &R.memo[(h ^ h >> 16) & (MEMO - 1u)];
+    if (m->scene == R.scene && (!own || (m->change == R.change && m->transfer == e->transfer)) && !memcmp(m->key, key, sizeof key)) {
+        *to = m->made;
+        ++e->counts->remembered;
+        return 0;
+    }
+    const int rc = texture_made(e, r, check, to);
+    if (rc) return rc;
+    e->counts->missing |= kz_texture_missing(r);
+    memcpy(m->key, key, sizeof key);
+    m->scene = R.scene; m->change = R.change; m->transfer = e->transfer; m->made = *to;
+    return 0;
+}
+
 /* ---- programs ---- */
 
 static SceGxmFragmentProgram *fragment(const KzPixel *p, int *uniforms, int *rc) {
@@ -308,7 +339,7 @@ int kz_render_open(SceGxmShaderPatcher *patcher, uint8_t *memory, uint32_t bytes
     return 0;
 }
 void kz_render_forget(void) {
-    memset(R.textures, 0, sizeof R.textures); memset(R.palettes, 0, sizeof R.palettes);
+    memset(R.textures, 0, sizeof R.textures); memset(R.palettes, 0, sizeof R.palettes); memset(R.memo, 0, sizeof R.memo);
     R.texel_used = 0;
 }
 uint32_t kz_render_texel_bytes(void) { return R.texel_used; }
@@ -383,6 +414,7 @@ int kz_render_scene(const KzTarget *to, const KzMemory *mem, const KzOut *out, c
     static KzVertex v;
     Events e = { mem, out, stats, 0, 0, 0, c };
     memset(c, 0, sizeof *c);
+    memset(&p, 0, sizeof p);
     ++R.scene;
 
     int rc = sceGxmBeginScene(ctx, 0, to->rt, NULL, NULL, NULL, to->color, to->depth);
@@ -391,39 +423,45 @@ int kz_render_scene(const KzTarget *to, const KzMemory *mem, const KzOut *out, c
     sceGxmSetTwoSidedEnable(ctx, SCE_GXM_TWO_SIDED_DISABLED);
     sceGxmSetViewport(ctx, KZ_W / 2.0f, KZ_W / 2.0f, KZ_H / 2.0f, -(KZ_H / 2.0f), 1.0f, 0.5f);
 
-    uint32_t used = 0, held_state = ~0u, held_matrices = ~0u, held_kind = ~0u, held_vtype = ~0u, held_scissor[2] = { ~0u, ~0u }, held_bone = ~0u, held_bones = 0u;
+    uint32_t used = 0, todo = 0, held_kind = ~0u, held_vtype = ~0u, held_scissor[2] = { ~0u, ~0u }, held_bone = ~0u, held_bones = 0u;
     const SceGxmVertexProgram *held_vp = NULL;
     const SceGxmFragmentProgram *held_fp = NULL;
     uint32_t held_stencil[2] = { ~0u, ~0u }, held_depth = ~0u, held_cull = ~0u;
+    float held_uniform[4][4];
+    int uniforms_there = 0;
     if (to->fill && (rc = fill(to, to->fill_color, &used)) != 0) goto end;
 #define KZ_FAIL(code) do { rc = (code); goto end; } while (0)
     for (uint32_t i = 0; i < stats->groups; ++i) {
         const KzGroup *g = &out->groups[i];
+        todo |= g->changed; /* what no draw has taken up yet, also from groups left out */
         if (!g->count) continue;
+        if (g->kind != held_kind || g->vtype != held_vtype) todo |= KZ_PIXEL | KZ_VERTEX;
         const uint32_t *r = out->pool + g->state;
-        const int new_state = g->state != held_state || g->kind != held_kind || g->vtype != held_vtype;
-        const int new_vertex = new_state || g->matrices != held_matrices;
         const uint32_t transfers = e.transfer, writes = e.write;
         events_until(&e, g->at);
         const uint8_t *base = g->kind == KZ_SPRITES ? out->corner + g->base : mem->ram + (g->base - KZ_RAM_BASE);
         if (g->kind != KZ_SPRITES && (g->base < KZ_RAM_BASE || g->base - KZ_RAM_BASE >= mem->ram_bytes)) { ++c->skipped; continue; }
 
-        if (new_state) {
+        const int new_pixel = (todo & KZ_PIXEL) || p.clear_stencil; /* its value is in the vertices */
+        if (new_pixel) {
             ++c->states;
             kz_pixel(r, g->kind, &p);
             c->missing |= p.missing;
         }
-        if (p.nothing) { held_state = g->state; held_kind = g->kind; held_vtype = g->vtype; held_matrices = ~0u; continue; }
-        if (new_state) {
+        held_kind = g->kind; held_vtype = g->vtype;
+        if (p.nothing) continue; /* its changes wait for the next one that draws */
+        if (new_pixel) {
             int uniforms = 0;
             const SceGxmFragmentProgram *fp = fragment(&p, &uniforms, &rc);
             if (!fp) goto end;
-            if (fp != held_fp) { sceGxmSetFragmentProgram(ctx, fp); held_fp = fp; ++c->fragment_programs; }
-            if (uniforms) {
+            if (fp != held_fp) { sceGxmSetFragmentProgram(ctx, fp); held_fp = fp; uniforms_there = 0; ++c->fragment_programs; }
+            if (uniforms && !(uniforms_there && !memcmp(held_uniform, p.uniform, sizeof held_uniform))) {
                 void *u = NULL;
                 if ((rc = sceGxmReserveFragmentDefaultUniformBuffer(ctx, &u)) != 0) goto end;
                 const int *slot = R.slot[kz_program_index(&p)];
                 for (int k = 0; k < 4; ++k) if (slot[k] >= 0) memcpy((float *)u + slot[k], p.uniform[k], 16);
+                memcpy(held_uniform, p.uniform, sizeof held_uniform);
+                uniforms_there = 1;
             }
             const uint32_t d = (uint32_t)p.depth_func | (uint32_t)p.depth_write << 3;
             if (d != held_depth) {
@@ -453,17 +491,18 @@ int kz_render_scene(const KzTarget *to, const KzMemory *mem, const KzOut *out, c
                 held_stencil[0] = st[0]; held_stencil[1] = st[1];
             }
         }
-        if (p.textured && (new_state || e.transfer != transfers || e.write != writes)) {
+        if (p.textured && ((todo & KZ_TEXTURE) || e.transfer != transfers || e.write != writes)) {
             const uint64_t a = to->timed ? sceKernelGetProcessTimeWide() : 0;
             SceGxmTexture t;
             const int bad = texture(&e, r, to->check, &t);
-            if (bad == -1 || bad == -6) { ++c->skipped; held_state = ~0u; continue; } /* outside what was recorded */
+            if (bad == -1 || bad == -6) { ++c->skipped; todo |= KZ_PIXEL | KZ_TEXTURE; continue; } /* outside what was recorded */
             if (bad) KZ_FAIL(-30 + bad);
             sceGxmSetFragmentTexture(ctx, 0, &t);
+            todo &= ~(uint32_t)KZ_TEXTURE;
             ++c->textures;
             if (to->timed) c->us_texture += (uint32_t)(sceKernelGetProcessTimeWide() - a);
         }
-        if (new_vertex) {
+        if (todo & (KZ_VERTEX | KZ_WORLD | KZ_VIEW | KZ_PROJ | KZ_TGEN)) {
             const uint64_t a = to->timed ? sceKernelGetProcessTimeWide() : 0;
             kz_vertex(r, out->pool + g->matrices, &p, &v);
             if (used + v.draw_vectors * 16u + v.light_vectors * 16u > to->uniform_bytes) KZ_FAIL(-24);
@@ -490,7 +529,7 @@ int kz_render_scene(const KzTarget *to, const KzMemory *mem, const KzOut *out, c
             used += bytes;
             held_bone = g->bone; held_bones = v.bones * 16u + g->bones;
         }
-        held_state = g->state; held_kind = g->kind; held_vtype = g->vtype; held_matrices = g->matrices;
+        todo &= KZ_TEXTURE; /* waits as long as nothing is textured */
         if ((rc = sceGxmSetVertexStream(ctx, 0, base)) != 0) goto end;
         if ((rc = sceGxmDraw(ctx, SCE_GXM_PRIMITIVE_TRIANGLES, SCE_GXM_INDEX_FORMAT_U16, out->index + g->first, g->count)) != 0) goto end;
         ++c->draws;

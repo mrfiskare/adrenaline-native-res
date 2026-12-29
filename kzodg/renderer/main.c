@@ -186,11 +186,11 @@ static uint32_t compare(const char *tag, unsigned color, const char *what) {
 
 static void counted(const char *tag, const char *what, const KzCounts *c) {
     probe_log("M1_COUNT tag=%s what=%s draws=%u skipped=%u missing=%04x states=%u vertex_programs=%u fragment_programs=%u textures=%u scissors=%u uniform_bytes=%u\n"
-              "M1_TEXTURE tag=%s what=%s looked_up=%u converted=%u converted_bytes=%u palettes=%u hashed_bytes=%u copied_bytes=%u us_texture=%u us_vertex=%u kept_bytes=%u\n",
+              "M1_TEXTURE tag=%s what=%s looked_up=%u converted=%u converted_bytes=%u palettes=%u hashed_bytes=%u copied_bytes=%u us_texture=%u us_vertex=%u kept_bytes=%u remembered=%u\n",
         tag, what, (unsigned)c->draws, (unsigned)c->skipped, (unsigned)c->missing, (unsigned)c->states, (unsigned)c->vertex_programs, (unsigned)c->fragment_programs,
         (unsigned)c->textures, (unsigned)c->scissors, (unsigned)c->uniform_bytes,
         tag, what, (unsigned)c->looked_up, (unsigned)c->converted, (unsigned)c->converted_bytes, (unsigned)c->palettes, (unsigned)c->hashed_bytes, (unsigned)c->copied_bytes,
-        (unsigned)c->us_texture, (unsigned)c->us_vertex, (unsigned)kz_render_texel_bytes());
+        (unsigned)c->us_texture, (unsigned)c->us_vertex, (unsigned)kz_render_texel_bytes(), (unsigned)c->remembered);
 }
 static void timed(const char *tag, const char *what, uint32_t *us, unsigned n) {
     uint32_t least, middle, most;

@@ -18,7 +18,8 @@
 
 #include "../probes/app/probe_cpu.h"
 
-enum { KZ_WORLD = 1, KZ_VIEW = 2, KZ_PROJ = 4, KZ_TGEN = 8, KZ_BONE = 16, KZ_STATE = 32 };
+enum { KZ_WORLD = 1, KZ_VIEW = 2, KZ_PROJ = 4, KZ_TGEN = 8, KZ_BONE = 16, KZ_STATE = 32,
+    KZ_PIXEL = 64, KZ_TEXTURE = 128, KZ_VERTEX = 256 /* KZ_STATE's parts, by who reads them */ };
 enum { KZ_TRIANGLES = 0, KZ_SPRITES, KZ_OTHER };
 enum {
     KZ_POOL_STATE = 0xf4, /* registers up to 0xf3 are kept with a group */
@@ -97,6 +98,20 @@ static inline int kz_affects(uint32_t op) {
     return op < KZ_POOL_STATE && kzodg_cpu_reg_affects_draw(op);
 }
 
+/* Which halves of a state a register is part of: what kz_pixel, the texture
+ * and kz_vertex read (test_host.c proves that they read nothing else). */
+static inline uint32_t kz_part(uint32_t op) {
+    uint32_t part = 0;
+    if ((op >= 0x17u && op <= 0x1bu) || (op >= 0x1du && op <= 0x24u && op != 0x20u) || op == 0x27u || op == 0x28u || op == 0x50u
+        || (op >= 0x5eu && op <= 0x62u) || op == 0x91u || op == 0x94u || op == 0x97u || op == 0x9au || op == 0x9bu || op == 0xc0u
+        || op == 0xc9u || op == 0xcau || (op >= 0xd2u && op <= 0xd5u) || (op >= 0xdbu && op <= 0xe1u) || (op >= 0xe6u && op <= 0xe9u)) part |= KZ_PIXEL;
+    if ((op >= 0xa0u && op <= 0xafu) || (op >= 0xb8u && op <= 0xbfu) || (op >= 0xc2u && op <= 0xc8u) || op == KZ_CLUT_LOW || op == KZ_CLUT_HIGH) part |= KZ_TEXTURE;
+    if ((op >= 0x17u && op <= 0x1bu) || op == 0x1eu || op == 0x1fu || (op >= 0x42u && op <= 0x4du) || op == 0x51u || (op >= 0x53u && op <= 0x9au)
+        || op == 0xc0u || op == 0xc9u || (op >= 0xcdu && op <= 0xcfu) || op == 0xd3u) part |= KZ_VERTEX;
+    if (op == 0x12u) part = KZ_PIXEL | KZ_TEXTURE | KZ_VERTEX;
+    return part;
+}
+
 static inline void kz_matrix(uint32_t *m, uint32_t *at, uint32_t n, uint32_t val, uint32_t bit, uint32_t *dirty) {
     if (*at < n) {
         if (m[*at] != val) { m[*at] = val; *dirty |= bit; }
@@ -152,7 +167,8 @@ static inline void kz_group(const uint32_t *list, uint32_t words, const uint8_t 
     memset(work, 0, sizeof(*work));
     memset(stats, 0, sizeof(*stats));
     uint8_t affects[256];
-    for (uint32_t i = 0; i < 256u; ++i) affects[i] = (uint8_t)kz_affects(i);
+    uint16_t parts[256];
+    for (uint32_t i = 0; i < 256u; ++i) { affects[i] = (uint8_t)kz_affects(i); parts[i] = (uint16_t)kz_part(i); }
 
     KzGroup *g = NULL;
     uint32_t corner = 0, n_changed = 0, many_changed = 0, matrix_dirty = 0, barrier = 0, pool = 0, indices = 0;
@@ -237,11 +253,17 @@ static inline void kz_group(const uint32_t *list, uint32_t words, const uint8_t 
         }
 
         /* Does it go on with the open group? */
-        uint32_t why_state = 0, why_matrix = 0, why_vertex = 0, start = 0;
+        uint32_t why_state = 0, why_matrix = 0, why_vertex = 0, start = 0, part = 0;
         if (g) {
             why_state = many_changed;
-            for (uint32_t k = 0; k < n_changed && !why_state; ++k)
-                why_state = st->regs[work->changed[k]] != work->held_regs[work->changed[k]];
+            part = many_changed ? KZ_PIXEL | KZ_TEXTURE | KZ_VERTEX : 0u;
+            for (uint32_t k = 0; k < n_changed; ++k) {
+                const uint32_t c = work->changed[k];
+                if (st->regs[c] == work->held_regs[c]) continue;
+                why_state = 1;
+                part |= parts[c];
+                if (c == 0xb8u && vt >> 23 & 1u) part |= KZ_VERTEX; /* the texture's size scales its coordinates */
+            }
             const uint32_t bones = (vt >> 9) & 3u ? ((vt >> 14) & 7u) + 1u : 0u;
             if (matrix_dirty) {
                 if ((matrix_dirty & KZ_WORLD) && memcmp(st->world, work->held.world, sizeof st->world)) why_matrix |= KZ_WORLD;
@@ -278,11 +300,12 @@ static inline void kz_group(const uint32_t *list, uint32_t words, const uint8_t 
             n->base = kind == KZ_SPRITES ? corner : vaddr; n->vtype = vt;
             n->size = (uint16_t)size; n->step = (uint16_t)step;
             n->kind = (uint16_t)kind; n->bones = (uint16_t)bones;
-            n->changed = first ? 63u : why_matrix | (why_state ? KZ_STATE : 0u);
+            n->changed = (uint16_t)(first ? 0xffffu : why_matrix | (why_state ? KZ_STATE : 0u) | part);
             if (first || why_state) {
                 n->state = pool;
                 memcpy(out->pool + pool, st->regs, KZ_POOL_STATE * 4u);
-                memcpy(work->held_regs, st->regs, KZ_POOL_STATE * 4u);
+                if (first || many_changed) memcpy(work->held_regs, st->regs, KZ_POOL_STATE * 4u);
+                else for (uint32_t k = 0; k < n_changed; ++k) work->held_regs[work->changed[k]] = st->regs[work->changed[k]];
                 pool += KZ_POOL_STATE;
                 stats->state_sets++;
             } else n->state = g->state;
