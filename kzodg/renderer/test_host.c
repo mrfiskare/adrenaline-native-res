@@ -12,7 +12,8 @@ static uint16_t indices[1u << 20];
 static uint32_t pool[1u << 22];
 static uint8_t corner[1u << 20];
 static KzWork work;
-static const KzOut out = { groups, 16384, indices, 1u << 20, pool, 1u << 22, corner, sizeof corner };
+static KzTransfer transfers[4096];
+static const KzOut out = { transfers, 4096, groups, 16384, indices, 1u << 20, pool, 1u << 22, corner, sizeof corner };
 
 static uint32_t rnd(void) { static uint32_t s = 1; s ^= s << 13; s ^= s >> 17; s ^= s << 5; return s; }
 
@@ -101,7 +102,7 @@ static void recording(const char *path) {
     static const char *const miss[KZ_MISS_COUNT] = { "shade_map", "dst_alpha", "fix_color", "blend_op", "scissor", "mask", "logic", "color_test", "flat", "morph", "sprite_3d", "stencil_step", "blend_mix", "lod" };
     FILE *f = fopen(path, "rb");
     uint32_t h[8];
-    assert(f && fread(h, 4, 8, f) == 8 && h[0] == 0x46504547u);
+    assert(f && fread(h, 4, 8, f) == 8 && (h[0] == 0x46504547u || h[0] == 0x314d5a4bu));
     uint8_t *mem = malloc(h[1]);
     assert(mem && fread(mem, 1, h[1], f) == h[1]);
     fclose(f);
@@ -109,6 +110,9 @@ static void recording(const char *path) {
     kz_group((const uint32_t *)(void *)mem, h[3], mem, h[1], 0x08000000u, h[6], 1, &work, &out, &s);
     printf("%s prims=%u groups=%u sprites=%u other=%u bad=%u overflow=%u split state=%u matrix=%u vertex=%u barrier=%u\n", path, s.prims, s.groups, s.sprites, s.other, s.bad_index, s.overflow, s.split_state, s.split_matrix, s.split_vertex, s.split_barrier);
     assert(!s.overflow);
+    uint64_t moved = 0;
+    for (uint32_t i = 0; i < s.transfers; ++i) moved += (uint64_t)transfers[i].row * transfers[i].rows;
+    printf("  transfers=%u bytes=%llu\n", s.transfers, (unsigned long long)moved);
     uint32_t count[KZ_MISS_COUNT] = { 0 }, fragment[88] = { 0 }, vertex[1024] = { 0 }, nothing = 0;
     for (uint32_t i = 0; i < s.groups; ++i) {
         KzPixel p; KzVertex v;

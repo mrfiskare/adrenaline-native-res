@@ -25,7 +25,13 @@ int main(void) {
     int rc_gpu = 0, rc_cpu = 0;
 #ifndef PROBE_ONLY_PIPE /* for a quick look in Vita3K */
     rc_gpu = run_probe_m06_gpu();
+#ifndef PROBE_ONLY_PREPARE
     rc_cpu = run_probe_m06_cpu();
+#endif
+#endif
+#ifdef PROBE_ONLY_PREPARE /* recordings for kzodg/renderer, on a PC */
+    rc = rc_gpu;
+    goto done;
 #endif
     int rc_gow = run_probe_m07_pipe("gow", PROBE_GEP_PATH, 20u);
     int rc_nfs = run_probe_m07_pipe("nfs", PROBE_NFS_GEP_PATH, 30u);

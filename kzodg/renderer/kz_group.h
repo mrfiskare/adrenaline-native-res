@@ -49,10 +49,19 @@ typedef struct {
     uint32_t split_state, split_matrix, split_vertex, split_barrier;
     uint32_t vertex_only;   /* splits the vertices' place alone is to blame for */
     uint32_t matrix_sets, bone_sets, state_sets;
-    uint32_t pool_words, bad_index, overflow, corner_bytes;
+    uint32_t pool_words, bad_index, overflow, corner_bytes, transfers;
 } KzStats;
 
+/* A copy the list has the GE make, often how a game brings a texture from RAM. */
 typedef struct {
+    uint32_t at;                  /* place in the list, in words */
+    uint32_t from, to;            /* guest addresses of the first byte */
+    uint32_t row, rows;           /* bytes, rows */
+    uint32_t from_pitch, to_pitch;
+} KzTransfer;
+
+typedef struct {
+    KzTransfer *transfers; uint32_t transfer_cap;
     KzGroup *groups; uint32_t group_cap;
     uint16_t *index;  uint32_t index_cap;
     uint32_t *pool;   uint32_t pool_cap;
@@ -169,7 +178,18 @@ static inline void kz_group(const uint32_t *list, uint32_t words, const uint8_t 
             case 0x3du: kz_matrix(st->view, &st->view_idx, 12u, val, KZ_VIEW, &matrix_dirty); continue;
             case 0x3fu: kz_matrix(st->proj, &st->proj_idx, 16u, val, KZ_PROJ, &matrix_dirty); continue;
             case 0x41u: kz_matrix(st->tgen, &st->tgen_idx, 12u, val, KZ_TGEN, &matrix_dirty); continue;
-            case 0xeau: barrier = 1; continue; /* a transfer may change what later draws read */
+            case 0xeau: { /* it may change what later draws read */
+                const uint32_t *r = st->regs, bytes = val & 1u ? 4u : 2u;
+                if (stats->transfers == out->transfer_cap) { stats->overflow = 1; return; }
+                KzTransfer *t = &out->transfers[stats->transfers++];
+                t->at = i;
+                t->from_pitch = (r[0xb3] & 0x7ffu) * bytes; t->to_pitch = (r[0xb5] & 0x7ffu) * bytes;
+                t->row = ((r[0xee] & 0x3ffu) + 1u) * bytes; t->rows = (r[0xee] >> 10 & 0x3ffu) + 1u;
+                t->from = ((r[0xb2] & 0xfffff0u) | (r[0xb3] & 0xff0000u) << 8) + (r[0xeb] >> 10 & 0x3ffu) * t->from_pitch + (r[0xeb] & 0x3ffu) * bytes;
+                t->to = ((r[0xb4] & 0xfffff0u) | (r[0xb5] & 0xff0000u) << 8) + (r[0xec] >> 10 & 0x3ffu) * t->to_pitch + (r[0xec] & 0x3ffu) * bytes;
+                barrier = 1;
+                continue;
+            }
             case 0xf0u: case 0xf1u: continue;
             case 0xc4u:
                 for (uint32_t k = 0; k < 2u; ++k) if (st->regs[KZ_CLUT_LOW + k] != st->regs[0xb0u + k]) {

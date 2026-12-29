@@ -1,0 +1,321 @@
+/* SPDX-License-Identifier: GPL-3.0-or-later */
+/* KZODG M1: draws the main picture of recorded PSP frames at 960x544, without
+ * a game. For each recording: the picture itself against the PSP-sized one,
+ * the time of each step alone, then both CPU halves on two cores as a game
+ * would run them. No wait is without an end, and each step is in the log
+ * before it starts. */
+#include "../probes/app/probe_common.h"
+#include "kz_render.h"
+#include <psp2/io/fcntl.h>
+#include <psp2/kernel/processmgr.h>
+#include <psp2/kernel/threadmgr.h>
+#include <stdlib.h>
+
+enum { SLOTS = 3, GROUPS = 8192, INDICES = 384 * 1024, POOL = 512 * 1024, CORNERS = 512 * 1024, UNIFORMS = 1536 * 1024, TRANSFERS = 2048,
+       TEXELS = 12 * 1024 * 1024, NOTE_V = 8, NOTE_F = 9, PATIENCE = 5000000, REPS = 32 };
+
+typedef struct { uint32_t magic, memory, rows, words, writes, blobs, address, display; } Header;
+typedef struct {
+    KzGroup *groups; uint32_t *pool; KzTransfer *transfers; uint32_t *list;
+    ProbeBlock index, corner, uniforms;
+    KzOut out; KzStats stats;
+    KzWork work;
+} Slot;
+
+static struct {
+    Header h;
+    ProbeBlock ram, texels, color[2], depth;
+    uint8_t *vram, *vram_start, *blobs;
+    KzWrite *writes;
+    uint32_t *reference, *picture;
+    Slot slot[SLOTS];
+    SceGxmRenderTarget *rt;
+    SceGxmColorSurface surface[2];
+    SceGxmDepthStencilSurface ds;
+    volatile uint32_t *nv, *nf;
+    uint32_t pictures;            /* issued so far: the value their notifications get */
+    uint32_t group_us[128], issue_us[128];
+    SceUID ready, free;
+    uint32_t count, start_value;
+    volatile int stop, failed;
+    int fill;                     /* the list never clears the color: starts from black, as recorded */
+} S;
+
+static uint32_t now(void) { return (uint32_t)sceKernelGetProcessTimeWide(); }
+
+/* The GPU or a thread is stuck: nothing may be freed or finished any more. */
+static void give_up(const char *where) {
+    probe_log("STUCK at=%s vertex=%u fragment=%u issued=%u\nDONE rc=-99 cleanup=0\n", where, (unsigned)*S.nv, (unsigned)*S.nf, (unsigned)S.pictures);
+    sceKernelExitProcess(1);
+    for (;;) sceKernelDelayThread(1000000);
+}
+static void gpu_done(uint32_t value, const char *where) { if (probe_wait_notify(S.nf, value, PATIENCE) < 0) give_up(where); }
+
+static void group(Slot *s) {
+    memcpy(s->list, S.ram.ptr, S.h.words * 4u); /* the PSP's memory is not cached: read once */
+    kz_group(s->list, S.h.words, S.ram.ptr, S.h.memory, KZ_RAM_BASE, S.h.address, 1, &s->work, &s->out, &s->stats);
+}
+static int issue(Slot *s, unsigned color, int check, int timed, KzCounts *c) {
+    const KzMemory m = { S.ram.ptr, S.h.memory, S.vram, S.writes, S.h.writes, S.blobs, S.h.blobs };
+    ++S.pictures;
+    const SceGxmNotification v = { .address = S.nv, .value = S.pictures }, f = { .address = S.nf, .value = S.pictures };
+    const KzTarget t = { g_gpu.ctx, S.rt, &S.surface[color], &S.ds, s->uniforms.ptr, UNIFORMS, check, timed, S.fill, 0, &v, &f };
+    return kz_render_scene(&t, &m, &s->out, &s->stats, c);
+}
+
+static int part(SceUID fd, void *to, uint32_t bytes) {
+    for (uint32_t at = 0; at < bytes;) {
+        const uint32_t n = bytes - at > 1024u * 1024u ? 1024u * 1024u : bytes - at;
+        if (sceIoRead(fd, (uint8_t *)to + at, n) != (int)n) return -1;
+        at += n;
+    }
+    return 0;
+}
+static int load(const char *path) {
+    SceUID fd = sceIoOpen(path, SCE_O_RDONLY, 0);
+    if (fd < 0) return 1;
+    int rc = -2;
+    if (part(fd, &S.h, sizeof S.h) || S.h.magic != 0x314d5a4bu || S.h.memory > 8u * 1024u * 1024u || S.h.words > S.h.memory / 4u || S.h.writes > 65536u || S.h.blobs > 4u * 1024u * 1024u) goto done;
+    rc = probe_alloc_block("kz-ram", S.h.memory + 256u, PROBE_MEM_MAIN_RW, &S.ram, NULL);
+    if (rc) goto done;
+    rc = -3;
+    S.vram = malloc(KZ_VRAM); S.vram_start = malloc(KZ_VRAM);
+    S.writes = malloc(S.h.writes * sizeof(KzWrite) + 1u); S.blobs = malloc(S.h.blobs + 1u);
+    S.reference = malloc(480u * 272u * 4u); S.picture = malloc(KZ_W * KZ_H * 4u);
+    if (!S.vram || !S.vram_start || !S.writes || !S.blobs || !S.reference || !S.picture) goto done;
+    if (part(fd, S.ram.ptr, S.h.memory) || part(fd, S.writes, S.h.writes * (uint32_t)sizeof(KzWrite)) || part(fd, S.blobs, S.h.blobs)
+        || part(fd, S.vram_start, KZ_VRAM) || part(fd, S.reference, 480u * 272u * 4u)) goto done;
+    memcpy(S.vram, S.vram_start, KZ_VRAM);
+    rc = 0;
+done:
+    sceIoClose(fd);
+    return rc;
+}
+
+static int open_all(void) {
+    int rc;
+    for (unsigned i = 0; i < SLOTS; ++i) {
+        Slot *s = &S.slot[i];
+        s->groups = malloc(GROUPS * sizeof(KzGroup)); s->pool = malloc(POOL * 4u); s->transfers = malloc(TRANSFERS * sizeof(KzTransfer));
+        s->list = malloc(S.h.words * 4u + 4u);
+        if (!s->groups || !s->pool || !s->transfers || !s->list) return -4;
+        if ((rc = probe_alloc_block("kz-index", INDICES * 2u, PROBE_MEM_MAIN_RW, &s->index, NULL)) != 0) return rc;
+        if ((rc = probe_alloc_block("kz-corner", CORNERS, PROBE_MEM_MAIN_RW, &s->corner, NULL)) != 0) return rc;
+        if ((rc = probe_alloc_block("kz-uniform", UNIFORMS, PROBE_MEM_MAIN_RW, &s->uniforms, NULL)) != 0) return rc;
+        s->out = (KzOut){ s->transfers, TRANSFERS, s->groups, GROUPS, s->index.ptr, INDICES, s->pool, POOL, s->corner.ptr, CORNERS };
+    }
+    if ((rc = probe_alloc_block("kz-texels", TEXELS, PROBE_MEM_MAIN_RW, &S.texels, NULL)) != 0) return rc;
+    if ((rc = probe_alloc_block("kz-depth", KZ_PITCH * KZ_H * 4u, PROBE_MEM_MAIN_RW, &S.depth, NULL)) != 0) return rc;
+    for (unsigned i = 0; i < 2u; ++i) {
+        if ((rc = probe_alloc_block("kz-color", KZ_PITCH * KZ_H * 4u, PROBE_MEM_MAIN_RW, &S.color[i], NULL)) != 0) return rc;
+        if ((rc = sceGxmColorSurfaceInit(&S.surface[i], SCE_GXM_COLOR_FORMAT_U8U8U8U8_ABGR, SCE_GXM_COLOR_SURFACE_LINEAR, SCE_GXM_COLOR_SURFACE_SCALE_NONE,
+            SCE_GXM_OUTPUT_REGISTER_SIZE_32BIT, KZ_W, KZ_H, KZ_PITCH, S.color[i].ptr)) != 0) return rc;
+    }
+    if ((rc = sceGxmDepthStencilSurfaceInit(&S.ds, SCE_GXM_DEPTH_STENCIL_FORMAT_S8D24, SCE_GXM_DEPTH_STENCIL_SURFACE_TILED, KZ_PITCH, S.depth.ptr, NULL)) != 0) return rc;
+    sceGxmDepthStencilSurfaceSetBackgroundDepth(&S.ds, 0.5f); /* the PSP's depth 0 */
+    SceGxmRenderTargetParams rt;
+    memset(&rt, 0, sizeof rt);
+    rt.width = KZ_W; rt.height = KZ_H; rt.scenesPerFrame = 1; rt.driverMemBlock = -1; rt.multisampleMode = SCE_GXM_MULTISAMPLE_NONE;
+    if ((rc = sceGxmCreateRenderTarget(&rt, &S.rt)) != 0) return rc;
+    S.nv = sceGxmGetNotificationRegion() + NOTE_V; S.nf = sceGxmGetNotificationRegion() + NOTE_F;
+    *S.nv = *S.nf = 0;
+    return kz_render_open(g_gpu.patch, S.texels.ptr, TEXELS);
+}
+static void close_all(void) {
+    if (S.nf && S.pictures) gpu_done(S.pictures, "close");
+    probe_gpu_reset_context(); /* nothing the context still has bound may go before it is new */
+    kz_render_close();
+    if (S.rt) sceGxmDestroyRenderTarget(S.rt);
+    ProbeBlock *const blocks[] = { &S.ram, &S.texels, &S.color[0], &S.color[1], &S.depth };
+    for (unsigned i = 0; i < sizeof blocks / sizeof blocks[0]; ++i) if (blocks[i]->ptr) probe_free_block(blocks[i]);
+    for (unsigned i = 0; i < SLOTS; ++i) {
+        Slot *s = &S.slot[i];
+        if (s->index.ptr) probe_free_block(&s->index);
+        if (s->corner.ptr) probe_free_block(&s->corner);
+        if (s->uniforms.ptr) probe_free_block(&s->uniforms);
+        free(s->groups); free(s->pool); free(s->transfers); free(s->list);
+    }
+    free(S.vram); free(S.vram_start); free(S.writes); free(S.blobs); free(S.reference); free(S.picture);
+    memset(&S, 0, sizeof S);
+}
+
+static void show(unsigned color) {
+    uint32_t *to = g_gpu.display[g_gpu.back];
+    for (unsigned y = 0; y < KZ_H; ++y) memcpy(to + y * KZ_W, (const uint32_t *)S.color[color].ptr + y * KZ_PITCH, KZ_W * 4u);
+    if (sceGxmDisplayQueueAddEntry(g_gpu.display_sync[g_gpu.back ^ 1u], g_gpu.display_sync[g_gpu.back], &g_gpu.display[g_gpu.back])) return;
+    g_gpu.displayed = 1;
+    g_gpu.back ^= 1u;
+}
+
+/* Against the picture at the PSP's size: each 2x2 of ours averaged. */
+static uint32_t compare(const char *tag, unsigned color, const char *what) {
+    const uint32_t *c = S.color[color].ptr;
+    for (unsigned y = 0; y < KZ_H; ++y) memcpy(S.picture + y * KZ_W, c + y * KZ_PITCH, KZ_W * 4u);
+    uint64_t sum = 0;
+    uint32_t far = 0;
+    for (unsigned y = 0; y < 272u; ++y) for (unsigned x = 0; x < 480u; ++x) {
+        const uint32_t *p = S.picture + 2u * y * KZ_W + 2u * x, want = S.reference[y * 480u + x];
+        uint32_t most = 0;
+        for (unsigned k = 0; k < 24u; k += 8u) {
+            const int have = (int)((p[0] >> k & 255u) + (p[1] >> k & 255u) + (p[KZ_W] >> k & 255u) + (p[KZ_W + 1u] >> k & 255u) + 2u) / 4;
+            const uint32_t d = (uint32_t)abs(have - (int)(want >> k & 255u));
+            sum += d;
+            if (d > most) most = d;
+        }
+        far += most > 24u;
+    }
+    const uint32_t crc = probe_crc32((const uint8_t *)S.picture, KZ_W * KZ_H * 4u);
+    probe_log("M1_PICTURE tag=%s what=%s crc=%08x mean_diff_x100=%u far_pixels=%u of 130560\n", tag, what, (unsigned)crc, (unsigned)(sum * 100u / (480u * 272u * 3u)), (unsigned)far);
+    return crc;
+}
+
+static void counted(const char *tag, const char *what, const KzCounts *c) {
+    probe_log("M1_COUNT tag=%s what=%s draws=%u skipped=%u missing=%04x states=%u vertex_programs=%u fragment_programs=%u textures=%u scissors=%u uniform_bytes=%u\n"
+              "M1_TEXTURE tag=%s what=%s looked_up=%u converted=%u converted_bytes=%u palettes=%u hashed_bytes=%u copied_bytes=%u us_texture=%u us_vertex=%u kept_bytes=%u\n",
+        tag, what, (unsigned)c->draws, (unsigned)c->skipped, (unsigned)c->missing, (unsigned)c->states, (unsigned)c->vertex_programs, (unsigned)c->fragment_programs,
+        (unsigned)c->textures, (unsigned)c->scissors, (unsigned)c->uniform_bytes,
+        tag, what, (unsigned)c->looked_up, (unsigned)c->converted, (unsigned)c->converted_bytes, (unsigned)c->palettes, (unsigned)c->hashed_bytes, (unsigned)c->copied_bytes,
+        (unsigned)c->us_texture, (unsigned)c->us_vertex, (unsigned)kz_render_texel_bytes());
+}
+static void timed(const char *tag, const char *what, uint32_t *us, unsigned n) {
+    uint32_t least, middle, most;
+    probe_stats_minmax_u32(us, n, &least, &middle, &most);
+    probe_log("M1_TIME tag=%s what=%s n=%u min_us=%u med_us=%u max_us=%u\n", tag, what, n, (unsigned)least, (unsigned)middle, (unsigned)most);
+}
+
+/* The first half's thread: groups picture after picture, on the second core. */
+static int grouping(SceSize bytes, void *data) {
+    (void)bytes; (void)data;
+    for (uint32_t n = 0; n < S.count && !S.stop; ++n) {
+        SceUInt patience = PATIENCE;
+        if (sceKernelWaitSema(S.free, 1, &patience) < 0) { S.failed = 1; break; }
+        /* The GPU reads a slot's indices until its picture is done. */
+        if (n >= SLOTS && probe_wait_notify(S.nf, S.start_value + n - SLOTS + 1u, PATIENCE) < 0) { S.failed = 2; break; }
+        const uint32_t a = now();
+        group(&S.slot[n % SLOTS]);
+        S.group_us[n] = now() - a;
+        sceKernelSignalSema(S.ready, 1);
+    }
+    return 0;
+}
+static int two_cores(const char *tag, int check, unsigned count) {
+    KzCounts c;
+    int rc = 0;
+    S.count = count; S.start_value = S.pictures; S.stop = S.failed = 0;
+    S.ready = sceKernelCreateSema("kz-ready", 0, 0, SLOTS, NULL);
+    S.free = sceKernelCreateSema("kz-free", 0, SLOTS, SLOTS, NULL);
+    const SceUID thread = sceKernelCreateThread("kz-group", grouping, sceKernelGetThreadCurrentPriority(), 0x10000, 0, SCE_KERNEL_CPU_MASK_USER_1, NULL);
+    if (S.ready < 0 || S.free < 0 || thread < 0) return -5;
+    sceKernelChangeThreadCpuAffinityMask(sceKernelGetThreadId(), SCE_KERNEL_CPU_MASK_USER_0);
+    sceKernelStartThread(thread, 0, NULL);
+    uint32_t start = 0;
+    const uint32_t warm = 4u;
+    for (uint32_t n = 0; n < count && !rc; ++n) {
+        SceUInt patience = PATIENCE;
+        if (sceKernelWaitSema(S.ready, 1, &patience) < 0) give_up("ready");
+        if (n == warm) { gpu_done(S.start_value + n, "warm"); start = now(); }
+        if (n >= 2u) gpu_done(S.start_value + n - 1u, "ahead"); /* two pictures under way at most */
+        const uint32_t a = now();
+        rc = issue(&S.slot[n % SLOTS], n & 1u, check, 0, &c);
+        S.issue_us[n] = now() - a;
+        sceKernelSignalSema(S.free, 1);
+    }
+    S.stop = 1;
+    if (!rc) gpu_done(S.start_value + count, "last");
+    const uint32_t us = now() - start;
+    sceKernelSignalSema(S.free, 1);
+    SceUInt patience = 2u * PATIENCE;
+    if (sceKernelWaitThreadEnd(thread, NULL, &patience) < 0) give_up("thread");
+    sceKernelDeleteThread(thread); sceKernelDeleteSema(S.ready); sceKernelDeleteSema(S.free);
+    if (S.failed) give_up(S.failed == 1 ? "free slot" : "slot's picture");
+    if (rc) return rc;
+    probe_log("M1_TWO_CORES tag=%s check=%d pictures=%u us_per_picture=%u\n", tag, check, (unsigned)(count - warm), (unsigned)(us / (count - warm)));
+    char what[32];
+    memcpy(what, "two_cores_group", 16); timed(tag, what, S.group_us + warm, count - warm);
+    memcpy(what, "two_cores_issue", 16); timed(tag, what, S.issue_us + warm, count - warm);
+    return 0;
+}
+
+static int run(const char *tag, const char *path, uint32_t picture) {
+    int rc;
+    uint32_t us[5][REPS], crc;
+    KzCounts c;
+    const unsigned reps = g_gpu.fast_mode ? 3u : 30u;
+    Slot *s = &S.slot[0];
+    memset(&S, 0, sizeof S);
+    probe_log("STEP tag=%s load\n", tag);
+    if ((rc = load(path)) != 0) { probe_log("M1_SKIP tag=%s rc=%d\n", tag, rc); if (rc < 0) close_all(); return rc < 0 ? rc : 0; }
+    if ((rc = open_all()) != 0) goto done;
+    probe_set_game_clocks();
+    probe_log_clocks(tag);
+    probe_log_memory(tag);
+
+    probe_log("STEP tag=%s group\n", tag);
+    group(s);
+    if (s->stats.overflow) { rc = -6; goto done; }
+    S.fill = 1;
+    for (uint32_t i = 0; i < s->stats.groups; ++i) if ((s->pool[s->groups[i].state + 0xd3u] & 0x101u) == 0x101u) S.fill = 0;
+    probe_log("M1_GROUPS tag=%s prims=%u groups=%u indices=%u sprites=%u other=%u bad=%u transfers=%u writes=%u corner_bytes=%u pool_words=%u\n", tag, (unsigned)s->stats.prims,
+        (unsigned)s->stats.groups, (unsigned)s->stats.indices, (unsigned)s->stats.sprites, (unsigned)s->stats.other, (unsigned)s->stats.bad_index, (unsigned)s->stats.transfers,
+        (unsigned)S.h.writes, (unsigned)s->stats.corner_bytes, (unsigned)s->stats.pool_words);
+    probe_log("STEP tag=%s first picture\n", tag);
+    uint32_t a = now();
+    if ((rc = issue(s, 0, 2, 1, &c)) != 0) goto done;
+    a = now() - a;
+    counted(tag, "first", &c);
+    probe_log("STEP tag=%s first picture on the GPU, cpu_us=%u\n", tag, (unsigned)a);
+    gpu_done(S.pictures, "first");
+    crc = compare(tag, 0, "first");
+    show(0);
+    if (g_gpu.dump_pixels) probe_write_pixf_rect(picture, S.picture, KZ_W, KZ_H, KZ_W);
+
+    probe_log("STEP tag=%s each step alone\n", tag);
+    for (int check = 0; check < 3; ++check) {
+        static const char *const issue_name[3] = { "issue_trusted", "issue_sixteenth", "issue_all_bytes" }, *const count_name[3] = { "trusted", "sixteenth", "all_bytes" };
+        for (unsigned k = 0; k < reps; ++k) {
+            a = now(); memcpy(s->list, S.ram.ptr, S.h.words * 4u); us[0][k] = now() - a;
+            a = now(); kz_group(s->list, S.h.words, S.ram.ptr, S.h.memory, KZ_RAM_BASE, S.h.address, 1, &s->work, &s->out, &s->stats); us[1][k] = now() - a;
+            a = now(); rc = issue(s, 1, check, 0, &c); us[2][k] = now() - a;
+            if (rc) goto done;
+            a = now();
+            if (probe_wait_notify(S.nv, S.pictures, PATIENCE) < 0) give_up("vertices");
+            us[3][k] = now() - a;
+            gpu_done(S.pictures, "pixels"); us[4][k] = now() - a;
+        }
+        if (!check) { timed(tag, "list_copy", us[0], reps); timed(tag, "group", us[1], reps); timed(tag, "gpu_vertices", us[3], reps); timed(tag, "gpu_all", us[4], reps); }
+        timed(tag, issue_name[check], us[2], reps);
+        if ((rc = issue(s, 1, check, 1, &c)) != 0) goto done;
+        gpu_done(S.pictures, "counted");
+        counted(tag, count_name[check], &c);
+    }
+    const uint32_t again = compare(tag, 1, "repeated");
+    if (g_gpu.dump_pixels && again != crc) probe_write_pixf_rect(picture + 2u, S.picture, KZ_W, KZ_H, KZ_W);
+    if (again != crc) probe_log("M1_NOTE tag=%s the repeated picture differs from the first\n", tag);
+
+    probe_log("STEP tag=%s two cores\n", tag);
+    if ((rc = two_cores(tag, 1, g_gpu.fast_mode ? 10u : 100u)) != 0) goto done;
+    if (compare(tag, 1, "two_cores") != crc) probe_log("M1_NOTE tag=%s the two cores' picture differs from the first\n", tag);
+done:
+    if (rc) probe_log("M1_FAIL tag=%s rc=%08x\n", tag, (unsigned)rc);
+    probe_log("STEP tag=%s close\n", tag);
+    close_all();
+    return rc;
+}
+
+int main(void) {
+    probe_log_init();
+    probe_set_game_clocks();
+    int rc = probe_gpu_init(), clean;
+    probe_log("INIT rc=%d\n", rc);
+    if (!rc) {
+        probe_present_clear(0xff203040u);
+        rc = run("gow", "ux0:data/kzodg0001_gow.kzm", 40u);
+        const int race = run("race", "ux0:data/kzodg0001_nfs.kzm", 41u);
+        if (!rc) rc = race;
+    }
+    probe_log("STOP rc=%d\n", rc);
+    clean = probe_gpu_shutdown();
+    probe_log("DONE rc=%d cleanup=%d\n", rc, clean);
+    sceKernelExitProcess(rc || clean ? 1 : 0);
+    return 0;
+}

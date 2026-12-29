@@ -1,0 +1,48 @@
+/* SPDX-License-Identifier: GPL-3.0-or-later */
+/* The renderer's second half: tells GXM to draw kz_group.h's groups. */
+#ifndef KZODG_RENDER_H
+#define KZODG_RENDER_H
+
+#include "kz_state.h"
+#include <psp2/gxm.h>
+
+enum { KZ_W = 960, KZ_H = 544, KZ_PITCH = 1024, KZ_VRAM = 2 * 1024 * 1024, KZ_RAM_BASE = 0x08000000 };
+
+/* Bytes a recording puts into video memory before a place in the list. */
+typedef struct { uint32_t at, to, size, pitch, rows, from; } KzWrite;
+
+typedef struct {
+    uint8_t *ram; uint32_t ram_bytes;       /* the PSP's memory from KZ_RAM_BASE, mapped for the GPU */
+    uint8_t *vram;                          /* 2 MiB, for the CPU only */
+    const KzWrite *writes; uint32_t write_count;
+    const uint8_t *blobs; uint32_t blob_bytes;
+} KzMemory;
+
+typedef struct {
+    uint32_t draws, vertex_programs, fragment_programs, textures, uniform_bytes, states, scissors;
+    uint32_t looked_up, converted, converted_bytes, hashed_bytes, copied_bytes, palettes;
+    uint32_t us_texture, us_vertex;         /* only with KzTarget.timed */
+    uint32_t missing, skipped;              /* KZ_MISS_*, groups not drawn */
+} KzCounts;
+
+typedef struct {
+    SceGxmContext *ctx;
+    SceGxmRenderTarget *rt;
+    const SceGxmColorSurface *color;
+    const SceGxmDepthStencilSurface *depth;
+    uint8_t *uniforms; uint32_t uniform_bytes; /* the GPU's, for this picture alone */
+    int check;                              /* 0: kept textures are trusted, 1: read a sixteenth, 2: read all */
+    int timed;
+    int fill; uint32_t fill_color;           /* starts from this color, for a list that relies on what the buffer held */
+    const SceGxmNotification *vertex_note, *fragment_note;
+} KzTarget;
+
+/* `texels`: memory of the GPU's that converted textures are kept in. */
+int kz_render_open(SceGxmShaderPatcher *patcher, uint8_t *texels, uint32_t texel_bytes);
+void kz_render_close(void);                 /* only once the GPU is done and the context is new */
+void kz_render_forget(void);                /* drops the kept textures */
+uint32_t kz_render_texel_bytes(void);
+/* One scene. The list's transfers and `mem->writes` are applied to mem->vram on the way. */
+int kz_render_scene(const KzTarget *to, const KzMemory *mem, const KzOut *out, const KzStats *stats, KzCounts *counts);
+
+#endif

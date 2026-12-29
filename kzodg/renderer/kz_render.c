@@ -1,0 +1,499 @@
+/* SPDX-License-Identifier: GPL-3.0-or-later */
+#include "kz_render.h"
+#include "kz_shaders.h"
+#include <psp2/kernel/processmgr.h>
+
+enum { FRAGMENTS = 256, VERTICES = 128, TEXTURES = 1024, PALETTES = 1024, LEVELS = 8 };
+
+typedef struct { uint32_t key; SceGxmFragmentProgram *fp; uint8_t uniforms; } Fragment;
+typedef struct { uint32_t vtype, step, variant; SceGxmVertexProgram *vp; } Vertex;
+/* A converted texture: found by where its bytes are and how they are read,
+ * right as long as they hash to the same. */
+typedef struct {
+    uint32_t key[4];
+    uint64_t hash;
+    uint32_t looked;      /* the scene that last looked at its bytes */
+    uint8_t *data;
+    uint32_t bytes;
+    uint8_t levels, used;
+} Texture;
+typedef struct { uint64_t hash; uint32_t entries; uint32_t *data; } Palette;
+
+static struct {
+    SceGxmShaderPatcher *patcher;
+    SceGxmShaderPatcherId vid[36], fid[88];
+    Fragment fragments[FRAGMENTS];
+    Vertex vertices[VERTICES];
+    unsigned nvertices;
+    int slot[88][4];
+    Texture textures[TEXTURES];
+    Palette palettes[PALETTES];
+    uint8_t *texels; uint32_t texel_bytes, texel_used;
+    uint32_t scene;
+} R;
+
+/* ---- memory ---- */
+
+typedef struct { const KzMemory *mem; const KzOut *out; const KzStats *stats; uint32_t write, transfer, waiting; KzCounts *counts; } Events;
+
+static const uint8_t *guest(const KzMemory *m, uint32_t address, uint32_t *left) {
+    address &= 0x3fffffffu;
+    if (address >= 0x04000000u && address < 0x04800000u) { const uint32_t o = address & (KZ_VRAM - 1u); *left = KZ_VRAM - o; return m->vram + o; }
+    if (address >= KZ_RAM_BASE && address - KZ_RAM_BASE < m->ram_bytes) { *left = m->ram_bytes - (address - KZ_RAM_BASE); return m->ram + (address - KZ_RAM_BASE); }
+    *left = 0;
+    return NULL;
+}
+/* Makes the copies up to `upto`, which nothing needed until now. */
+static void settle(Events *e, uint32_t upto) {
+    for (; e->waiting < upto; ++e->waiting) {
+        const KzTransfer *t = &e->out->transfers[e->waiting];
+        for (uint32_t y = 0; y < t->rows; ++y) {
+            uint32_t a, b;
+            const uint8_t *from = guest(e->mem, t->from + y * t->from_pitch, &a);
+            uint8_t *to = (uint8_t *)(uintptr_t)guest(e->mem, t->to + y * t->to_pitch, &b);
+            if (!from || !to || a < t->row || b < t->row || to < e->mem->vram || to >= e->mem->vram + KZ_VRAM) continue;
+            memmove(to, from, t->row);
+            e->counts->copied_bytes += t->row;
+        }
+    }
+}
+static void events_until(Events *e, uint32_t at) {
+    while (e->write < e->mem->write_count && e->mem->writes[e->write].at / 4u <= at) {
+        const KzWrite *w = &e->mem->writes[e->write++];
+        settle(e, e->transfer);
+        for (uint32_t y = 0; y < w->rows; ++y) {
+            const uint32_t to = (w->to & (KZ_VRAM - 1u)) + y * w->pitch, from = w->from + y * w->pitch;
+            if (to + w->size <= KZ_VRAM && from + w->size <= e->mem->blob_bytes) memcpy(e->mem->vram + to, e->mem->blobs + from, w->size);
+        }
+    }
+    while (e->transfer < e->stats->transfers && e->out->transfers[e->transfer].at < at) ++e->transfer;
+}
+/* Where the `bytes` at a guest address really come from: what a transfer has
+ * just brought from RAM in one piece is read there, and never copied. */
+static const uint8_t *source(Events *e, uint32_t address, uint32_t bytes, uint32_t *left, uint32_t *origin) {
+    address &= 0x3fffffffu;
+    if (address >= 0x04000000u && address < 0x04800000u) {
+        const uint32_t a = address & (KZ_VRAM - 1u);
+        for (uint32_t i = e->transfer; i > e->waiting; --i) {
+            const KzTransfer *t = &e->out->transfers[i - 1u];
+            const uint32_t to = t->to & (KZ_VRAM - 1u), size = t->to_pitch * (t->rows - 1u) + t->row;
+            if (a >= to + size || to >= a + bytes) continue;
+            const int whole = t->row == t->to_pitch && t->row == t->from_pitch;
+            if (whole && a >= to && a + bytes <= to + size && (t->from & 0x3f800000u) != 0x04000000u) {
+                *origin = (t->from & 0x3fffffffu) + (a - to);
+                return guest(e->mem, *origin, left);
+            }
+            settle(e, e->transfer);
+            break;
+        }
+    }
+    *origin = address;
+    return guest(e->mem, address, left);
+}
+
+/* ---- textures ---- */
+
+static uint8_t *texels(uint32_t bytes) {
+    const uint32_t at = (R.texel_used + 63u) & ~63u;
+    if (at + bytes > R.texel_bytes) return NULL;
+    R.texel_used = at + bytes;
+    return R.texels + at;
+}
+static uint64_t look(const uint8_t *p, uint32_t bytes, int check, uint64_t seed, KzCounts *c) {
+    if (check >= 2 || bytes <= 1024u) { c->hashed_bytes += bytes; return kz_hash(p, bytes, seed); }
+    for (uint32_t at = 0; at < bytes; at += 1024u) {
+        const uint32_t n = bytes - at < 64u ? bytes - at : 64u;
+        seed = kz_hash(p + at, n, seed); c->hashed_bytes += n;
+    }
+    return seed;
+}
+
+static int texture(Events *e, const uint32_t *r, int check, SceGxmTexture *to) {
+    static const SceGxmTextureFormat formats[5] = {
+        SCE_GXM_TEXTURE_FORMAT_U5U6U5_BGR, SCE_GXM_TEXTURE_FORMAT_U1U5U5U5_ABGR, SCE_GXM_TEXTURE_FORMAT_U4U4U4U4_ABGR,
+        SCE_GXM_TEXTURE_FORMAT_U8U8U8U8_ABGR, SCE_GXM_TEXTURE_FORMAT_P8_ABGR,
+    };
+    KzCounts *c = e->counts;
+    ++c->looked_up;
+    KzTexLevel level[LEVELS];
+    const uint8_t *from[LEVELS];
+    uint32_t have[LEVELS], origin[LEVELS], n = 1u, filter = r[0xc6];
+    const uint32_t format = (r[0xc3] & 15u) <= 10u ? r[0xc3] & 15u : 0u;
+    if ((filter & 4u) && !((r[0xc8] & 3u) == 1u && (int8_t)(r[0xc8] >> 16) <= 0)) n += r[0xc2] >> 16 & 7u;
+    for (uint32_t i = 0; i < n; ++i) {
+        uint32_t lw = r[0xb8 + i] & 15u, lh = r[0xb8 + i] >> 8 & 15u;
+        if (lw > 9u) lw = 9u;
+        if (lh > 9u) lh = 9u;
+        KzTexLevel *t = &level[i];
+        *t = (KzTexLevel){ (uint16_t)(1u << lw), (uint16_t)(1u << lh), (uint16_t)(r[0xa8 + i] & 0x7ffu), (uint8_t)format, r[0xc2] & 1u, r[0xc5] >> 2 & 31u, r[0xc5] >> 8 & 255u };
+        if (!t->buffer_width) t->buffer_width = t->w;
+        /* GXM's levels halve; what doesn't ends the chain. */
+        if (i && (t->w != (level[i - 1].w > 1u ? level[i - 1].w / 2u : 1u) || t->h != (level[i - 1].h > 1u ? level[i - 1].h / 2u : 1u))) { n = i; break; }
+        from[i] = source(e, (r[0xa0 + i] & 0xfffff0u) | (r[0xa8 + i] & 0x0f0000u) << 8, kz_tex_source_bytes(t), &have[i], &origin[i]);
+        if (!from[i]) { if (!i) return -1; n = i; break; }
+    }
+    const uint32_t indexed = format >= 4u && format <= 7u, wide = kz_tex_out_bytes(format);
+    const uint32_t key[4] = { origin[0], r[0xb8] | format << 16 | (r[0xc2] & 1u) << 20 | n << 21 | (format == 6u || format == 7u ? 1u << 24 : 0u),
+        (uint32_t)level[0].buffer_width | (format == 6u || format == 7u ? (r[0xc5] & 0xfffcu) << 12 : 0u), n > 1u ? origin[1] : 0u };
+    uint32_t at = ((key[0] ^ key[1] * 0x9e3779b1u ^ key[2] * 0x85ebca6bu ^ key[3] * 0xc2b2ae35u) * 0x9e3779b1u) >> 22;
+    Texture *t = NULL;
+    for (uint32_t i = 0; i < TEXTURES; ++i, at = (at + 1u) & (TEXTURES - 1u)) {
+        t = &R.textures[at];
+        if (!t->used || !memcmp(t->key, key, sizeof key)) break;
+        t = NULL;
+    }
+    if (!t) return -2;
+    /* Bytes in RAM are looked at once a scene, those in video memory each time:
+     * the list itself changes them. */
+    const int again = !t->used || (check && (t->looked != R.scene || origin[0] < KZ_RAM_BASE));
+    if (again) {
+        uint64_t hash = 0;
+        for (uint32_t i = 0; i < n; ++i) {
+            const uint32_t bytes = kz_tex_source_bytes(&level[i]);
+            hash = look(from[i], bytes < have[i] ? bytes : have[i], check ? check : 1, hash, c);
+        }
+        if (!t->used || t->hash != hash) {
+            uint32_t bytes = 0, w = level[0].w, h = level[0].h;
+            for (uint32_t i = 0; i < n; ++i) { bytes += ((w + 7u) & ~7u) * h * wide; w = w > 1u ? w / 2u : 1u; h = h > 1u ? h / 2u : 1u; }
+            /* The GPU may still read the old one: a new place each time. */
+            uint8_t *data = texels(bytes), *d = data;
+            if (!data) return -3;
+            for (uint32_t i = 0; i < n; ++i) {
+                KzTexLevel l = level[i];
+                const uint32_t pitch = ((l.w + 7u) & ~7u) * wide, size = pitch * l.h;
+                while (l.h && kz_tex_source_bytes(&l) > have[i]) l.h -= l.h > 8u ? 8u : 1u;
+                if (l.h < level[i].h) memset(d, 0, size);
+                if (l.h && kz_tex_level(&l, from[i], have[i], d, pitch)) return -4;
+                d += size;
+            }
+            ++c->converted; c->converted_bytes += bytes;
+            memcpy(t->key, key, sizeof key);
+            t->hash = hash; t->data = data; t->bytes = bytes; t->levels = (uint8_t)n; t->used = 1;
+        }
+        t->looked = R.scene;
+    }
+    if (sceGxmTextureInitLinear(to, t->data, formats[kz_tex_out(format)], level[0].w, level[0].h, n)) return -5;
+    if (indexed) {
+        const uint32_t entries = format == 4u ? 16u : 256u, clut_wide = (r[0xc5] & 3u) == 3u ? 4u : 2u;
+        const uint32_t loaded = (r[0xc4] & 63u) * 32u, address = (r[KZ_CLUT_LOW] & 0xfffff0u) | (r[KZ_CLUT_HIGH] & 0x0f0000u) << 8;
+        uint32_t left, org, bytes = loaded ? loaded : 256u * clut_wide;
+        const uint8_t *clut = source(e, address, bytes, &left, &org);
+        if (!clut) return -6;
+        if (bytes > left) bytes = left;
+        uint32_t local[256 + 1];
+        /* Read once: the PSP's memory is slow for the CPU. */
+        uint8_t copy[2048];
+        if (bytes > sizeof copy) bytes = sizeof copy;
+        memcpy(copy, clut, bytes);
+        c->hashed_bytes += bytes;
+        const uint64_t hash = kz_hash(copy, bytes, (uint64_t)(r[0xc5] & 0x1fffffu) << 8 | format | 1ull << 40);
+        uint32_t p = (uint32_t)hash >> 22;
+        for (uint32_t i = 0; ; ++i, p = (p + 1u) & (PALETTES - 1u)) {
+            if (i == PALETTES) return -7;
+            Palette *q = &R.palettes[p];
+            if (!q->data) {
+                q->data = (uint32_t *)(void *)texels(entries * 4u);
+                if (!q->data) return -3;
+                kz_tex_palette(r[0xc5], format, copy, bytes, entries, local);
+                memcpy(q->data, local, entries * 4u);
+                q->hash = hash; q->entries = entries;
+                ++c->palettes;
+            }
+            if (q->hash == hash && q->entries == entries) { sceGxmTextureSetPalette(to, q->data); break; }
+        }
+    }
+    sceGxmTextureSetMinFilter(to, filter & 1u ? SCE_GXM_TEXTURE_FILTER_LINEAR : SCE_GXM_TEXTURE_FILTER_POINT);
+    sceGxmTextureSetMagFilter(to, filter >> 8 & 1u ? SCE_GXM_TEXTURE_FILTER_LINEAR : SCE_GXM_TEXTURE_FILTER_POINT);
+    sceGxmTextureSetMipFilter(to, n > 1u && (filter & 2u) ? SCE_GXM_TEXTURE_MIP_FILTER_ENABLED : SCE_GXM_TEXTURE_MIP_FILTER_DISABLED);
+    if (n > 1u) {
+        int bias = 31 + ((r[0xc8] & 3u) == 0u ? (int8_t)(r[0xc8] >> 16) / 2 : 0); /* eighths of a level, 31 is none */
+        sceGxmTextureSetLodBias(to, bias < 0 ? 0u : bias > 63 ? 63u : (unsigned)bias);
+    }
+    sceGxmTextureSetUAddrMode(to, r[0xc7] & 1u ? SCE_GXM_TEXTURE_ADDR_CLAMP : SCE_GXM_TEXTURE_ADDR_REPEAT);
+    sceGxmTextureSetVAddrMode(to, r[0xc7] >> 8 & 1u ? SCE_GXM_TEXTURE_ADDR_CLAMP : SCE_GXM_TEXTURE_ADDR_REPEAT);
+    return 0;
+}
+
+/* ---- programs ---- */
+
+static SceGxmFragmentProgram *fragment(const KzPixel *p, int *uniforms, int *rc) {
+    static const uint8_t ops[6] = { SCE_GXM_BLEND_FUNC_NONE, SCE_GXM_BLEND_FUNC_ADD, SCE_GXM_BLEND_FUNC_SUBTRACT, SCE_GXM_BLEND_FUNC_REVERSE_SUBTRACT, SCE_GXM_BLEND_FUNC_MIN, SCE_GXM_BLEND_FUNC_MAX };
+    static const uint8_t factors[10] = {
+        SCE_GXM_BLEND_FACTOR_ZERO, SCE_GXM_BLEND_FACTOR_ONE, SCE_GXM_BLEND_FACTOR_SRC_COLOR, SCE_GXM_BLEND_FACTOR_ONE_MINUS_SRC_COLOR,
+        SCE_GXM_BLEND_FACTOR_SRC_ALPHA, SCE_GXM_BLEND_FACTOR_ONE_MINUS_SRC_ALPHA, SCE_GXM_BLEND_FACTOR_DST_COLOR, SCE_GXM_BLEND_FACTOR_ONE_MINUS_DST_COLOR,
+        SCE_GXM_BLEND_FACTOR_DST_ALPHA, SCE_GXM_BLEND_FACTOR_ONE_MINUS_DST_ALPHA,
+    };
+    const uint32_t index = kz_program_index(p), mask = (uint32_t)p->write_r | (uint32_t)p->write_g << 1 | (uint32_t)p->write_b << 2;
+    const uint32_t key = 1u << 31 | index | (p->op ? (uint32_t)p->op << 8 | (uint32_t)p->src << 12 | (uint32_t)p->dst << 16 : 0u) | mask << 20;
+    uint32_t at = (key * 0x9e3779b1u) >> 24;
+    for (uint32_t i = 0; i < FRAGMENTS; ++i, at = (at + 1u) & (FRAGMENTS - 1u)) {
+        Fragment *f = &R.fragments[at];
+        if (f->key == key) { *uniforms = f->uniforms; return f->fp; }
+        if (f->key) continue;
+        const SceGxmProgram *program = (const SceGxmProgram *)kz_fragment_bins[index];
+        if (!R.fid[index]) {
+            if ((*rc = sceGxmShaderPatcherRegisterProgram(R.patcher, program, &R.fid[index])) != 0) return NULL;
+            static const char *const names[4] = { "test", "env", "fixColor", "fixAlpha" };
+            for (int k = 0; k < 4; ++k) {
+                const SceGxmProgramParameter *q = sceGxmProgramFindParameterByName(program, names[k]);
+                R.slot[index][k] = q && sceGxmProgramParameterGetCategory(q) == SCE_GXM_PARAMETER_CATEGORY_UNIFORM ? (int)sceGxmProgramParameterGetResourceIndex(q) : -1;
+            }
+        }
+        SceGxmBlendInfo b;
+        memset(&b, 0, sizeof b);
+        /* All channels when none is held back: a masked draw hides nothing from the GPU. */
+        b.colorMask = mask == 7u ? SCE_GXM_COLOR_MASK_ALL
+            : (uint8_t)((p->write_r ? SCE_GXM_COLOR_MASK_R : 0) | (p->write_g ? SCE_GXM_COLOR_MASK_G : 0) | (p->write_b ? SCE_GXM_COLOR_MASK_B : 0));
+        b.colorFunc = ops[p->op];
+        b.colorSrc = p->op ? factors[p->src] : SCE_GXM_BLEND_FACTOR_ONE;
+        b.colorDst = p->op ? factors[p->dst] : SCE_GXM_BLEND_FACTOR_ZERO;
+        b.alphaFunc = p->op ? SCE_GXM_BLEND_FUNC_ADD : SCE_GXM_BLEND_FUNC_NONE;
+        b.alphaSrc = SCE_GXM_BLEND_FACTOR_ONE; b.alphaDst = SCE_GXM_BLEND_FACTOR_ZERO;
+        *rc = sceGxmShaderPatcherCreateFragmentProgram(R.patcher, R.fid[index], SCE_GXM_OUTPUT_REGISTER_FORMAT_UCHAR4, SCE_GXM_MULTISAMPLE_NONE,
+            mask == 7u && !p->op ? NULL : &b, (const SceGxmProgram *)kz_vertex_bins[0], &f->fp);
+        if (*rc) return NULL;
+        f->key = key;
+        f->uniforms = R.slot[index][0] >= 0 || R.slot[index][1] >= 0 || R.slot[index][2] >= 0 || R.slot[index][3] >= 0;
+        *uniforms = f->uniforms;
+        return f->fp;
+    }
+    *rc = -20;
+    return NULL;
+}
+
+static const Vertex *vertex(uint32_t vtype, uint32_t step, const KzVertex *kv, int *rc) {
+    const uint32_t vt = vtype & 0x81c7ffu, variant = kv->lights * 12u + (kv->bones == 1u ? 0u : kv->bones == 4u ? 4u : 8u) + kv->narrow * 2u + kv->texgen;
+    for (unsigned i = 0; i < R.nvertices; ++i)
+        if (R.vertices[i].vtype == vt && R.vertices[i].step == step && R.vertices[i].variant == variant) return &R.vertices[i];
+    if (R.nvertices == VERTICES) { *rc = -21; return NULL; }
+    const SceGxmProgram *program = (const SceGxmProgram *)kz_vertex_bins[variant];
+    if (!R.vid[variant] && (*rc = sceGxmShaderPatcherRegisterProgram(R.patcher, program, &R.vid[variant])) != 0) return NULL;
+    static const uint8_t whole[5] = { SCE_GXM_ATTRIBUTE_FORMAT_U8, SCE_GXM_ATTRIBUTE_FORMAT_U8, SCE_GXM_ATTRIBUTE_FORMAT_U16, 0, SCE_GXM_ATTRIBUTE_FORMAT_F32 };
+    static const uint8_t sign[5] = { SCE_GXM_ATTRIBUTE_FORMAT_S8, SCE_GXM_ATTRIBUTE_FORMAT_S8, SCE_GXM_ATTRIBUTE_FORMAT_S16, 0, SCE_GXM_ATTRIBUTE_FORMAT_F32 };
+    KzFormat f;
+    kz_format(vtype, &f);
+    if (f.position == 0xffffu) { *rc = -22; return NULL; }
+    const uint32_t bones = f.weight == 0xffffu ? 0u : (vtype >> 14 & 7u) + 1u;
+    const struct { const char *name; uint32_t at, format, n; } all[] = {
+        { "aPosition", f.position, sign[f.unit[3]], 3u },
+        { "aTexcoord", f.texcoord == 0xffffu ? 0u : f.texcoord, whole[f.unit[1]], 2u },
+        { "aColor", f.color == 0xffffu ? 0u : f.color, kv->narrow ? SCE_GXM_ATTRIBUTE_FORMAT_U8 : SCE_GXM_ATTRIBUTE_FORMAT_U8N, kv->narrow ? 2u : 4u },
+        { "aNormal", f.normal == 0xffffu ? 0u : f.normal, sign[f.unit[2]], 3u },
+        { "aWeight", 0u, whole[f.unit[0]], 1u },
+        { "aWeights0", 0u, whole[f.unit[0]], bones > 4u ? 4u : bones ? bones : 1u },
+        { "aWeights1", bones > 4u ? 4u * f.unit[0] : 0u, whole[f.unit[0]], bones > 4u ? bones - 4u : 1u },
+    };
+    SceGxmVertexAttribute attributes[7];
+    unsigned n = 0;
+    for (unsigned i = 0; i < sizeof all / sizeof all[0]; ++i) {
+        const SceGxmProgramParameter *p = sceGxmProgramFindParameterByName(program, all[i].name);
+        if (!p || sceGxmProgramParameterGetCategory(p) != SCE_GXM_PARAMETER_CATEGORY_ATTRIBUTE) continue;
+        attributes[n++] = (SceGxmVertexAttribute){ .offset = (uint16_t)all[i].at, .format = (uint8_t)all[i].format,
+            .componentCount = (uint8_t)all[i].n, .regIndex = (uint16_t)sceGxmProgramParameterGetResourceIndex(p) };
+    }
+    const SceGxmVertexStream stream = { .stride = (uint16_t)step, .indexSource = SCE_GXM_INDEX_SOURCE_INDEX_16BIT };
+    Vertex *v = &R.vertices[R.nvertices];
+    if ((*rc = sceGxmShaderPatcherCreateVertexProgram(R.patcher, R.vid[variant], attributes, n, &stream, 1, &v->vp)) != 0) return NULL;
+    v->vtype = vt; v->step = step; v->variant = variant;
+    ++R.nvertices;
+    return v;
+}
+
+int kz_render_open(SceGxmShaderPatcher *patcher, uint8_t *memory, uint32_t bytes) {
+    memset(&R, 0, sizeof R);
+    R.patcher = patcher; R.texels = memory; R.texel_bytes = bytes;
+    return 0;
+}
+void kz_render_forget(void) {
+    memset(R.textures, 0, sizeof R.textures); memset(R.palettes, 0, sizeof R.palettes);
+    R.texel_used = 0;
+}
+uint32_t kz_render_texel_bytes(void) { return R.texel_used; }
+void kz_render_close(void) {
+    for (unsigned i = 0; i < R.nvertices; ++i) sceGxmShaderPatcherReleaseVertexProgram(R.patcher, R.vertices[i].vp);
+    for (unsigned i = 0; i < FRAGMENTS; ++i) if (R.fragments[i].key) sceGxmShaderPatcherReleaseFragmentProgram(R.patcher, R.fragments[i].fp);
+    for (unsigned i = 0; i < 88u; ++i) if (R.fid[i]) sceGxmShaderPatcherUnregisterProgram(R.patcher, R.fid[i]);
+    for (unsigned i = 0; i < 36u; ++i) if (R.vid[i]) sceGxmShaderPatcherUnregisterProgram(R.patcher, R.vid[i]);
+    memset(&R, 0, sizeof R);
+}
+
+/* ---- the scene ---- */
+
+static uint32_t vertex_alpha(const uint8_t *v, uint32_t vtype, uint32_t material) {
+    KzFormat f;
+    kz_format(vtype, &f);
+    uint16_t c = 0;
+    if (f.color == 0xffffu) return material & 255u;
+    if ((vtype >> 2 & 7u) == 7u) return v[f.color + 3u];
+    memcpy(&c, v + f.color, 2u);
+    return (vtype >> 2 & 7u) == 6u ? (c >> 12) * 17u : (vtype >> 2 & 7u) == 5u ? (c >> 15) * 255u : 255u;
+}
+
+/* The whole picture in one color. As a draw: GXM has no clear of its own. */
+static int fill(const KzTarget *to, uint32_t color, uint32_t *used) {
+    static const float at[6][3] = { { 0, 0, 0 }, { 480, 0, 0 }, { 0, 272, 0 }, { 0, 272, 0 }, { 480, 0, 0 }, { 480, 272, 0 } };
+    static uint32_t r[256], m[128];
+    static KzPixel p;
+    static KzVertex v;
+    float bones[24][4];
+    int uniforms, rc = 0;
+    r[0x12] = 0x800180u; r[0xd5] = 479u | 271u << 10; r[0x55] = color & 0xffffffu; r[0x58] = 255u; r[0x50] = 1u;
+    kz_pixel(r, KZ_TRIANGLES, &p);
+    kz_vertex(r, m, &p, &v);
+    kz_bones(m, 0, v.bones, bones);
+    const SceGxmFragmentProgram *fp = fragment(&p, &uniforms, &rc);
+    if (!fp) return rc;
+    const Vertex *vp = vertex(r[0x12], 12u, &v, &rc);
+    if (!vp) return rc;
+    uint8_t *u = to->uniforms;
+    if (v.draw_vectors * 16u + v.bones * 48u + sizeof at + 16u > to->uniform_bytes) return -24;
+    sceGxmSetFragmentProgram(to->ctx, fp);
+    sceGxmSetVertexProgram(to->ctx, vp->vp);
+    sceGxmSetFrontDepthFunc(to->ctx, SCE_GXM_DEPTH_FUNC_ALWAYS);
+    sceGxmSetFrontDepthWriteEnable(to->ctx, SCE_GXM_DEPTH_WRITE_DISABLED);
+    sceGxmSetFrontStencilFunc(to->ctx, SCE_GXM_STENCIL_FUNC_ALWAYS, SCE_GXM_STENCIL_OP_KEEP, SCE_GXM_STENCIL_OP_KEEP, SCE_GXM_STENCIL_OP_KEEP, 0, 0);
+    sceGxmSetCullMode(to->ctx, SCE_GXM_CULL_NONE);
+    sceGxmSetRegionClip(to->ctx, SCE_GXM_REGION_CLIP_OUTSIDE, 0, 0, KZ_W - 1u, KZ_H - 1u);
+    memcpy(u, v.draw, v.draw_vectors * 16u); sceGxmSetVertexUniformBuffer(to->ctx, 0, u); u += v.draw_vectors * 16u;
+    memcpy(u, bones, v.bones * 48u); sceGxmSetVertexUniformBuffer(to->ctx, 1, u); u += v.bones * 48u;
+    memcpy(u, at, sizeof at); sceGxmSetVertexStream(to->ctx, 0, u); u += sizeof at;
+    uint16_t *index = (uint16_t *)(void *)u;
+    for (uint16_t i = 0; i < 6u; ++i) index[i] = i;
+    u += 16u;
+    *used = (uint32_t)(u - to->uniforms);
+    return sceGxmDraw(to->ctx, SCE_GXM_PRIMITIVE_TRIANGLES, SCE_GXM_INDEX_FORMAT_U16, index, 6);
+}
+
+int kz_render_scene(const KzTarget *to, const KzMemory *mem, const KzOut *out, const KzStats *stats, KzCounts *c) {
+    static const SceGxmDepthFunc depth[8] = {
+        SCE_GXM_DEPTH_FUNC_NEVER, SCE_GXM_DEPTH_FUNC_ALWAYS, SCE_GXM_DEPTH_FUNC_EQUAL, SCE_GXM_DEPTH_FUNC_NOT_EQUAL,
+        SCE_GXM_DEPTH_FUNC_LESS, SCE_GXM_DEPTH_FUNC_LESS_EQUAL, SCE_GXM_DEPTH_FUNC_GREATER, SCE_GXM_DEPTH_FUNC_GREATER_EQUAL,
+    };
+    static const SceGxmStencilFunc stencil[8] = {
+        SCE_GXM_STENCIL_FUNC_NEVER, SCE_GXM_STENCIL_FUNC_ALWAYS, SCE_GXM_STENCIL_FUNC_EQUAL, SCE_GXM_STENCIL_FUNC_NOT_EQUAL,
+        SCE_GXM_STENCIL_FUNC_LESS, SCE_GXM_STENCIL_FUNC_LESS_EQUAL, SCE_GXM_STENCIL_FUNC_GREATER, SCE_GXM_STENCIL_FUNC_GREATER_EQUAL,
+    };
+    static const SceGxmStencilOp ops[8] = { SCE_GXM_STENCIL_OP_KEEP, SCE_GXM_STENCIL_OP_ZERO, SCE_GXM_STENCIL_OP_REPLACE, SCE_GXM_STENCIL_OP_INVERT,
+        SCE_GXM_STENCIL_OP_INCR, SCE_GXM_STENCIL_OP_DECR, SCE_GXM_STENCIL_OP_KEEP, SCE_GXM_STENCIL_OP_KEEP };
+    SceGxmContext *ctx = to->ctx;
+    static KzPixel p; /* the drawing thread's alone */
+    static KzVertex v;
+    Events e = { mem, out, stats, 0, 0, 0, c };
+    memset(c, 0, sizeof *c);
+    ++R.scene;
+
+    int rc = sceGxmBeginScene(ctx, 0, to->rt, NULL, NULL, NULL, to->color, to->depth);
+    if (rc) return rc;
+    sceGxmSetFrontFragmentProgramEnable(ctx, SCE_GXM_FRAGMENT_PROGRAM_ENABLED);
+    sceGxmSetTwoSidedEnable(ctx, SCE_GXM_TWO_SIDED_DISABLED);
+    sceGxmSetViewport(ctx, KZ_W / 2.0f, KZ_W / 2.0f, KZ_H / 2.0f, -(KZ_H / 2.0f), 1.0f, 0.5f);
+
+    uint32_t used = 0, held_state = ~0u, held_matrices = ~0u, held_kind = ~0u, held_vtype = ~0u, held_scissor[2] = { ~0u, ~0u }, held_bone = ~0u, held_bones = 0u;
+    const SceGxmVertexProgram *held_vp = NULL;
+    const SceGxmFragmentProgram *held_fp = NULL;
+    uint32_t held_stencil[2] = { ~0u, ~0u }, held_depth = ~0u, held_cull = ~0u;
+    if (to->fill && (rc = fill(to, to->fill_color, &used)) != 0) goto end;
+#define KZ_FAIL(code) do { rc = (code); goto end; } while (0)
+    for (uint32_t i = 0; i < stats->groups; ++i) {
+        const KzGroup *g = &out->groups[i];
+        if (!g->count) continue;
+        const uint32_t *r = out->pool + g->state;
+        const int new_state = g->state != held_state || g->kind != held_kind || g->vtype != held_vtype;
+        const int new_vertex = new_state || g->matrices != held_matrices;
+        const uint32_t transfers = e.transfer, writes = e.write;
+        events_until(&e, g->at);
+        const uint8_t *base = g->kind == KZ_SPRITES ? out->corner + g->base : mem->ram + (g->base - KZ_RAM_BASE);
+        if (g->kind != KZ_SPRITES && (g->base < KZ_RAM_BASE || g->base - KZ_RAM_BASE >= mem->ram_bytes)) { ++c->skipped; continue; }
+
+        if (new_state) {
+            ++c->states;
+            kz_pixel(r, g->kind, &p);
+            c->missing |= p.missing;
+        }
+        if (p.nothing) { held_state = g->state; held_kind = g->kind; held_vtype = g->vtype; held_matrices = ~0u; continue; }
+        if (new_state) {
+            int uniforms = 0;
+            const SceGxmFragmentProgram *fp = fragment(&p, &uniforms, &rc);
+            if (!fp) goto end;
+            if (fp != held_fp) { sceGxmSetFragmentProgram(ctx, fp); held_fp = fp; ++c->fragment_programs; }
+            if (uniforms) {
+                void *u = NULL;
+                if ((rc = sceGxmReserveFragmentDefaultUniformBuffer(ctx, &u)) != 0) goto end;
+                const int *slot = R.slot[kz_program_index(&p)];
+                for (int k = 0; k < 4; ++k) if (slot[k] >= 0) memcpy((float *)u + slot[k], p.uniform[k], 16);
+            }
+            const uint32_t d = (uint32_t)p.depth_func | (uint32_t)p.depth_write << 3;
+            if (d != held_depth) {
+                sceGxmSetFrontDepthFunc(ctx, depth[p.depth_func]);
+                sceGxmSetFrontDepthWriteEnable(ctx, p.depth_write ? SCE_GXM_DEPTH_WRITE_ENABLED : SCE_GXM_DEPTH_WRITE_DISABLED);
+                held_depth = d;
+            }
+            if (p.cull != held_cull) {
+                sceGxmSetCullMode(ctx, p.cull == 0u ? SCE_GXM_CULL_NONE : p.cull == 1u ? SCE_GXM_CULL_CW : SCE_GXM_CULL_CCW);
+                held_cull = p.cull;
+            }
+            const uint32_t sc[2] = { p.left | (uint32_t)p.top << 16, p.right | (uint32_t)p.bottom << 16 };
+            if (sc[0] != held_scissor[0] || sc[1] != held_scissor[1]) {
+                const uint32_t right = p.right > 479u ? 479u : p.right, bottom = p.bottom > 271u ? 271u : p.bottom;
+                sceGxmSetRegionClip(ctx, SCE_GXM_REGION_CLIP_OUTSIDE, p.left * 2u, p.top * 2u, right * 2u + 1u, bottom * 2u + 1u);
+                held_scissor[0] = sc[0]; held_scissor[1] = sc[1];
+                ++c->scissors;
+            }
+            uint32_t ref = p.s_ref, st[2] = { 1u, 0u }; /* always, nothing written */
+            if (p.clear_stencil) { st[0] = 1u | 0xffu << 8 | 0xffu << 16; st[1] = 2u | 2u << 4 | 2u << 8; ref = vertex_alpha(base + (uint32_t)out->index[g->first] * g->step, g->vtype, r[0x58]); }
+            else if (p.stencil) { st[0] = p.s_func | (uint32_t)p.s_mask << 8 | (uint32_t)p.s_write << 16; st[1] = p.s_fail | (uint32_t)p.s_zfail << 4 | (uint32_t)p.s_pass << 8; }
+            else ref = 0;
+            st[1] |= ref << 16;
+            if (st[0] != held_stencil[0] || st[1] != held_stencil[1]) {
+                sceGxmSetFrontStencilFunc(ctx, stencil[st[0] & 7u], ops[st[1] & 7u], ops[st[1] >> 4 & 7u], ops[st[1] >> 8 & 7u], (uint8_t)(st[0] >> 8), (uint8_t)(st[0] >> 16));
+                sceGxmSetFrontStencilRef(ctx, ref);
+                held_stencil[0] = st[0]; held_stencil[1] = st[1];
+            }
+        }
+        if (p.textured && (new_state || e.transfer != transfers || e.write != writes)) {
+            const uint64_t a = to->timed ? sceKernelGetProcessTimeWide() : 0;
+            SceGxmTexture t;
+            const int bad = texture(&e, r, to->check, &t);
+            if (bad == -1 || bad == -6) { ++c->skipped; held_state = ~0u; continue; } /* outside what was recorded */
+            if (bad) KZ_FAIL(-30 + bad);
+            sceGxmSetFragmentTexture(ctx, 0, &t);
+            ++c->textures;
+            if (to->timed) c->us_texture += (uint32_t)(sceKernelGetProcessTimeWide() - a);
+        }
+        if (new_vertex) {
+            const uint64_t a = to->timed ? sceKernelGetProcessTimeWide() : 0;
+            kz_vertex(r, out->pool + g->matrices, &p, &v);
+            if (used + v.draw_vectors * 16u + v.light_vectors * 16u > to->uniform_bytes) KZ_FAIL(-24);
+            memcpy(to->uniforms + used, v.draw, v.draw_vectors * 16u);
+            sceGxmSetVertexUniformBuffer(ctx, 0, to->uniforms + used);
+            used += v.draw_vectors * 16u;
+            if (v.lights) {
+                memcpy(to->uniforms + used, v.light, v.light_vectors * 16u);
+                sceGxmSetVertexUniformBuffer(ctx, 2, to->uniforms + used);
+                used += v.light_vectors * 16u;
+            }
+            if (to->timed) c->us_vertex += (uint32_t)(sceKernelGetProcessTimeWide() - a);
+        }
+        const Vertex *vp = vertex(g->vtype, g->step, &v, &rc);
+        if (!vp) goto end;
+        if (vp->vp != held_vp) { sceGxmSetVertexProgram(ctx, vp->vp); held_vp = vp->vp; ++c->vertex_programs; }
+        if (g->bone != held_bone || (g->changed & KZ_BONE) || held_bones != v.bones * 16u + g->bones) {
+            const uint32_t bytes = v.bones * 48u;
+            float bones[24][4];
+            if (used + bytes > to->uniform_bytes) KZ_FAIL(-24);
+            kz_bones(out->pool + g->bone, g->bones, v.bones, bones);
+            memcpy(to->uniforms + used, bones, bytes);
+            sceGxmSetVertexUniformBuffer(ctx, 1, to->uniforms + used);
+            used += bytes;
+            held_bone = g->bone; held_bones = v.bones * 16u + g->bones;
+        }
+        held_state = g->state; held_kind = g->kind; held_vtype = g->vtype; held_matrices = g->matrices;
+        if ((rc = sceGxmSetVertexStream(ctx, 0, base)) != 0) goto end;
+        if ((rc = sceGxmDraw(ctx, SCE_GXM_PRIMITIVE_TRIANGLES, SCE_GXM_INDEX_FORMAT_U16, out->index + g->first, g->count)) != 0) goto end;
+        ++c->draws;
+    }
+end:;
+    const int ended = sceGxmEndScene(ctx, to->vertex_note, to->fragment_note);
+    c->uniform_bytes = used;
+    return rc ? rc : ended;
+}
