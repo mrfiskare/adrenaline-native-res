@@ -1,9 +1,12 @@
 /* SPDX-License-Identifier: GPL-3.0-or-later */
 #include "kz_render.h"
 #include "kz_shaders.h"
+#include <malloc.h>
 #include <psp2/kernel/processmgr.h>
+#include <stdlib.h>
 
-enum { FRAGMENTS = 256, VERTICES = 128, TEXTURES = 1024, PALETTES = 1024, LEVELS = 8, MEMO = 512, MEMO_WORDS = 2 + 7 + 3 * LEVELS };
+enum { FRAGMENTS = 256, VERTICES = 128, TEXTURES = 1024, PALETTES = 1024, LEVELS = 8, MEMO = 512, MEMO_WORDS = 2 + 7 + 3 * LEVELS,
+    STAGE = 1536 * 1024 /* the largest texture there is, 512x512 in 32 bits, with its levels */ };
 
 typedef struct { uint32_t key; SceGxmFragmentProgram *fp; uint8_t uniforms; } Fragment;
 typedef struct { uint32_t vtype, step, variant; SceGxmVertexProgram *vp; } Vertex;
@@ -32,6 +35,7 @@ static struct {
     Texture textures[TEXTURES];
     Palette palettes[PALETTES];
     Memo memo[MEMO];
+    uint8_t *stage; /* cached: a texture's bytes on their way */
     uint8_t *texels; uint32_t texel_bytes, texel_used;
     uint32_t scene, change; /* change: goes up whenever video memory gets other bytes */
 } R;
@@ -106,11 +110,22 @@ static uint8_t *texels(uint32_t bytes) {
     R.texel_used = at + bytes;
     return R.texels + at;
 }
-static uint64_t look(const uint8_t *p, uint32_t bytes, int check, uint64_t seed, KzCounts *c) {
-    if (check >= 2 || bytes <= 1024u) { c->hashed_bytes += bytes; return kz_hash(p, bytes, seed); }
+/* The PSP's memory is not cached for this CPU: a word costs as much as a burst. */
+static void fetch(uint8_t *to, const uint8_t *from, uint32_t bytes) {
+    if (!(((uintptr_t)to | (uintptr_t)from) & 7u)) for (; bytes >= 64u; bytes -= 64u)
+        __asm__ volatile("vldmia %0!, {d0-d7}\n\tvstmia %1!, {d0-d7}" : "+r"(from), "+r"(to) : : "d0", "d1", "d2", "d3", "d4", "d5", "d6", "d7", "memory");
+    memcpy(to, from, bytes);
+}
+/* The hash of `bytes`, all or the first 64 of each KiB. `keep`: they all go there too. */
+static uint64_t look(const uint8_t *p, uint32_t bytes, int check, uint64_t seed, uint8_t *keep, KzCounts *c) {
+    uint8_t piece[1024] __attribute__((aligned(8)));
+    const uint32_t some = check >= 2 || bytes <= 1024u ? 1024u : 64u;
     for (uint32_t at = 0; at < bytes; at += 1024u) {
-        const uint32_t n = bytes - at < 64u ? bytes - at : 64u;
-        seed = kz_hash(p + at, n, seed); c->hashed_bytes += n;
+        const uint32_t left = bytes - at < 1024u ? bytes - at : 1024u, n = left < some ? left : some;
+        uint8_t *to = keep ? keep + at : piece;
+        fetch(to, p + at, keep ? left : n);
+        seed = kz_hash(to, n, seed);
+        c->hashed_bytes += n;
     }
     return seed;
 }
@@ -154,11 +169,18 @@ static int texture_made(Events *e, const uint32_t *r, int check, SceGxmTexture *
     const int again = !t->used || (check && t->looked != R.scene) || (origin[0] < KZ_RAM_BASE && t->change != R.change);
     if (again) {
         uint64_t hash = 0;
+        const int fresh = !t->used;
+        uint32_t kept = 0, size[LEVELS];
         for (uint32_t i = 0; i < n; ++i) {
-            const uint32_t bytes = kz_tex_source_bytes(&level[i]);
-            hash = look(from[i], bytes < have[i] ? bytes : have[i], check ? check : 1, hash, c);
+            size[i] = kz_tex_source_bytes(&level[i]);
+            if (size[i] > have[i]) size[i] = have[i];
+            if (kept + size[i] > STAGE) return -8;
+            hash = look(from[i], size[i], check ? check : 1, hash, fresh ? R.stage + kept : NULL, c);
+            kept += (size[i] + 63u) & ~63u;
         }
-        if (!t->used || t->hash != hash) {
+        if (fresh || t->hash != hash) {
+            const uint8_t *stage = R.stage;
+            if (!fresh) for (uint32_t i = 0, at = 0; i < n; at += (size[i] + 63u) & ~63u, ++i) fetch(R.stage + at, from[i], size[i]);
             uint32_t bytes = 0, w = level[0].w, h = level[0].h;
             for (uint32_t i = 0; i < n; ++i) { bytes += ((w + 7u) & ~7u) * h * wide; w = w > 1u ? w / 2u : 1u; h = h > 1u ? h / 2u : 1u; }
             /* The GPU may still read the old one: a new place each time. */
@@ -166,11 +188,12 @@ static int texture_made(Events *e, const uint32_t *r, int check, SceGxmTexture *
             if (!data) return -3;
             for (uint32_t i = 0; i < n; ++i) {
                 KzTexLevel l = level[i];
-                const uint32_t pitch = ((l.w + 7u) & ~7u) * wide, size = pitch * l.h;
+                const uint32_t pitch = ((l.w + 7u) & ~7u) * wide, out_bytes = pitch * l.h;
                 while (l.h && kz_tex_source_bytes(&l) > have[i]) l.h -= l.h > 8u ? 8u : 1u;
-                if (l.h < level[i].h) memset(d, 0, size);
-                if (l.h && kz_tex_level(&l, from[i], have[i], d, pitch)) return -4;
-                d += size;
+                if (l.h < level[i].h) memset(d, 0, out_bytes);
+                if (l.h && kz_tex_level(&l, stage, size[i], d, pitch)) return -4;
+                stage += (size[i] + 63u) & ~63u;
+                d += out_bytes;
             }
             ++c->converted; c->converted_bytes += bytes;
             memcpy(t->key, key, sizeof key);
@@ -188,9 +211,9 @@ static int texture_made(Events *e, const uint32_t *r, int check, SceGxmTexture *
         if (bytes > left) bytes = left;
         uint32_t local[256 + 1];
         /* Read once: the PSP's memory is slow for the CPU. */
-        uint8_t copy[2048];
+        uint8_t copy[2048] __attribute__((aligned(8)));
         if (bytes > sizeof copy) bytes = sizeof copy;
-        memcpy(copy, clut, bytes);
+        fetch(copy, clut, bytes);
         c->hashed_bytes += bytes;
         const uint64_t hash = kz_hash(copy, bytes, (uint64_t)(r[0xc5] & 0x1fffffu) << 8 | format | 1ull << 40);
         uint32_t p = (uint32_t)hash >> 22;
@@ -336,7 +359,8 @@ static const Vertex *vertex(uint32_t vtype, uint32_t step, const KzVertex *kv, i
 int kz_render_open(SceGxmShaderPatcher *patcher, uint8_t *memory, uint32_t bytes) {
     memset(&R, 0, sizeof R);
     R.patcher = patcher; R.texels = memory; R.texel_bytes = bytes;
-    return 0;
+    R.stage = memalign(64, STAGE);
+    return R.stage ? 0 : -9;
 }
 void kz_render_forget(void) {
     memset(R.textures, 0, sizeof R.textures); memset(R.palettes, 0, sizeof R.palettes); memset(R.memo, 0, sizeof R.memo);
@@ -348,6 +372,7 @@ void kz_render_close(void) {
     for (unsigned i = 0; i < FRAGMENTS; ++i) if (R.fragments[i].key) sceGxmShaderPatcherReleaseFragmentProgram(R.patcher, R.fragments[i].fp);
     for (unsigned i = 0; i < 88u; ++i) if (R.fid[i]) sceGxmShaderPatcherUnregisterProgram(R.patcher, R.fid[i]);
     for (unsigned i = 0; i < 36u; ++i) if (R.vid[i]) sceGxmShaderPatcherUnregisterProgram(R.patcher, R.vid[i]);
+    free(R.stage);
     memset(&R, 0, sizeof R);
 }
 
