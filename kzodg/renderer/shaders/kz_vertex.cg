@@ -158,7 +158,7 @@ void main(
 	float3 diffuse = lerp(uMaterialDiffuse, color.xyz, uFrom.y);
 	float3 specular = lerp(uMaterialSpecular, color.xyz, uFrom.z);
 	float3 sum = uEmissive + uAmbient.xyz * ambient.xyz;
-	float3 shine = float3(0.0f, 0.0f, 0.0f), lit = float3(0.0f, 0.0f, 0.0f);
+	float3 shine = float3(0.0f, 0.0f, 0.0f), lighted = float3(0.0f, 0.0f, 0.0f);
 #if LIGHTS == 1
 	float4 faces = n.x * uToX + n.y * uToY + n.z * uToZ;
 	float4 amount = saturate(faces);
@@ -166,7 +166,7 @@ void main(
 		float4 powered = float4(Power(faces.x, uExponent), Power(faces.y, uExponent), Power(faces.z, uExponent), Power(faces.w, uExponent));
 		amount = lerp(amount, powered, uPowered);
 	}
-	lit = amount.x * uDiffuse(0) + amount.y * uDiffuse(1) + amount.z * uDiffuse(2) + amount.w * uDiffuse(3);
+	lighted = amount.x * uDiffuse(0) + amount.y * uDiffuse(1) + amount.z * uDiffuse(2) + amount.w * uDiffuse(3);
 	if (dot(uShiny, float4(1.0f, 1.0f, 1.0f, 1.0f)) > 0.5f) {
 		float4 between = n.x * uHalfX + n.y * uHalfY + n.z * uHalfZ;
 		float4 s = float4(Power(between.x, uExponent), Power(between.y, uExponent), Power(between.z, uExponent), Power(between.w, uExponent));
@@ -189,11 +189,11 @@ void main(
 		float3 between = away + uView;
 		float s = saturate(Power(dot(between, n) * rsqrt(max(dot(between, between), 1.0e-12f)), uExponent));
 		sum += fall * uLightAmbient(i).xyz * ambient.xyz;
-		lit += (fall * amount) * uDiffuse(i);
+		lighted += (fall * amount) * uDiffuse(i);
 		shine += (faces >= 0.0f ? fall * s * uShiny[i] : 0.0f) * uSpecular(i);
 	}
 #endif
-	sum += lit * diffuse;
+	sum += lighted * diffuse;
 	shine *= specular;
 	separate = saturate(shine) * uFrom.w;
 	sum += shine * (1.0f - uFrom.w);
@@ -202,8 +202,8 @@ void main(
 	vColor = color * uColorTimes + uColorPlus;
 
 #if TEXGEN
-	float3 long1 = aNormal * lerp(1.0f, rsqrt(max(dot(aNormal, aNormal), 1.0e-12f)), uTexgenFrom.w);
-	float3 from = uTexgenFrom.x * v.xyz + uTexgenFrom.y * float3(aTexcoord * uTexcoord.xy, 1.0f) + uTexgenFrom.z * long1;
+	float3 single = normal * lerp(1.0f, rsqrt(max(dot(normal, normal), 1.0e-12f)), uTexgenFrom.w);
+	float3 from = uTexgenFrom.x * v.xyz + uTexgenFrom.y * float3(aTexcoord * uTexcoord.xy, 1.0f) + uTexgenFrom.z * single;
 	float4 source = float4(from, 1.0f);
 	vTexcoord = float3(dot(uTexgenU, source), dot(uTexgenV, source), dot(uTexgenQ, source));
 #else
