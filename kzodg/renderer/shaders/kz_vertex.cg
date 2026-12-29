@@ -58,6 +58,7 @@ uniform float4 uLight[37] : BUFFER[2];
 #define uAmbient uLight[4]
 #define uMaterialAmbient uLight[5]
 #define uMaterialDiffuse uLight[6].xyz
+// w: the doubling of a specular part that goes out alone.
 #define uMaterialSpecular uLight[7].xyz
 // Which materials are the vertex's color; w: the specular part goes out alone.
 #define uFrom uLight[8]
@@ -195,7 +196,7 @@ void main(
 #endif
 	sum += lighted * diffuse;
 	shine *= specular;
-	separate = saturate(shine) * uFrom.w;
+	separate = saturate(shine) * (uFrom.w * uLight[7].w);
 	sum += shine * (1.0f - uFrom.w);
 	color = float4(saturate(sum), uAmbient.w * ambient.w);
 #endif
@@ -203,7 +204,7 @@ void main(
 
 #if TEXGEN
 	float3 single = normal * lerp(1.0f, rsqrt(max(dot(normal, normal), 1.0e-12f)), uTexgenFrom.w);
-	float3 from = uTexgenFrom.x * v.xyz + uTexgenFrom.y * float3(aTexcoord * uTexcoord.xy, 1.0f) + uTexgenFrom.z * single;
+	float3 from = uTexgenFrom.x * v.xyz + uTexgenFrom.y * float3(aTexcoord * uTexcoord.xy, 0.0f) + uTexgenFrom.z * single;
 	float4 source = float4(from, 1.0f);
 	vTexcoord = float3(dot(uTexgenU, source), dot(uTexgenV, source), dot(uTexgenQ, source));
 #else

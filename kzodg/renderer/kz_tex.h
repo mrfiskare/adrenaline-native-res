@@ -55,7 +55,7 @@ static inline void kz_dxt_block(uint32_t format, const uint8_t *s, uint32_t out[
         const uint32_t r = cc[i] >> 11 & 31u, g = cc[i] >> 5 & 63u, b = cc[i] & 31u;
         col[i][0] = r << 3; col[i][1] = g << 2; col[i][2] = b << 3;
     }
-    const int four = c0 > c1 || format != KZ_T_DXT1;
+    const int four = c0 > c1; /* for DXT3 and DXT5 too */
     for (int k = 0; k < 3; ++k) {
         col[2][k] = four ? (col[0][k] * 2u + col[1][k]) / 3u : (col[0][k] + col[1][k]) / 2u;
         col[3][k] = four ? (col[0][k] + col[1][k] * 2u) / 3u : 0u;
