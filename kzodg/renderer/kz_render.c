@@ -13,6 +13,7 @@ typedef struct {
     uint32_t key[4];
     uint64_t hash;
     uint32_t looked;      /* the scene that last looked at its bytes */
+    uint32_t change;      /* video memory's changes until then */
     uint8_t *data;
     uint32_t bytes;
     uint8_t levels, used;
@@ -29,7 +30,7 @@ static struct {
     Texture textures[TEXTURES];
     Palette palettes[PALETTES];
     uint8_t *texels; uint32_t texel_bytes, texel_used;
-    uint32_t scene;
+    uint32_t scene, change; /* change: goes up whenever video memory gets other bytes */
 } R;
 
 /* ---- memory ---- */
@@ -54,6 +55,7 @@ static void settle(Events *e, uint32_t upto) {
             if (!from || !to || a < t->row || b < t->row || to < e->mem->vram || to >= e->mem->vram + KZ_VRAM) continue;
             memmove(to, from, t->row);
             e->counts->copied_bytes += t->row;
+            ++R.change;
         }
     }
 }
@@ -63,7 +65,9 @@ static void events_until(Events *e, uint32_t at) {
         settle(e, e->transfer);
         for (uint32_t y = 0; y < w->rows; ++y) {
             const uint32_t to = (w->to & (KZ_VRAM - 1u)) + y * w->pitch, from = w->from + y * w->pitch;
-            if (to + w->size <= KZ_VRAM && from + w->size <= e->mem->blob_bytes) memcpy(e->mem->vram + to, e->mem->blobs + from, w->size);
+            if (to + w->size > KZ_VRAM || from + w->size > e->mem->blob_bytes || !memcmp(e->mem->vram + to, e->mem->blobs + from, w->size)) continue;
+            memcpy(e->mem->vram + to, e->mem->blobs + from, w->size);
+            ++R.change;
         }
     }
     while (e->transfer < e->stats->transfers && e->out->transfers[e->transfer].at < at) ++e->transfer;
@@ -143,9 +147,8 @@ static int texture(Events *e, const uint32_t *r, int check, SceGxmTexture *to) {
         t = NULL;
     }
     if (!t) return -2;
-    /* Bytes in RAM are looked at once a scene, those in video memory each time:
-     * the list itself changes them. */
-    const int again = !t->used || (check && (t->looked != R.scene || origin[0] < KZ_RAM_BASE));
+    /* Once a scene, and those in video memory also when the list has changed it. */
+    const int again = !t->used || (check && t->looked != R.scene) || (origin[0] < KZ_RAM_BASE && t->change != R.change);
     if (again) {
         uint64_t hash = 0;
         for (uint32_t i = 0; i < n; ++i) {
@@ -170,7 +173,7 @@ static int texture(Events *e, const uint32_t *r, int check, SceGxmTexture *to) {
             memcpy(t->key, key, sizeof key);
             t->hash = hash; t->data = data; t->bytes = bytes; t->levels = (uint8_t)n; t->used = 1;
         }
-        t->looked = R.scene;
+        t->looked = R.scene; t->change = R.change;
     }
     if (sceGxmTextureInitLinear(to, t->data, formats[kz_tex_out(format)], level[0].w, level[0].h, n)) return -5;
     if (indexed) {

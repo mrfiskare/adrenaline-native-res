@@ -140,6 +140,20 @@ static void close_all(void) {
     memset(&S, 0, sizeof S);
 }
 
+/* Recordings repeat their uploads before every draw. Once video memory holds
+ * them all, and none of them would change a byte, the later pictures go
+ * without: a game doesn't make these copies again. */
+static uint32_t settle_uploads(void) {
+    const uint32_t n = S.h.writes;
+    for (uint32_t i = 0; i < n; ++i) for (uint32_t y = 0; y < S.writes[i].rows; ++y) {
+        const KzWrite *w = &S.writes[i];
+        const uint32_t to = (w->to & (KZ_VRAM - 1u)) + y * w->pitch, from = w->from + y * w->pitch;
+        if (to + w->size <= KZ_VRAM && from + w->size <= S.h.blobs && memcmp(S.vram + to, S.blobs + from, w->size)) return 0;
+    }
+    S.h.writes = 0;
+    return n;
+}
+
 static void show(unsigned color) {
     uint32_t *to = g_gpu.display[g_gpu.back];
     for (unsigned y = 0; y < KZ_H; ++y) memcpy(to + y * KZ_W, (const uint32_t *)S.color[color].ptr + y * KZ_PITCH, KZ_W * 4u);
@@ -270,6 +284,8 @@ static int run(const char *tag, const char *path, uint32_t picture) {
     show(0);
     if (g_gpu.dump_pixels) probe_write_pixf_rect(picture, S.picture, KZ_W, KZ_H, KZ_W);
 
+    probe_log("M1_UPLOADS tag=%s recorded=%u", tag, (unsigned)S.h.writes);
+    probe_log(" left_out=%u\n", (unsigned)settle_uploads());
     probe_log("STEP tag=%s each step alone\n", tag);
     for (int check = 0; check < 3; ++check) {
         static const char *const issue_name[3] = { "issue_trusted", "issue_sixteenth", "issue_all_bytes" }, *const count_name[3] = { "trusted", "sixteenth", "all_bytes" };
