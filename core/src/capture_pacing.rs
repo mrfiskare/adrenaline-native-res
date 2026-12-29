@@ -8,6 +8,10 @@
 //! new as if all had been. The same for a frame the game has already gone on
 //! from: following it is how the capture catches up.
 //!
+//! And once a whole frame waits, one that would be done only after the
+//! renderer took that one is of no use, if another whole one will be in time
+//! for the drawing after.
+//!
 //! Both only guess ahead. If the renderer is done sooner than expected, the
 //! frame that waits is one from when it began: drawing it would show the game
 //! hardly further than before, a whole drawing time late. So the renderer
@@ -88,13 +92,22 @@ impl RendererPace {
             && now.wrapping_sub(self.asked_at.load(Relaxed)) <= frame.saturating_mul(5) / 2
     }
 
+    /// The shortest of the last drawings.
+    fn shortest(&self) -> u32 {
+        self.busy.iter().map(|time| time.load(Relaxed)).min().unwrap_or(0)
+    }
+
+    /// Whether a frame copied whole at `at` waits for the renderer to be done.
+    fn is_waiting(&self, at: u32) -> bool {
+        self.is_busy.load(Relaxed) != 0 && at.wrapping_sub(self.taken_at.load(Relaxed)) as i32 > 0
+    }
+
     /// How long the renderer surely stays busy from `now` on.
     fn busy_for(&self, now: u32) -> u32 {
         if self.is_busy.load(Relaxed) == 0 {
             return 0;
         }
-        let shortest = self.busy.iter().map(|time| time.load(Relaxed)).min().unwrap_or(0);
-        shortest.saturating_sub(now.wrapping_sub(self.taken_at.load(Relaxed)))
+        self.shortest().saturating_sub(now.wrapping_sub(self.taken_at.load(Relaxed)))
     }
 }
 
@@ -129,12 +142,17 @@ impl GamePace {
         self.times[kind][self.next[kind]] = now.wrapping_sub(self.done_at);
         self.done_at = now;
         self.next[kind] = (self.next[kind] + 1) % TIMES;
-        let [whole, followed] = self.times.map(|times| times.into_iter().max().unwrap_or(u32::MAX));
+        let longest = self.times[0].into_iter().max().unwrap_or(u32::MAX);
+        // Without the longest: one hitch would have more frames copied for as
+        // long as it is remembered.
+        let [whole, followed] = self.times.map(|mut times| {
+            times.sort_unstable();
+            times[TIMES - 2]
+        });
         // Never more than a whole one: a followed frame in which the game loaded
         // for a second would keep all later ones from being followed, and only
         // these could tell that it is over. The same if none is known yet.
         let followed = if self.times[1].contains(&0) { whole } else { followed.min(whole) };
-        let longest = whole;
         self.late = if is_over && self.late < MOST_LATE { self.late + 1 } else { 0 };
         renderer.game_time.store(longest, Relaxed);
         if !self.follows {
@@ -142,7 +160,13 @@ impl GamePace {
         }
         renderer.has_skipped.store(self.follows as u32, Relaxed);
         // The one that begins, a whole one after it, and half a frame to spare.
-        self.follows = self.late != 0 || followed.saturating_add(whole).saturating_add(longest / 2) <= renderer.busy_for(now);
+        let two = followed.saturating_add(whole);
+        let busy = renderer.busy_for(now);
+        let is_early = two.saturating_add(whole / 2) <= busy;
+        // One waits, and the one that begins comes too late to take its place.
+        let is_waiting = renderer.is_waiting(renderer.copied_at.load(Relaxed));
+        let is_useless = is_waiting && busy != 0 && busy < whole && two.saturating_add(whole).saturating_add(whole / 2) <= busy.saturating_add(renderer.shortest());
+        self.follows = self.late != 0 || is_early || is_useless;
         self.follows
     }
 }
@@ -239,6 +263,48 @@ mod tests {
     }
 
     /// God of War's level, all copied after its loading (Vita, 338a9bb).
+    /// God of War's level: a whole frame takes the game 50 ms, one followed 33,
+    /// a drawing 200, all give or take some. Two of three frames were copied.
+    #[test]
+    fn little_more_than_one_frame_is_copied_for_each_drawing() {
+        for (whole, followed, render, hitch) in [(50_000, 33_000, 200_000, 0), (50_000, 28_000, 200_000, 0), (45_000, 30_000, 170_000, 0), (50_000, 33_000, 200_000, 40)] {
+            let (renderer, mut game) = (RendererPace::new(), GamePace::new());
+            let (mut now, mut done_at, mut waiting, mut follows) = (0u32, 0u32, None, false);
+            let (mut copied, mut ages) = (0, Vec::new());
+            let mut noise = 1u32;
+            let mut vary = |time: u32| {
+                noise = noise.wrapping_mul(1_103_515_245).wrapping_add(12345);
+                time - time / 10 + (noise >> 16) % (time / 5)
+            };
+            for frame in 1..=3000 {
+                copied += !follows as u32;
+                now += vary(if follows { followed } else { whole }) * if hitch != 0 && frame % hitch == 0 { 2 } else { 1 };
+                if done_at <= now {
+                    renderer.ask(done_at);
+                    let start = if waiting.is_some() { done_at } else { now };
+                    let last = waiting.take().or((!follows).then_some(now));
+                    if let Some(at) = last {
+                        ages.push(start - at);
+                        renderer.take(start);
+                        done_at = start + vary(render);
+                        if at != now && !follows {
+                            waiting = Some(now);
+                        }
+                    }
+                } else if !follows {
+                    waiting = Some(now);
+                }
+                follows = game.frame_done(now, &renderer, false);
+            }
+            let drawn = ages.len() as u32;
+            assert!(copied * 10 <= drawn * 19, "{copied} copied for {drawn}");
+            // The renderer hardly ever waits for one, and the frames are new.
+            assert!(now / drawn <= render + render / 20, "{}", now / drawn);
+            ages.sort_unstable();
+            assert!(ages[ages.len() * 95 / 100] <= 2 * whole, "{ages:?}");
+        }
+    }
+
     #[test]
     fn a_long_wait_in_a_followed_frame_is_forgotten() {
         let (renderer, mut game, mut now) = (RendererPace::new(), GamePace::new(), 0);
