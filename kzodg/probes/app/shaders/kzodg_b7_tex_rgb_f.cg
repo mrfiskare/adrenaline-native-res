@@ -1,0 +1,11 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// M0.7 B7: no fog, the alpha from the color alone (TCC RGB). The output format cuts to 1.
+// The vertex program has doubled color.rgb already (0..2) where the GE doubles.
+half4 main(
+    float3 uv : TEXCOORD0,
+    half4 color : TEXCOORD1,
+    uniform sampler2D tex : TEXUNIT0) : COLOR
+{
+    half4 t = tex2Dproj<half4>(tex, uv);
+    return half4(t.rgb * color.rgb, color.a);
+}

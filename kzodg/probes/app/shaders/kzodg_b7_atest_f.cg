@@ -1,0 +1,14 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// M0.7 B7: no fog, with the alpha test.
+// The vertex program has doubled color.rgb already (0..2) where the GE doubles.
+half4 main(
+    float3 uv : TEXCOORD0,
+    half4 color : TEXCOORD1,
+    uniform sampler2D tex : TEXUNIT0,
+    uniform float4 test) : COLOR
+{
+    half4 c = tex2Dproj<half4>(tex, uv) * color;
+    half a = floor(c.a * 255.0h + 0.5h);
+    if ((a - (half)test.x) * ((half)test.y - a) * (half)test.z < 0.0h) discard;
+    return c;
+}
