@@ -1,0 +1,575 @@
+/* SPDX-License-Identifier: GPL-3.0-or-later */
+/* M0 Probe 2: Fill-rate & memory-placement matrix.
+ * Measures 0 (control), 1, 2, 4, and 8 full-screen draws per scene using
+ * dedicated GXM vertex & fragment notifications timed against
+ * sceKernelGetProcessTimeWide(). Verifies rendered pixels on every config. */
+#include "probe_common.h"
+#include "probe_shaders.h"
+#include <psp2/kernel/processmgr.h>
+#include <psp2/kernel/threadmgr.h>
+#include <psp2/power.h>
+#include <string.h>
+
+enum {
+    P2_TEX_W = 256,
+    P2_TEX_H = 256,
+    P2_MAX_REPS = 30,
+};
+
+typedef enum {
+    P2_SHADE_FLAT = 0,
+    P2_SHADE_TEX_POINT,
+    P2_SHADE_TEX_LINEAR,
+} P2Shade;
+
+typedef enum {
+    P2_DEPTH_NONE = 0,
+    P2_DEPTH_CDRAM_NOLS,
+    P2_DEPTH_CDRAM_LS,
+    P2_DEPTH_MAIN_NOLS,
+    P2_DEPTH_MAIN_LS,
+} P2Depth;
+
+typedef enum {
+    P2_OP_OPAQUE = 0,
+    P2_OP_BLEND,
+    P2_OP_ALPHA_TEST,
+    P2_OP_FB_READ,
+} P2Op;
+
+typedef enum {
+    P2_TFMT_8888 = 0,
+    P2_TFMT_565,
+    P2_TFMT_P8,
+} P2TexFmt;
+
+typedef struct {
+    const char *name;
+    int width, height;
+    int col_cdram;
+    int col_565;
+    P2Depth depth;
+    P2Shade shade;
+    int tex_cdram;
+    P2TexFmt tex_fmt;
+    P2Op op;
+    int include_zero;
+} P2Config;
+
+typedef struct { float x, y, z; uint32_t rgba; } P2ColorVert;
+typedef struct { float x, y, z, u, v; } P2TexVert;
+typedef struct { float x, y, z, w, u, v; uint32_t rgba; float fog, q; uint32_t spec; } P2GeVert;
+
+static const P2Config k_configs[] = {
+    /* 1. Color placement & format (960x544, flat opaque) */
+    { "960_flat_cdram_8888",        960, 544, 1, 0, P2_DEPTH_NONE,       P2_SHADE_FLAT,       1, P2_TFMT_8888, P2_OP_OPAQUE, 1 },
+    { "960_flat_main_8888",         960, 544, 0, 0, P2_DEPTH_NONE,       P2_SHADE_FLAT,       1, P2_TFMT_8888, P2_OP_OPAQUE, 1 },
+    { "960_flat_cdram_565",         960, 544, 1, 1, P2_DEPTH_NONE,       P2_SHADE_FLAT,       1, P2_TFMT_8888, P2_OP_OPAQUE, 0 },
+    { "960_flat_main_565",          960, 544, 0, 1, P2_DEPTH_NONE,       P2_SHADE_FLAT,       1, P2_TFMT_8888, P2_OP_OPAQUE, 0 },
+
+    /* 2. Depth placement & force load/store (960x544, flat opaque) */
+    { "960_flat_cdram_dcdram_nols", 960, 544, 1, 0, P2_DEPTH_CDRAM_NOLS, P2_SHADE_FLAT,       1, P2_TFMT_8888, P2_OP_OPAQUE, 0 },
+    { "960_flat_cdram_dcdram_ls",   960, 544, 1, 0, P2_DEPTH_CDRAM_LS,   P2_SHADE_FLAT,       1, P2_TFMT_8888, P2_OP_OPAQUE, 0 },
+    { "960_flat_cdram_dmain_nols",  960, 544, 1, 0, P2_DEPTH_MAIN_NOLS,  P2_SHADE_FLAT,       1, P2_TFMT_8888, P2_OP_OPAQUE, 0 },
+    { "960_flat_cdram_dmain_ls",    960, 544, 1, 0, P2_DEPTH_MAIN_LS,    P2_SHADE_FLAT,       1, P2_TFMT_8888, P2_OP_OPAQUE, 0 },
+    { "960_flat_main_dmain_nols",   960, 544, 0, 0, P2_DEPTH_MAIN_NOLS,  P2_SHADE_FLAT,       1, P2_TFMT_8888, P2_OP_OPAQUE, 0 },
+    { "960_flat_main_dmain_ls",     960, 544, 0, 0, P2_DEPTH_MAIN_LS,    P2_SHADE_FLAT,       1, P2_TFMT_8888, P2_OP_OPAQUE, 0 },
+
+    /* 3. Texture format, filter & placement (960x544, opaque) */
+    { "960_tex_pt_cdram_c8888_tcd", 960, 544, 1, 0, P2_DEPTH_NONE,       P2_SHADE_TEX_POINT,  1, P2_TFMT_8888, P2_OP_OPAQUE, 0 },
+    { "960_tex_bl_cdram_c8888_tcd", 960, 544, 1, 0, P2_DEPTH_NONE,       P2_SHADE_TEX_LINEAR, 1, P2_TFMT_8888, P2_OP_OPAQUE, 0 },
+    { "960_tex_pt_cdram_c8888_tmn", 960, 544, 1, 0, P2_DEPTH_NONE,       P2_SHADE_TEX_POINT,  0, P2_TFMT_8888, P2_OP_OPAQUE, 0 },
+    { "960_tex_bl_cdram_c8888_tmn", 960, 544, 1, 0, P2_DEPTH_NONE,       P2_SHADE_TEX_LINEAR, 0, P2_TFMT_8888, P2_OP_OPAQUE, 0 },
+    { "960_tex_pt_main_c8888_tcd",  960, 544, 0, 0, P2_DEPTH_NONE,       P2_SHADE_TEX_POINT,  1, P2_TFMT_8888, P2_OP_OPAQUE, 0 },
+    { "960_tex_pt_main_c8888_tmn",  960, 544, 0, 0, P2_DEPTH_NONE,       P2_SHADE_TEX_POINT,  0, P2_TFMT_8888, P2_OP_OPAQUE, 0 },
+    { "960_tex_bl_cdram_565_tcd",   960, 544, 1, 0, P2_DEPTH_NONE,       P2_SHADE_TEX_LINEAR, 1, P2_TFMT_565,  P2_OP_OPAQUE, 0 },
+    { "960_tex_bl_cdram_565_tmn",   960, 544, 1, 0, P2_DEPTH_NONE,       P2_SHADE_TEX_LINEAR, 0, P2_TFMT_565,  P2_OP_OPAQUE, 0 },
+    { "960_tex_bl_cdram_p8_tcd",    960, 544, 1, 0, P2_DEPTH_NONE,       P2_SHADE_TEX_LINEAR, 1, P2_TFMT_P8,   P2_OP_OPAQUE, 0 },
+    { "960_tex_bl_cdram_p8_tmn",    960, 544, 1, 0, P2_DEPTH_NONE,       P2_SHADE_TEX_LINEAR, 0, P2_TFMT_P8,   P2_OP_OPAQUE, 0 },
+
+    /* 4. Blend, alpha-test (discard), framebuffer read (__nativecolor) */
+    { "960_flat_blend_cdram_8888",  960, 544, 1, 0, P2_DEPTH_NONE,       P2_SHADE_FLAT,       1, P2_TFMT_8888, P2_OP_BLEND,  0 },
+    { "960_flat_blend_main_8888",   960, 544, 0, 0, P2_DEPTH_NONE,       P2_SHADE_FLAT,       1, P2_TFMT_8888, P2_OP_BLEND,  0 },
+    { "960_tex_blend_cdram_8888",   960, 544, 1, 0, P2_DEPTH_NONE,       P2_SHADE_TEX_LINEAR, 1, P2_TFMT_8888, P2_OP_BLEND,  0 },
+    { "960_tex_blend_main_8888",    960, 544, 0, 0, P2_DEPTH_NONE,       P2_SHADE_TEX_LINEAR, 0, P2_TFMT_8888, P2_OP_BLEND,  0 },
+    { "960_tex_blend_cdram_565",    960, 544, 1, 1, P2_DEPTH_NONE,       P2_SHADE_TEX_LINEAR, 1, P2_TFMT_565,  P2_OP_BLEND,  0 },
+    { "960_tex_blend_main_565",     960, 544, 0, 1, P2_DEPTH_NONE,       P2_SHADE_TEX_LINEAR, 0, P2_TFMT_565,  P2_OP_BLEND,  0 },
+    { "960_tex_atest_cdram_8888",   960, 544, 1, 0, P2_DEPTH_NONE,       P2_SHADE_TEX_POINT,  1, P2_TFMT_8888, P2_OP_ALPHA_TEST, 0 },
+    { "960_tex_atest_main_8888",    960, 544, 0, 0, P2_DEPTH_NONE,       P2_SHADE_TEX_POINT,  0, P2_TFMT_8888, P2_OP_ALPHA_TEST, 0 },
+    { "960_tex_fbread_cdram_8888",  960, 544, 1, 0, P2_DEPTH_NONE,       P2_SHADE_TEX_POINT,  1, P2_TFMT_8888, P2_OP_FB_READ, 0 },
+    { "960_tex_fbread_main_8888",   960, 544, 0, 0, P2_DEPTH_NONE,       P2_SHADE_TEX_POINT,  0, P2_TFMT_8888, P2_OP_FB_READ, 0 },
+
+    /* 5. PSP resolution (480x272) controls */
+    { "480_flat_cdram_8888",        480, 272, 1, 0, P2_DEPTH_NONE,       P2_SHADE_FLAT,       1, P2_TFMT_8888, P2_OP_OPAQUE, 1 },
+    { "480_flat_main_8888",         480, 272, 0, 0, P2_DEPTH_NONE,       P2_SHADE_FLAT,       1, P2_TFMT_8888, P2_OP_OPAQUE, 0 },
+    { "480_tex_blend_cdram_8888",   480, 272, 1, 0, P2_DEPTH_NONE,       P2_SHADE_TEX_LINEAR, 1, P2_TFMT_8888, P2_OP_BLEND,  0 },
+    { "480_tex_blend_main_8888",    480, 272, 0, 0, P2_DEPTH_NONE,       P2_SHADE_TEX_LINEAR, 0, P2_TFMT_8888, P2_OP_BLEND,  0 },
+};
+
+static const float k_zero4[4] = { 0, 0, 0, 0 };
+static const float k_one4[4]  = { 1, 1, 1, 1 };
+
+static void set_u4(void *buf, const SceGxmProgram *prog, const char *name, const float v[4]) {
+    const SceGxmProgramParameter *p = sceGxmProgramFindParameterByName(prog, name);
+    if (p) sceGxmSetUniformDataF(buf, p, 0, 4, v);
+}
+
+static int p2_check_pixel(uint32_t actual, uint32_t expect, int is_565) {
+    if (is_565) {
+        int r0 = (int)(actual & 31u), r1 = (int)(expect & 31u);
+        int g0 = (int)((actual >> 5) & 63u), g1 = (int)((expect >> 5) & 63u);
+        int b0 = (int)((actual >> 11) & 31u), b1 = (int)((expect >> 11) & 31u);
+        return (r0 - r1 >= -2 && r0 - r1 <= 2) &&
+               (g0 - g1 >= -3 && g0 - g1 <= 3) &&
+               (b0 - b1 >= -2 && b0 - b1 <= 2);
+    }
+    for (int ch = 0; ch < 3; ++ch) {
+        int a = (int)((actual >> (ch * 8)) & 255u);
+        int e = (int)((expect >> (ch * 8)) & 255u);
+        if (a - e < -4 || a - e > 4) return 0;
+    }
+    return 1;
+}
+
+static uint32_t p2_pack_565_col_bgr(uint8_t r, uint8_t g, uint8_t b) {
+    /* SCE_GXM_COLOR_FORMAT_U5U6U5_BGR stores R in high 5 bits, G in middle 6, B in low 5. */
+    return ((uint32_t)(r >> 3) << 11) | ((uint32_t)(g >> 2) << 5) | (uint32_t)(b >> 3);
+}
+
+static uint32_t p2_expand_565_bgr_to_abgr(uint16_t v) {
+    uint32_t r = v & 31u;
+    uint32_t g = (v >> 5) & 63u;
+    uint32_t b = (v >> 11) & 31u;
+    r = (r << 3) | (r >> 2);
+    g = (g << 2) | (g >> 4);
+    b = (b << 3) | (b >> 2);
+    return (b << 16) | (g << 8) | r;
+}
+
+int run_probe2(void) {
+    probe_log("PROBE2 start configs=%u\n", (unsigned)(sizeof(k_configs) / sizeof(k_configs[0])));
+    probe_log_clocks("probe2_start");
+
+    /* Allocate temporary Probe 2 memory pools (all freed on exit). */
+    ProbeBlock b_col_cd, b_col_mn, b_dep_cd, b_dep_mn;
+    ProbeBlock b_tex_cd, b_tex_mn, b_pal, b_geom;
+    memset(&b_col_cd, 0, sizeof(b_col_cd));
+    memset(&b_col_mn, 0, sizeof(b_col_mn));
+    memset(&b_dep_cd, 0, sizeof(b_dep_cd));
+    memset(&b_dep_mn, 0, sizeof(b_dep_mn));
+    memset(&b_tex_cd, 0, sizeof(b_tex_cd));
+    memset(&b_tex_mn, 0, sizeof(b_tex_mn));
+    memset(&b_pal, 0, sizeof(b_pal));
+    memset(&b_geom, 0, sizeof(b_geom));
+
+    int rc = 0;
+    SceGxmShaderPatcher *patch = g_gpu.patch;
+    SceGxmContext *ctx = g_gpu.ctx;
+
+    SceGxmShaderPatcherId id_cv = 0, id_cf = 0, id_tv = 0, id_tf = 0, id_pv = 0, id_atf = 0, id_rdf = 0;
+    SceGxmVertexProgram *vp_col = NULL, *vp_tex = NULL, *vp_ge = NULL;
+    SceGxmFragmentProgram *fp_col = NULL, *fp_col_bl = NULL, *fp_col_565 = NULL, *fp_col_bl_565 = NULL;
+    SceGxmFragmentProgram *fp_tex = NULL, *fp_tex_bl = NULL, *fp_tex_565 = NULL, *fp_tex_bl_565 = NULL;
+    SceGxmFragmentProgram *fp_at = NULL, *fp_rd = NULL;
+    SceGxmRenderTarget *rt960 = NULL, *rt480 = NULL;
+
+    /* 960x544x4 = 2.0 MiB rounded up to 2.25 MiB; depth S8D24 960x576x4 = 2.11 MiB -> 2.5 MiB */
+    if ((rc = probe_alloc_block("p2-col-cd", 2560u * 1024u, PROBE_MEM_CDRAM_RW, &b_col_cd, NULL)) < 0) goto cleanup;
+    if ((rc = probe_alloc_block("p2-col-mn", 2560u * 1024u, PROBE_MEM_MAIN_RW,  &b_col_mn, NULL)) < 0) goto cleanup;
+    if ((rc = probe_alloc_block("p2-dep-cd", 2560u * 1024u, PROBE_MEM_CDRAM_RW, &b_dep_cd, NULL)) < 0) goto cleanup;
+    if ((rc = probe_alloc_block("p2-dep-mn", 2560u * 1024u, PROBE_MEM_MAIN_RW,  &b_dep_mn, NULL)) < 0) goto cleanup;
+    if ((rc = probe_alloc_block("p2-tex-cd", 512u * 1024u,  PROBE_MEM_CDRAM_RW, &b_tex_cd, NULL)) < 0) goto cleanup;
+    if ((rc = probe_alloc_block("p2-tex-mn", 512u * 1024u,  PROBE_MEM_MAIN_RW,  &b_tex_mn, NULL)) < 0) goto cleanup;
+    if ((rc = probe_alloc_block("p2-pal",    4096u,         PROBE_MEM_MAIN_RW,  &b_pal, NULL)) < 0) goto cleanup;
+    if ((rc = probe_alloc_block("p2-geom",   64u * 1024u,   PROBE_MEM_MAIN_RW,  &b_geom, NULL)) < 0) goto cleanup;
+
+    /* Fill textures: solid known color (R=64, G=160, B=224, A=255 -> 0xFFE0A040) so pixel check is exact. */
+    const uint32_t tex_rgba = 0xffe0a040u;
+    const uint16_t tex_565  = (uint16_t)(((224u >> 3) << 11) | ((160u >> 2) << 5) | (64u >> 3));
+    const uint16_t col_565_exp = (uint16_t)p2_pack_565_col_bgr(64, 160, 224);
+    const uint32_t tex_565_exp_8888 = p2_expand_565_bgr_to_abgr(tex_565);
+    uint32_t *pal = (uint32_t *)b_pal.ptr;
+    for (unsigned i = 0; i < 256; ++i) pal[i] = tex_rgba;
+
+    for (unsigned off = 0; off < 2; ++off) {
+        uint8_t *base = (uint8_t *)(off ? b_tex_mn.ptr : b_tex_cd.ptr);
+        uint32_t *t8888 = (uint32_t *)base;
+        for (unsigned i = 0; i < P2_TEX_W * P2_TEX_H; ++i) t8888[i] = tex_rgba;
+        uint16_t *t565 = (uint16_t *)(base + 256u * 1024u);
+        for (unsigned i = 0; i < P2_TEX_W * P2_TEX_H; ++i) t565[i] = tex_565;
+        uint8_t *tp8 = base + 384u * 1024u;
+        memset(tp8, 1, P2_TEX_W * P2_TEX_H);
+    }
+
+    /* Geometry buffer layout inside b_geom. */
+    uint8_t *gp = (uint8_t *)b_geom.ptr;
+    P2ColorVert *cv960 = (P2ColorVert *)(gp + 0x0000);
+    P2ColorVert *cv480 = (P2ColorVert *)(gp + 0x0100);
+    P2TexVert   *tv960 = (P2TexVert   *)(gp + 0x0200);
+    P2TexVert   *tv480 = (P2TexVert   *)(gp + 0x0300);
+    P2GeVert    *gv960 = (P2GeVert    *)(gp + 0x0400);
+    float *u_scissor   = (float       *)(gp + 0x0800);
+    uint16_t *indices  = (uint16_t    *)(gp + 0x0900);
+
+    static const uint16_t quad_idx[6] = { 0, 1, 2, 0, 2, 3 };
+    memcpy(indices, quad_idx, sizeof(quad_idx));
+
+    /* Opaque green-blue quad or half-alpha blend quad (R=64, G=160, B=224, A=128) */
+    const uint32_t flat_col = 0xffe0a040u;
+    const float cx[4] = { 0, 1, 1, 0 }, cy[4] = { 0, 0, 1, 1 };
+    for (int i = 0; i < 4; ++i) {
+        cv960[i] = (P2ColorVert){ cx[i] * 960.0f, cy[i] * 544.0f, 0.5f, flat_col };
+        cv480[i] = (P2ColorVert){ cx[i] * 480.0f, cy[i] * 272.0f, 0.5f, flat_col };
+        tv960[i] = (P2TexVert){ cx[i] * 960.0f, cy[i] * 544.0f, 0.5f, cx[i], cy[i] };
+        tv480[i] = (P2TexVert){ cx[i] * 480.0f, cy[i] * 272.0f, 0.5f, cx[i], cy[i] };
+        gv960[i] = (P2GeVert){ cx[i] * 960.0f, cy[i] * 544.0f, 0.5f, 1.0f, cx[i], cy[i], 0xffffffffu, 1.0f, 1.0f, 0u };
+    }
+    u_scissor[0] = 0.0f; u_scissor[1] = 0.0f; u_scissor[2] = 961.0f; u_scissor[3] = 545.0f;
+
+    /* Register & patch programs. */
+    if ((rc = sceGxmShaderPatcherRegisterProgram(patch, (const SceGxmProgram *)nr_color_v_gxp, &id_cv)) < 0) goto cleanup;
+    if ((rc = sceGxmShaderPatcherRegisterProgram(patch, (const SceGxmProgram *)nr_color_f_gxp, &id_cf)) < 0) goto cleanup;
+    if ((rc = sceGxmShaderPatcherRegisterProgram(patch, (const SceGxmProgram *)nr_tex_v_gxp, &id_tv)) < 0) goto cleanup;
+    if ((rc = sceGxmShaderPatcherRegisterProgram(patch, (const SceGxmProgram *)nr_tex_tint_f_gxp, &id_tf)) < 0) goto cleanup;
+    if ((rc = sceGxmShaderPatcherRegisterProgram(patch, (const SceGxmProgram *)gxm_pixel_v_gxp, &id_pv)) < 0) goto cleanup;
+    if ((rc = sceGxmShaderPatcherRegisterProgram(patch, (const SceGxmProgram *)gxm_quick_short_tested_f_gxp, &id_atf)) < 0) goto cleanup;
+    if ((rc = sceGxmShaderPatcherRegisterProgram(patch, (const SceGxmProgram *)gxm_quick_tex_read_f_gxp, &id_rdf)) < 0) goto cleanup;
+
+    const SceGxmProgram *p_cv = (const SceGxmProgram *)nr_color_v_gxp;
+    const SceGxmProgram *p_tv = (const SceGxmProgram *)nr_tex_v_gxp;
+    const SceGxmProgram *p_pv = (const SceGxmProgram *)gxm_pixel_v_gxp;
+    const SceGxmProgram *p_tf = (const SceGxmProgram *)nr_tex_tint_f_gxp;
+    const SceGxmProgram *p_atf = (const SceGxmProgram *)gxm_quick_short_tested_f_gxp;
+    const SceGxmProgram *p_rdf = (const SceGxmProgram *)gxm_quick_tex_read_f_gxp;
+
+    /* Color vertex program */
+    {
+        SceGxmVertexAttribute attrs[2] = {
+            { .streamIndex = 0, .offset = 0, .format = SCE_GXM_ATTRIBUTE_FORMAT_F32, .componentCount = 3,
+              .regIndex = sceGxmProgramParameterGetResourceIndex(sceGxmProgramFindParameterByName(p_cv, "aPosition")) },
+            { .streamIndex = 0, .offset = 12, .format = SCE_GXM_ATTRIBUTE_FORMAT_U8N, .componentCount = 4,
+              .regIndex = sceGxmProgramParameterGetResourceIndex(sceGxmProgramFindParameterByName(p_cv, "aColor")) },
+        };
+        SceGxmVertexStream st = { .stride = sizeof(P2ColorVert), .indexSource = SCE_GXM_INDEX_SOURCE_INDEX_16BIT };
+        if ((rc = sceGxmShaderPatcherCreateVertexProgram(patch, id_cv, attrs, 2, &st, 1, &vp_col)) < 0) goto cleanup;
+    }
+    /* Texture vertex program */
+    {
+        SceGxmVertexAttribute attrs[2] = {
+            { .streamIndex = 0, .offset = 0, .format = SCE_GXM_ATTRIBUTE_FORMAT_F32, .componentCount = 3,
+              .regIndex = sceGxmProgramParameterGetResourceIndex(sceGxmProgramFindParameterByName(p_tv, "aPosition")) },
+            { .streamIndex = 0, .offset = 12, .format = SCE_GXM_ATTRIBUTE_FORMAT_F32, .componentCount = 2,
+              .regIndex = sceGxmProgramParameterGetResourceIndex(sceGxmProgramFindParameterByName(p_tv, "aTexcoord")) },
+        };
+        SceGxmVertexStream st = { .stride = sizeof(P2TexVert), .indexSource = SCE_GXM_INDEX_SOURCE_INDEX_16BIT };
+        if ((rc = sceGxmShaderPatcherCreateVertexProgram(patch, id_tv, attrs, 2, &st, 1, &vp_tex)) < 0) goto cleanup;
+    }
+    /* GE pixel_v vertex program (for quick_short_tested_f & quick_textured_read_f) */
+    {
+        SceGxmVertexAttribute attrs[6] = {
+            { 0, 0,  SCE_GXM_ATTRIBUTE_FORMAT_F32, 4, sceGxmProgramParameterGetResourceIndex(sceGxmProgramFindParameterByName(p_pv, "aPosition")) },
+            { 0, 16, SCE_GXM_ATTRIBUTE_FORMAT_F32, 2, sceGxmProgramParameterGetResourceIndex(sceGxmProgramFindParameterByName(p_pv, "aTexcoord")) },
+            { 0, 24, SCE_GXM_ATTRIBUTE_FORMAT_U8N, 4, sceGxmProgramParameterGetResourceIndex(sceGxmProgramFindParameterByName(p_pv, "aColor")) },
+            { 0, 28, SCE_GXM_ATTRIBUTE_FORMAT_F32, 1, sceGxmProgramParameterGetResourceIndex(sceGxmProgramFindParameterByName(p_pv, "aFog")) },
+            { 0, 32, SCE_GXM_ATTRIBUTE_FORMAT_F32, 1, sceGxmProgramParameterGetResourceIndex(sceGxmProgramFindParameterByName(p_pv, "aProjected")) },
+            { 0, 36, SCE_GXM_ATTRIBUTE_FORMAT_U8N, 4, sceGxmProgramParameterGetResourceIndex(sceGxmProgramFindParameterByName(p_pv, "aSpecular")) },
+        };
+        SceGxmVertexStream st = { .stride = sizeof(P2GeVert), .indexSource = SCE_GXM_INDEX_SOURCE_INDEX_16BIT };
+        if ((rc = sceGxmShaderPatcherCreateVertexProgram(patch, id_pv, attrs, 6, &st, 1, &vp_ge)) < 0) goto cleanup;
+    }
+
+    SceGxmBlendInfo blend_on = {
+        .colorMask = SCE_GXM_COLOR_MASK_ALL,
+        .colorFunc = SCE_GXM_BLEND_FUNC_ADD,
+        .alphaFunc = SCE_GXM_BLEND_FUNC_ADD,
+        .colorSrc = SCE_GXM_BLEND_FACTOR_SRC_ALPHA,
+        .colorDst = SCE_GXM_BLEND_FACTOR_ONE_MINUS_SRC_ALPHA,
+        .alphaSrc = SCE_GXM_BLEND_FACTOR_ONE,
+        .alphaDst = SCE_GXM_BLEND_FACTOR_ZERO,
+    };
+    SceGxmBlendInfo blend_off = { .colorMask = SCE_GXM_COLOR_MASK_ALL, .colorFunc = SCE_GXM_BLEND_FUNC_NONE, .alphaFunc = SCE_GXM_BLEND_FUNC_NONE };
+
+    if ((rc = sceGxmShaderPatcherCreateFragmentProgram(patch, id_cf, SCE_GXM_OUTPUT_REGISTER_FORMAT_UCHAR4, SCE_GXM_MULTISAMPLE_NONE, NULL, p_cv, &fp_col)) < 0) goto cleanup;
+    if ((rc = sceGxmShaderPatcherCreateFragmentProgram(patch, id_cf, SCE_GXM_OUTPUT_REGISTER_FORMAT_UCHAR4, SCE_GXM_MULTISAMPLE_NONE, &blend_on, p_cv, &fp_col_bl)) < 0) goto cleanup;
+    if ((rc = sceGxmShaderPatcherCreateFragmentProgram(patch, id_cf, SCE_GXM_OUTPUT_REGISTER_FORMAT_UCHAR4, SCE_GXM_MULTISAMPLE_NONE, NULL, p_cv, &fp_col_565)) < 0) goto cleanup;
+    if ((rc = sceGxmShaderPatcherCreateFragmentProgram(patch, id_cf, SCE_GXM_OUTPUT_REGISTER_FORMAT_UCHAR4, SCE_GXM_MULTISAMPLE_NONE, &blend_on, p_cv, &fp_col_bl_565)) < 0) goto cleanup;
+    if ((rc = sceGxmShaderPatcherCreateFragmentProgram(patch, id_tf, SCE_GXM_OUTPUT_REGISTER_FORMAT_UCHAR4, SCE_GXM_MULTISAMPLE_NONE, NULL, p_tv, &fp_tex)) < 0) goto cleanup;
+    if ((rc = sceGxmShaderPatcherCreateFragmentProgram(patch, id_tf, SCE_GXM_OUTPUT_REGISTER_FORMAT_UCHAR4, SCE_GXM_MULTISAMPLE_NONE, &blend_on, p_tv, &fp_tex_bl)) < 0) goto cleanup;
+    if ((rc = sceGxmShaderPatcherCreateFragmentProgram(patch, id_tf, SCE_GXM_OUTPUT_REGISTER_FORMAT_UCHAR4, SCE_GXM_MULTISAMPLE_NONE, NULL, p_tv, &fp_tex_565)) < 0) goto cleanup;
+    if ((rc = sceGxmShaderPatcherCreateFragmentProgram(patch, id_tf, SCE_GXM_OUTPUT_REGISTER_FORMAT_UCHAR4, SCE_GXM_MULTISAMPLE_NONE, &blend_on, p_tv, &fp_tex_bl_565)) < 0) goto cleanup;
+    if ((rc = sceGxmShaderPatcherCreateFragmentProgram(patch, id_atf, SCE_GXM_OUTPUT_REGISTER_FORMAT_UCHAR4, SCE_GXM_MULTISAMPLE_NONE, NULL, p_pv, &fp_at)) < 0) goto cleanup;
+    /* __nativecolor program MUST be created with GXM blending disabled */
+    if ((rc = sceGxmShaderPatcherCreateFragmentProgram(patch, id_rdf, SCE_GXM_OUTPUT_REGISTER_FORMAT_UCHAR4, SCE_GXM_MULTISAMPLE_NONE, &blend_off, p_pv, &fp_rd)) < 0) goto cleanup;
+
+    SceGxmRenderTargetParams rtp;
+    memset(&rtp, 0, sizeof(rtp));
+    rtp.width = 960; rtp.height = 544; rtp.scenesPerFrame = 1; rtp.driverMemBlock = -1; rtp.multisampleMode = SCE_GXM_MULTISAMPLE_NONE;
+    if ((rc = sceGxmCreateRenderTarget(&rtp, &rt960)) < 0) goto cleanup;
+    rtp.width = 480; rtp.height = 272;
+    if ((rc = sceGxmCreateRenderTarget(&rtp, &rt480)) < 0) goto cleanup;
+
+    const SceGxmProgramParameter *wvp_col = sceGxmProgramFindParameterByName(p_cv, "wvp");
+    const SceGxmProgramParameter *wvp_tex = sceGxmProgramFindParameterByName(p_tv, "wvp");
+    const SceGxmProgramParameter *wvp_ge  = sceGxmProgramFindParameterByName(p_pv, "wvp");
+    const SceGxmProgramParameter *u_tint  = sceGxmProgramFindParameterByName(p_tf, "uTintColor");
+
+    volatile uint32_t *nv = sceGxmGetNotificationRegion() + PROBE_NOTIFY_P2_V;
+    volatile uint32_t *nf = sceGxmGetNotificationRegion() + PROBE_NOTIFY_P2_F;
+    uint32_t seq_v = *nv, seq_f = *nf;
+
+    unsigned reps = g_gpu.fast_mode ? 2u : P2_MAX_REPS;
+    unsigned px_fails = 0;
+    unsigned ncfg = (unsigned)(sizeof(k_configs) / sizeof(k_configs[0]));
+
+    for (unsigned ci = 0; ci < ncfg; ++ci) {
+        sceKernelPowerTick(SCE_KERNEL_POWER_TICK_DEFAULT);
+        const P2Config *cfg = &k_configs[ci];
+        void *col_mem = cfg->col_cdram ? b_col_cd.ptr : b_col_mn.ptr;
+        SceGxmColorSurface csurf;
+        memset(&csurf, 0, sizeof(csurf));
+        rc = sceGxmColorSurfaceInit(&csurf,
+                                    cfg->col_565 ? SCE_GXM_COLOR_FORMAT_U5U6U5_BGR : SCE_GXM_COLOR_FORMAT_A8B8G8R8,
+                                    SCE_GXM_COLOR_SURFACE_LINEAR,
+                                    SCE_GXM_COLOR_SURFACE_SCALE_NONE,
+                                    SCE_GXM_OUTPUT_REGISTER_SIZE_32BIT,
+                                    (uint32_t)cfg->width, (uint32_t)cfg->height, (uint32_t)cfg->width,
+                                    col_mem);
+        if (rc < 0) { probe_log("P2_ERR cfg=%s csurf rc=%08x\n", cfg->name, (unsigned)rc); goto cleanup; }
+
+        SceGxmDepthStencilSurface dsurf;
+        SceGxmDepthStencilSurface *dptr = NULL;
+        if (cfg->depth != P2_DEPTH_NONE) {
+            int d_cdram = (cfg->depth == P2_DEPTH_CDRAM_NOLS || cfg->depth == P2_DEPTH_CDRAM_LS);
+            int d_ls    = (cfg->depth == P2_DEPTH_CDRAM_LS   || cfg->depth == P2_DEPTH_MAIN_LS);
+            uint32_t dw = ((uint32_t)cfg->width + 31u) & ~31u;
+            memset(&dsurf, 0, sizeof(dsurf));
+            rc = sceGxmDepthStencilSurfaceInit(&dsurf, SCE_GXM_DEPTH_STENCIL_FORMAT_S8D24,
+                                               SCE_GXM_DEPTH_STENCIL_SURFACE_TILED, dw,
+                                               d_cdram ? b_dep_cd.ptr : b_dep_mn.ptr, NULL);
+            if (rc < 0) { probe_log("P2_ERR cfg=%s dsurf rc=%08x\n", cfg->name, (unsigned)rc); goto cleanup; }
+            sceGxmDepthStencilSurfaceSetForceLoadMode(&dsurf,
+                d_ls ? SCE_GXM_DEPTH_STENCIL_FORCE_LOAD_ENABLED : SCE_GXM_DEPTH_STENCIL_FORCE_LOAD_DISABLED);
+            sceGxmDepthStencilSurfaceSetForceStoreMode(&dsurf,
+                d_ls ? SCE_GXM_DEPTH_STENCIL_FORCE_STORE_ENABLED : SCE_GXM_DEPTH_STENCIL_FORCE_STORE_DISABLED);
+            dptr = &dsurf;
+        }
+
+        SceGxmTexture tex;
+        if (cfg->shade != P2_SHADE_FLAT) {
+            uint8_t *tbase = (uint8_t *)(cfg->tex_cdram ? b_tex_cd.ptr : b_tex_mn.ptr);
+            SceGxmTextureFormat tfmt = SCE_GXM_TEXTURE_FORMAT_U8U8U8U8_ABGR;
+            void *tdata = tbase;
+            if (cfg->tex_fmt == P2_TFMT_565) { tfmt = SCE_GXM_TEXTURE_FORMAT_U5U6U5_BGR; tdata = tbase + 256u * 1024u; }
+            else if (cfg->tex_fmt == P2_TFMT_P8) { tfmt = SCE_GXM_TEXTURE_FORMAT_P8_ABGR; tdata = tbase + 384u * 1024u; }
+            rc = sceGxmTextureInitLinear(&tex, tdata, tfmt, P2_TEX_W, P2_TEX_H, 1);
+            if (!rc && cfg->tex_fmt == P2_TFMT_P8) rc = sceGxmTextureSetPalette(&tex, b_pal.ptr);
+            SceGxmTextureFilter flt = (cfg->shade == P2_SHADE_TEX_LINEAR)
+                ? SCE_GXM_TEXTURE_FILTER_LINEAR : SCE_GXM_TEXTURE_FILTER_POINT;
+            if (!rc) rc = sceGxmTextureSetMinFilter(&tex, flt);
+            if (!rc) rc = sceGxmTextureSetMagFilter(&tex, flt);
+            if (rc < 0) { probe_log("P2_ERR cfg=%s tex rc=%08x\n", cfg->name, (unsigned)rc); goto cleanup; }
+        }
+
+        float ortho[16];
+        probe_make_ortho(ortho, (float)cfg->width, (float)cfg->height);
+        SceGxmRenderTarget *rt = (cfg->width == 960) ? rt960 : rt480;
+
+        static const unsigned layer_list[] = { 0, 1, 2, 4, 8 };
+        for (unsigned li = 0; li < 5; ++li) {
+            unsigned layers = layer_list[li];
+            if (layers == 0 && !cfg->include_zero) continue;
+
+            uint32_t v_times[P2_MAX_REPS];
+            uint32_t f_times[P2_MAX_REPS];
+
+            /* Pre-fill sentinel before pixel check on 1-layer draw (or 0-layer control). */
+            uint32_t sentinel32 = 0xff112233u;
+            uint16_t sentinel16 = 0x1234u;
+            if (layers <= 1) {
+                if (cfg->col_565) {
+                    uint16_t *p = (uint16_t *)col_mem;
+                    for (int i = 0; i < cfg->width * cfg->height; ++i) p[i] = sentinel16;
+                } else {
+                    uint32_t *p = (uint32_t *)col_mem;
+                    for (int i = 0; i < cfg->width * cfg->height; ++i) p[i] = sentinel32;
+                }
+            }
+
+            for (unsigned rep = 0; rep <= reps; ++rep) {
+                sceGxmBeginScene(ctx, 0, rt, NULL, NULL, NULL, &csurf, dptr);
+                sceGxmSetViewport(ctx, cfg->width * 0.5f, cfg->width * 0.5f,
+                                  cfg->height * 0.5f, -cfg->height * 0.5f, 0.0f, 1.0f);
+                sceGxmSetRegionClip(ctx, SCE_GXM_REGION_CLIP_NONE, 0, 0, (unsigned)cfg->width - 1u, (unsigned)cfg->height - 1u);
+                sceGxmSetCullMode(ctx, SCE_GXM_CULL_NONE);
+                if (dptr) {
+                    sceGxmSetFrontDepthFunc(ctx, SCE_GXM_DEPTH_FUNC_ALWAYS);
+                    sceGxmSetFrontDepthWriteEnable(ctx, SCE_GXM_DEPTH_WRITE_ENABLED);
+                } else {
+                    sceGxmSetFrontDepthFunc(ctx, SCE_GXM_DEPTH_FUNC_ALWAYS);
+                    sceGxmSetFrontDepthWriteEnable(ctx, SCE_GXM_DEPTH_WRITE_DISABLED);
+                }
+
+                for (unsigned d = 0; d < layers; ++d) {
+                    if (cfg->op == P2_OP_ALPHA_TEST || cfg->op == P2_OP_FB_READ) {
+                        sceGxmSetVertexProgram(ctx, vp_ge);
+                        sceGxmSetFragmentProgram(ctx, cfg->op == P2_OP_ALPHA_TEST ? fp_at : fp_rd);
+                        void *vu = NULL;
+                        sceGxmReserveVertexDefaultUniformBuffer(ctx, &vu);
+                        sceGxmSetUniformDataF(vu, wvp_ge, 0, 16, ortho);
+                        sceGxmSetVertexUniformBuffer(ctx, 1, u_scissor);
+                        sceGxmSetFragmentTexture(ctx, 0, &tex);
+                        void *fu = NULL;
+                        sceGxmReserveFragmentDefaultUniformBuffer(ctx, &fu);
+                        const SceGxmProgram *fp = (cfg->op == P2_OP_ALPHA_TEST) ? p_atf : p_rdf;
+                        const float part_v[4] = { 1.0f, 1.0f, 1.0f, 0.0f };
+                        const float test_v[4] = { 0.5f, 255.5f, 1.0f, 255.0f };
+                        const float scis_v[4] = { 0.0f, 0.0f, 960.0f, 544.0f };
+                        const float sten_v[4] = { -1.0f, 256.0f, 1.0f, 0.0f };
+                        const float sfix_v[4] = { 255.0f, 255.0f, 255.0f, 1.0f };
+                        const float tfix_v[4] = { 0.0f, 0.0f, 0.0f, 0.0f };
+                        const float aout_v[4] = { 0.0f, 1.0f, 0.0f, 0.0f };
+                        const float fog_v[4]  = { 0.0f, 0.0f, 0.0f, 1.0f };
+                        set_u4(fu, fp, "part", part_v);
+                        set_u4(fu, fp, "least", k_zero4);
+                        set_u4(fu, fp, "alpha", (const float[4]){ 0.0f, 1.0f, 0.0f, 0.0f });
+                        set_u4(fu, fp, "fogColor", fog_v);
+                        set_u4(fu, fp, "fixedSource", (const float[4]){ 1.0f, 1.0f, 1.0f, 0.0f });
+                        set_u4(fu, fp, "test", test_v);
+                        if (cfg->op == P2_OP_FB_READ) {
+                            set_u4(fu, fp, "scissor", scis_v);
+                            set_u4(fu, fp, "stencil", sten_v);
+                            set_u4(fu, fp, "sourceFixed", sfix_v);
+                            set_u4(fu, fp, "sourceFrom", k_zero4);
+                            set_u4(fu, fp, "targetFixed", tfix_v);
+                            set_u4(fu, fp, "targetFrom", k_zero4);
+                            set_u4(fu, fp, "alphaOut", aout_v);
+                        }
+                        sceGxmSetVertexStream(ctx, 0, gv960);
+                    } else if (cfg->shade == P2_SHADE_FLAT) {
+                        sceGxmSetVertexProgram(ctx, vp_col);
+                        SceGxmFragmentProgram *fp = (cfg->op == P2_OP_BLEND)
+                            ? (cfg->col_565 ? fp_col_bl_565 : fp_col_bl)
+                            : (cfg->col_565 ? fp_col_565 : fp_col);
+                        sceGxmSetFragmentProgram(ctx, fp);
+                        void *vu = NULL;
+                        sceGxmReserveVertexDefaultUniformBuffer(ctx, &vu);
+                        sceGxmSetUniformDataF(vu, wvp_col, 0, 16, ortho);
+                        sceGxmSetVertexStream(ctx, 0, cfg->width == 960 ? cv960 : cv480);
+                    } else {
+                        sceGxmSetVertexProgram(ctx, vp_tex);
+                        SceGxmFragmentProgram *fp = (cfg->op == P2_OP_BLEND)
+                            ? (cfg->col_565 ? fp_tex_bl_565 : fp_tex_bl)
+                            : (cfg->col_565 ? fp_tex_565 : fp_tex);
+                        sceGxmSetFragmentProgram(ctx, fp);
+                        void *vu = NULL;
+                        sceGxmReserveVertexDefaultUniformBuffer(ctx, &vu);
+                        sceGxmSetUniformDataF(vu, wvp_tex, 0, 16, ortho);
+                        sceGxmSetFragmentTexture(ctx, 0, &tex);
+                        void *fu = NULL;
+                        sceGxmReserveFragmentDefaultUniformBuffer(ctx, &fu);
+                        sceGxmSetUniformDataF(fu, u_tint, 0, 4, k_one4);
+                        sceGxmSetVertexStream(ctx, 0, cfg->width == 960 ? tv960 : tv480);
+                    }
+                    sceGxmDraw(ctx, SCE_GXM_PRIMITIVE_TRIANGLES, SCE_GXM_INDEX_FORMAT_U16, indices, 6);
+                }
+
+                uint32_t target_v = ++seq_v;
+                uint32_t target_f = ++seq_f;
+                SceGxmNotification nvn = { .address = nv, .value = target_v };
+                SceGxmNotification nfn = { .address = nf, .value = target_f };
+                uint64_t t0 = sceKernelGetProcessTimeWide();
+                sceGxmEndScene(ctx, &nvn, &nfn);
+                if (probe_wait_notify(nv, target_v, 5000000u) < 0) {
+                    probe_log("P2_TIMEOUT_V cfg=%s layers=%u\n", cfg->name, layers);
+                    rc = -60; goto cleanup;
+                }
+                uint32_t vt = (uint32_t)(sceKernelGetProcessTimeWide() - t0);
+                if (probe_wait_notify(nf, target_f, 5000000u) < 0) {
+                    probe_log("P2_TIMEOUT_F cfg=%s layers=%u\n", cfg->name, layers);
+                    rc = -61; goto cleanup;
+                }
+                uint32_t ft = (uint32_t)(sceKernelGetProcessTimeWide() - t0);
+                if (rep > 0) {
+                    v_times[rep - 1u] = vt;
+                    f_times[rep - 1u] = ft;
+                }
+            }
+
+            /* Pixel check on 1-layer and 0-layer verification scenes. */
+            int px_ok = 1;
+            uint32_t drawn_exp = cfg->col_565
+                ? (uint32_t)col_565_exp
+                : ((cfg->shade != P2_SHADE_FLAT && cfg->tex_fmt == P2_TFMT_565) ? tex_565_exp_8888 : (flat_col & 0x00ffffffu));
+            uint32_t sample = 0, expect = drawn_exp;
+            if (layers == 0 || layers == 1) {
+                sceGxmFinish(ctx);
+                int xs[5] = { 1, cfg->width - 2, 1, cfg->width - 2, cfg->width / 2 };
+                int ys[5] = { 1, 1, cfg->height - 2, cfg->height - 2, cfg->height / 2 };
+                uint32_t sent_exp = cfg->col_565 ? (uint32_t)sentinel16 : (sentinel32 & 0x00ffffffu);
+                if (layers == 0) expect = sent_exp;
+                for (int k = 0; k < 5; ++k) {
+                    uint32_t px = cfg->col_565
+                        ? (uint32_t)((uint16_t *)col_mem)[ys[k] * cfg->width + xs[k]]
+                        : (((uint32_t *)col_mem)[ys[k] * cfg->width + xs[k]] & 0x00ffffffu);
+                    if (k == 4) sample = px;
+                    if (layers == 0) {
+                        /* Undrawn target must not contain drawn color; Vita3K may zero-clear on begin. */
+                        int ok0 = !p2_check_pixel(px, drawn_exp, cfg->col_565) && (px == sent_exp || px == 0u);
+                        if (!ok0) { px_ok = 0; sample = px; }
+                    } else if (!p2_check_pixel(px, drawn_exp, cfg->col_565)) {
+                        px_ok = 0;
+                        sample = px;
+                    }
+                }
+                if (!px_ok) px_fails++;
+            }
+
+            uint32_t v_med = 0, v_max = 0, f_med = 0, f_max = 0;
+            probe_stats_u32(v_times, reps, &v_med, &v_max);
+            probe_stats_u32(f_times, reps, &f_med, &f_max);
+            probe_log("P2 cfg=%s layers=%u reps=%u v_med_us=%u v_max_us=%u f_med_us=%u f_max_us=%u "
+                      "px_ok=%d px=%06x exp=%06x cpu=%d gpu=%d bus=%d\n",
+                      cfg->name, layers, reps, v_med, v_max, f_med, f_max,
+                      px_ok, (unsigned)sample, (unsigned)expect,
+                      scePowerGetArmClockFrequency(), scePowerGetGpuClockFrequency(), scePowerGetBusClockFrequency());
+        }
+    }
+
+    probe_log("PROBE2 done configs=%u px_fails=%u rc=0\n", ncfg, px_fails);
+    rc = px_fails ? -20 : 0;
+
+cleanup:
+    sceGxmFinish(ctx);
+    if (rt960) sceGxmDestroyRenderTarget(rt960);
+    if (rt480) sceGxmDestroyRenderTarget(rt480);
+    if (fp_col) sceGxmShaderPatcherReleaseFragmentProgram(patch, fp_col);
+    if (fp_col_bl) sceGxmShaderPatcherReleaseFragmentProgram(patch, fp_col_bl);
+    if (fp_col_565) sceGxmShaderPatcherReleaseFragmentProgram(patch, fp_col_565);
+    if (fp_col_bl_565) sceGxmShaderPatcherReleaseFragmentProgram(patch, fp_col_bl_565);
+    if (fp_tex) sceGxmShaderPatcherReleaseFragmentProgram(patch, fp_tex);
+    if (fp_tex_bl) sceGxmShaderPatcherReleaseFragmentProgram(patch, fp_tex_bl);
+    if (fp_tex_565) sceGxmShaderPatcherReleaseFragmentProgram(patch, fp_tex_565);
+    if (fp_tex_bl_565) sceGxmShaderPatcherReleaseFragmentProgram(patch, fp_tex_bl_565);
+    if (fp_at) sceGxmShaderPatcherReleaseFragmentProgram(patch, fp_at);
+    if (fp_rd) sceGxmShaderPatcherReleaseFragmentProgram(patch, fp_rd);
+    if (vp_col) sceGxmShaderPatcherReleaseVertexProgram(patch, vp_col);
+    if (vp_tex) sceGxmShaderPatcherReleaseVertexProgram(patch, vp_tex);
+    if (vp_ge) sceGxmShaderPatcherReleaseVertexProgram(patch, vp_ge);
+    if (id_cv) sceGxmShaderPatcherUnregisterProgram(patch, id_cv);
+    if (id_cf) sceGxmShaderPatcherUnregisterProgram(patch, id_cf);
+    if (id_tv) sceGxmShaderPatcherUnregisterProgram(patch, id_tv);
+    if (id_tf) sceGxmShaderPatcherUnregisterProgram(patch, id_tf);
+    if (id_pv) sceGxmShaderPatcherUnregisterProgram(patch, id_pv);
+    if (id_atf) sceGxmShaderPatcherUnregisterProgram(patch, id_atf);
+    if (id_rdf) sceGxmShaderPatcherUnregisterProgram(patch, id_rdf);
+    probe_free_block(&b_geom);
+    probe_free_block(&b_pal);
+    probe_free_block(&b_tex_mn);
+    probe_free_block(&b_tex_cd);
+    probe_free_block(&b_dep_mn);
+    probe_free_block(&b_dep_cd);
+    probe_free_block(&b_col_mn);
+    probe_free_block(&b_col_cd);
+    probe_log_memory("after_probe2");
+    return rc;
+}
