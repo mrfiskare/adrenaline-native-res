@@ -709,6 +709,38 @@ impl PageSnapshot {
     }
 }
 
+const FOUND_PAGES: usize = 16;
+
+/// The pages the last reads of a frame lay in, by page number: a game calls
+/// thousands of short lists a frame, and going from one to the next and back
+/// looks the same few pages up again, each time in four tables that are
+/// rarely in the cache.
+pub struct FoundPages {
+    pages: [FoundPage; FOUND_PAGES],
+    /// Reads whose page wasn't here.
+    pub looked_up: u32,
+}
+
+#[derive(Clone, Copy)]
+struct FoundPage {
+    address: u32,
+    version: u32,
+    index: u32,
+}
+
+impl FoundPages {
+    pub const fn new() -> Self {
+        // No page has this address.
+        FoundPages { pages: [FoundPage { address: u32::MAX, version: 0, index: 0 }; FOUND_PAGES], looked_up: 0 }
+    }
+}
+
+impl Default for FoundPages {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
 /// Which textures are worth another look within a frame.
 ///
 /// A game can add glyphs to a font texture between two draws, but nothing says
@@ -865,6 +897,25 @@ impl SealedFrame {
             return Some(unsafe { bytes.add(off) });
         }
         self.snapshot.read_range(version, phys, len, staging).map(|(p, _)| p)
+    }
+
+    /// `read_sync_or_snapshot`, with the pages this frame's reads found last.
+    /// `found` must be new for each frame, which must not change any more.
+    pub fn read_noting(&self, found: &mut FoundPages, version: u32, phys: u32, len: usize, staging: &mut [u8]) -> Option<*const u8> {
+        let page = phys & !(PAGE_SIZE as u32 - 1);
+        let off = (phys - page) as usize;
+        // The capture's own lists and palettes lie in no page of the snapshot,
+        // but a page beside them could be: those go the usual way.
+        if len == 0 || off + len > PAGE_SIZE || page >= SYNC_CLUT_ADDR.min(SYNC_LIST_PC) & !(PAGE_SIZE as u32 - 1) {
+            return self.read_sync_or_snapshot(version, phys, len, staging);
+        }
+        let entry = &mut found.pages[(page as usize / PAGE_SIZE) % FOUND_PAGES];
+        if entry.address != page || entry.version != version {
+            let index = self.snapshot.index_in_version(page, version)?;
+            *entry = FoundPage { address: page, version, index: index as u32 };
+            found.looked_up += 1;
+        }
+        Some(self.snapshot.pages[entry.index as usize][off..].as_ptr())
     }
 
     /// A register as the frame found it, for the log (None: not restored,
@@ -3999,6 +4050,30 @@ mod tests {
         let kinds: Vec<u32> = frame.steps[..frame.step_count as usize].iter().map(|step| step.kind).collect();
         assert_eq!(kinds, [STEP_START, STEP_MEMORY, STEP_RESUME, STEP_MEMORY, STEP_RESUME]);
         assert_eq!(frame.steps[0].stall, frame.steps[0].pc + 4 * 14, "the first draw ends where the game sent it");
+    }
+
+    #[test]
+    fn noted_pages_give_what_looking_them_up_gives() {
+        let (mut src, mut cap, mut frame) = (MemSource::new(), GeCapture::new(), SealedFrame::new());
+        draw_glyphs(&mut src, &mut cap, &mut frame, &[(FONT, 1), (FONT, 2), (FONT, 3)], true);
+        let mut held: Vec<u32> = frame.snapshot.addresses[..frame.snapshot.page_count()].to_vec();
+        // Pages that aren't there, among them one that shares FONT's place.
+        held.extend([FONT + (FOUND_PAGES * PAGE_SIZE) as u32, 0x0BFF_D000, SYNC_LIST_PC, SYNC_CLUT_ADDR]);
+        let mut found = FoundPages::new();
+        let (mut one, mut other) = ([0u8; 64], [0u8; 64]);
+        let mut seed = 1u32;
+        let mut reads = 0;
+        for _ in 0..20_000 {
+            seed = seed.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+            let page = held[(seed >> 8) as usize % held.len()];
+            let phys = page + (seed >> 16 & 0xFFC);
+            let (version, len) = (seed >> 4 & 3, [4, 16, 64][(seed >> 28) as usize % 3]);
+            let expected = frame.read_sync_or_snapshot(version, phys, len, &mut one).map(|at| unsafe { core::slice::from_raw_parts(at, len).to_vec() });
+            let noted = frame.read_noting(&mut found, version, phys, len, &mut other).map(|at| unsafe { core::slice::from_raw_parts(at, len).to_vec() });
+            assert_eq!(noted, expected, "{phys:08x} version {version}, {len} bytes");
+            reads += noted.is_some() as u32;
+        }
+        assert!(found.looked_up > 0 && found.looked_up < reads, "{} of {reads}", found.looked_up);
     }
 
     #[test]

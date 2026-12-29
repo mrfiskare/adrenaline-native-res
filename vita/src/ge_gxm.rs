@@ -14,7 +14,7 @@ use nativeres_core::drawn_pages::DrawnPages;
 use nativeres_core::event_ring::{self, Next, RawEvent, Ring, RingHeader, RingReader, RingSource};
 use nativeres_core::fallback_reasons::{is_for_sony, FallbackTally, Reason};
 use nativeres_core::ge_capture::{
-    self, FrameDisposition, GeCapture, HarvestSource, SealedFrame as CapturedFrame, PAGE_SIZE, SYNC_LIST_PC,
+    self, FoundPages, FrameDisposition, GeCapture, HarvestSource, SealedFrame as CapturedFrame, PAGE_SIZE, SYNC_LIST_PC,
 };
 use nativeres_core::ge_present::{Acquire, Mode as PresentMode, PacingConfig, Presenter};
 use nativeres_core::memory::{physical, RAM_START};
@@ -417,6 +417,10 @@ struct FrameView {
     miss_addr: u32,
     miss_bytes: u32,
     miss_write: bool,
+    found: FoundPages,
+    /// Reads of PSP RAM, and those of them as long as the walk of a list asks for.
+    #[cfg(feature = "ge-profile")]
+    reads: [u32; 2],
 }
 
 #[inline]
@@ -474,7 +478,12 @@ unsafe extern "C" fn mem_read(user: *mut c_void, addr: u32, bytes: u32) -> *cons
     }
     let staging = core::slice::from_raw_parts_mut(view.staging, GE_STAGING_BYTES);
     let version = nativeres_ge_memory_version();
-    let held = frame.read_sync_or_snapshot(version, phys, len, staging).unwrap_or_else(|| read_live(frame, version, phys, len, staging));
+    #[cfg(feature = "ge-profile")]
+    {
+        view.reads[0] += 1;
+        view.reads[1] += matches!(len, 64 | 256 | 1024) as u32;
+    }
+    let held = frame.read_noting(&mut view.found, version, phys, len, staging).unwrap_or_else(|| read_live(frame, version, phys, len, staging));
     if held.is_null() {
         view.miss_addr = addr;
         view.miss_bytes = bytes;
@@ -1420,6 +1429,9 @@ unsafe fn worker_submit(
         miss_addr: 0,
         miss_bytes: 0,
         miss_write: false,
+        found: FoundPages::new(),
+        #[cfg(feature = "ge-profile")]
+        reads: [0; 2],
     };
     // What the game drew in frames left out since the last one is only in the
     // PSP's memory: ge-gxm's older buffers must not hide it.
@@ -1484,6 +1496,10 @@ unsafe fn worker_submit(
             sum.fetch_add(value, Ordering::Relaxed);
         }
         if look {
+            user_log::report(format_args!(
+                "OK: ge-gxm memory, frame {}: {} reads of PSP RAM, {} as long as a list's, {} looked their page up",
+                frame.frame_number, view.reads[0], view.reads[1], view.found.looked_up
+            ));
             log_memory(&*frame);
         }
     }
