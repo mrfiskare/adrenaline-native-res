@@ -2,7 +2,8 @@
 
 One recorded frame each: God of War 11953 (merged main picture), Underground
 Rivals race 17522 ULUS10007_0001. 960x544, medians. No game was running, effect
-passes are not included, the race lacks slope LOD (677 draws) and sprites in 3D (18).
+passes are not included. In both runs below the race lacks slope LOD (677 draws)
+and sprites in 3D (18).
 
 ## PHYSICAL_VITA, 29 December 2026, 333/222/222/111 MHz
 
@@ -64,3 +65,13 @@ replaced the modified 8.0.2 in between, so the two runs differ in that too.
 
 A new texture's bytes are read once, in bursts (97edd44), and converted by
 Codex's NEON code (c0b618b). Pictures in Vita3K 4691 equal to the pixel.
+
+The race's 677 draws in "slope" mip mode and its 18 3D sprites are drawn as the
+GE does (3716237 and the commit after it): no draw of either recording asks for
+something the renderer lacks. In Vita3K 4691 5,099 of the race's 130,560 pixels
+are far from the PSP-sized picture, 5,590 before; God of War's picture is the
+same. Cost on the Vita: not measured. Such a level is a texture read that waits
+for a logarithm, so the race's GPU time will rise.
+
+Build for that run, from 3716237 and these shaders: `kzodg_m1.vpk` SHA-256
+`6e6ebcc268c20d961f0c5876266a24b08f7675da600813ffc8219dda70a28f79`.
