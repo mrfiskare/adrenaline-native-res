@@ -7,6 +7,7 @@
  *   4. 3C main_only_cdram & main_merged_cdram (1 scene, PIXF #2 downsampled)
  *   5. 3D main_only_main  & main_merged_main  (1 scene) */
 #include "probe_common.h"
+#include "probe_swap.h"
 #include "pass_filter.h"
 #include "ge_gxm.h"
 #include <psp2/io/fcntl.h>
@@ -518,4 +519,248 @@ cleanup:
     free(g_guest_mem); g_guest_mem = NULL;
     probe_log_memory("after_probe3");
     return rc;
+}
+
+static void apply_gep_writes_to_vram(const P3GepWrite *writes, uint32_t nwrites, const uint8_t *blobs, uint32_t nblobs) {
+    for (uint32_t i = 0; i < nwrites; ++i) {
+        const P3GepWrite *w = &writes[i];
+        uint32_t off = w->to & 0x1fffffu;
+        if (w->from + w->size > nblobs) continue;
+        if (w->rows <= 1u || w->pitch == 0u) {
+            uint32_t n = w->size;
+            if (off < KZODG_VRAM_SIZE) {
+                if (n > KZODG_VRAM_SIZE - off) n = KZODG_VRAM_SIZE - off;
+                memcpy(g_vram + off, blobs + w->from, n);
+            }
+        } else {
+            uint32_t row_bytes = w->size / w->rows;
+            for (uint32_t y = 0; y < w->rows; ++y) {
+                uint32_t dst = off + y * w->pitch;
+                uint32_t src = w->from + y * row_bytes;
+                if (dst + row_bytes <= KZODG_VRAM_SIZE && src + row_bytes <= nblobs)
+                    memcpy(g_vram + dst, blobs + src, row_bytes);
+            }
+        }
+    }
+}
+
+static int run_m05_one_frame(const char *tag, const char *gep_path, int is_gow) {
+    SceUID fd = sceIoOpen(gep_path, SCE_O_RDONLY, 0);
+    if (fd < 0) {
+        probe_log("M05_FRAME tag=%s skipped reason=missing_gep\n", tag);
+        return 0;
+    }
+    probe_set_game_clocks(); /* 333/222/222/111 matching GoW & NFS */
+    probe_log("M05_FRAME tag=%s start\n", tag);
+    probe_log_clocks(tag);
+    probe_log_memory(tag);
+
+    int rc = 0;
+    P3GepWrite *writes = NULL;
+    uint8_t *blobs = NULL;
+    uint32_t *img_full1 = NULL, *img_mrg1 = NULL;
+    P3Ctx ctx;
+    memset(&ctx, 0, sizeof(ctx));
+
+    if (sceIoRead(fd, &g_hdr, sizeof(g_hdr)) != (int)sizeof(g_hdr) || g_hdr.magic != 0x46504547u) {
+        probe_log("M05_FRAME tag=%s err=bad_header magic=%08x\n", tag, (unsigned)g_hdr.magic);
+        sceIoClose(fd);
+        return -30;
+    }
+    if (g_hdr.memory == 0 || g_hdr.memory > P3_GEP_MAX) {
+        probe_log("M05_FRAME tag=%s err=bad_mem mem=%u\n", tag, (unsigned)g_hdr.memory);
+        sceIoClose(fd);
+        return -31;
+    }
+    g_guest_len = g_hdr.memory;
+    g_guest_mem = (uint8_t *)malloc(g_guest_len);
+    g_vram      = (uint8_t *)malloc(KZODG_VRAM_SIZE);
+    g_vram_prep = (uint8_t *)malloc(KZODG_VRAM_SIZE);
+    img_full1   = (uint32_t *)malloc(480u * 272u * 4u);
+    img_mrg1    = (uint32_t *)malloc(480u * 272u * 4u);
+    if (!g_guest_mem || !g_vram || !g_vram_prep || !img_full1 || !img_mrg1) {
+        probe_log("M05_FRAME tag=%s err=malloc_fail\n", tag);
+        sceIoClose(fd);
+        rc = -32; goto cleanup;
+    }
+    if (sceIoRead(fd, g_guest_mem, g_guest_len) != (int)g_guest_len) {
+        sceIoClose(fd); rc = -33; goto cleanup;
+    }
+    if (g_hdr.writes > 0) {
+        writes = (P3GepWrite *)malloc(g_hdr.writes * sizeof(P3GepWrite));
+        if (!writes || sceIoRead(fd, writes, g_hdr.writes * sizeof(P3GepWrite)) != (int)(g_hdr.writes * sizeof(P3GepWrite))) {
+            sceIoClose(fd); rc = -33; goto cleanup;
+        }
+    }
+    if (g_hdr.blobs > 0) {
+        blobs = (uint8_t *)malloc(g_hdr.blobs);
+        if (!blobs || sceIoRead(fd, blobs, g_hdr.blobs) != (int)g_hdr.blobs) {
+            sceIoClose(fd); rc = -33; goto cleanup;
+        }
+    }
+    sceIoClose(fd);
+
+    uint32_t *list = (uint32_t *)g_guest_mem;
+    uint32_t dropped = 0;
+    for (uint32_t i = 0; i < g_hdr.words; ++i) {
+        if (!ge_accepts(list[i])) { list[i] = 0; dropped++; }
+    }
+    int prc = kzodg_analyze_passes(list, g_hdr.words, g_hdr.address, &g_plan);
+    probe_log("M05_PLAN tag=%s rc=%d disp=%08x words=%u writes=%u blobs=%u dropped=%u passes=%u main=%u effect=%u snaps=%u\n",
+              tag, prc, (unsigned)g_hdr.address, (unsigned)g_hdr.words, (unsigned)g_hdr.writes,
+              (unsigned)g_hdr.blobs, dropped, g_plan.num_passes, g_plan.num_main_passes,
+              g_plan.num_effect_passes, g_plan.num_snapshots);
+    if (prc < 0) { rc = -34; goto cleanup; }
+
+    uint32_t tail_bytes = g_guest_len - g_hdr.words * 4u;
+    g_list_merged = (uint32_t *)malloc(g_guest_len);
+    if (!g_list_merged) { rc = -35; goto cleanup; }
+    memset(g_list_merged, 0, g_guest_len);
+    g_list_merged_words = kzodg_build_filtered_list(list, g_hdr.words, &g_plan, 0, g_list_merged, g_hdr.words);
+    if (g_list_merged_words < 0) {
+        probe_log("M05_FRAME tag=%s err=filter_overflow merged=%d orig=%u\n", tag, g_list_merged_words, (unsigned)g_hdr.words);
+        rc = -36; goto cleanup;
+    }
+    memcpy((uint8_t *)g_list_merged + g_hdr.words * 4u, g_guest_mem + g_hdr.words * 4u, tail_bytes);
+
+    /* 1. Prep at scale=1 (exact, CDRAM) to capture VRAM snapshots + verify 1x merge. */
+    if ((rc = p3_ctx_open(&ctx, 1, 16u * 1024u * 1024u)) < 0) goto cleanup;
+    uint8_t *init_vram = NULL;
+    if (g_hdr.writes > 0 && writes && blobs) {
+        memset(g_vram, 0, KZODG_VRAM_SIZE);
+        apply_gep_writes_to_vram(writes, g_hdr.writes, blobs, g_hdr.blobs);
+        memcpy(g_vram_prep, g_vram, KZODG_VRAM_SIZE);
+        init_vram = g_vram_prep;
+    }
+    uint32_t crc_f1 = 0, nb_f1 = 0, crc_m1 = 0, nb_m1 = 0;
+    rc = p3_run_once(&ctx, g_guest_mem, g_guest_len, init_vram, 1u, 0, 1, 0, img_full1, &crc_f1, &nb_f1);
+    if (rc < 0) { probe_log("M05_FRAME tag=%s err=prep_full rc=%d\n", tag, rc); goto cleanup; }
+    memcpy(g_vram_prep, g_vram, KZODG_VRAM_SIZE);
+    {
+        uint32_t fb_bytes = g_plan.main_fb_stride * 272u * kzodg_ge_bpp(g_plan.main_fb_fmt);
+        if (g_plan.main_fb_addr < KZODG_VRAM_SIZE) {
+            if (fb_bytes > KZODG_VRAM_SIZE - g_plan.main_fb_addr) fb_bytes = KZODG_VRAM_SIZE - g_plan.main_fb_addr;
+            memset(g_vram_prep + g_plan.main_fb_addr, 0, fb_bytes);
+        }
+        if (g_plan.main_zb_stride && g_plan.main_zb_addr < KZODG_VRAM_SIZE) {
+            uint32_t zb_bytes = g_plan.main_zb_stride * 272u * 2u;
+            if (zb_bytes > KZODG_VRAM_SIZE - g_plan.main_zb_addr) zb_bytes = KZODG_VRAM_SIZE - g_plan.main_zb_addr;
+            memset(g_vram_prep + g_plan.main_zb_addr, 0, zb_bytes);
+        }
+    }
+    if (g_hdr.writes > 0 && writes && blobs) {
+        memcpy(g_vram, g_vram_prep, KZODG_VRAM_SIZE);
+        apply_gep_writes_to_vram(writes, g_hdr.writes, blobs, g_hdr.blobs);
+        memcpy(g_vram_prep, g_vram, KZODG_VRAM_SIZE);
+    }
+    for (uint32_t si = 0; si < g_plan.num_snapshots; ++si) {
+        const KzodgSnapshot *sn = &g_plan.snapshots[si];
+        if (g_snap_data[si]) memcpy(g_vram_prep + sn->dst_addr, g_snap_data[si], sn->dst_bytes);
+    }
+    rc = p3_run_once(&ctx, (uint8_t *)g_list_merged, g_guest_len, g_vram_prep, 1u, 0, 0, 0, img_mrg1, &crc_m1, &nb_m1);
+    if (rc < 0) { probe_log("M05_FRAME tag=%s err=prep_merged rc=%d\n", tag, rc); goto cleanup; }
+    {
+        unsigned exact = 0, max_diff = 0;
+        for (unsigned i = 0; i < 480u * 272u; ++i) {
+            uint32_t a = img_full1[i], b = img_mrg1[i];
+            if (a == b) exact++;
+            for (int ch = 0; ch < 3; ++ch) {
+                int d = (int)((a >> (ch * 8)) & 255u) - (int)((b >> (ch * 8)) & 255u);
+                if (d < 0) d = -d;
+                if ((unsigned)d > max_diff) max_diff = (unsigned)d;
+            }
+        }
+        probe_log("M05_VERIFY_1X tag=%s scenes=%u crc_f=%08x crc_m=%08x exact=%u/130560 max_diff=%u\n",
+                  tag, g_scene_count, (unsigned)crc_f1, (unsigned)crc_m1, exact, max_diff);
+    }
+    p3_ctx_close(&ctx);
+
+    /* 2. Open MAIN 32 MiB P3Ctx, record 1 live main_merged scene (scale=2, quick). */
+    if ((rc = p3_ctx_open(&ctx, 0, P3_BUF_B)) < 0) goto cleanup;
+    probe_swap_rec_begin();
+    uint32_t live_crc = 0, live_nb = 0;
+    rc = p3_run_once(&ctx, (uint8_t *)g_list_merged, g_guest_len, g_vram_prep, 2u, 1, 0, 1, NULL, &live_crc, &live_nb);
+    if (rc < 0) {
+        probe_swap_rec_free();
+        probe_log("M05_FRAME tag=%s err=live_rec rc=%d\n", tag, rc);
+        goto cleanup;
+    }
+    SwapCounts sc;
+    rc = probe_swap_rec_end(&sc);
+    if (rc < 0) goto cleanup;
+    probe_log("M05_CATS tag=%s scenes=%u draws=%u helper=%u fallback=%u plain=%u tex=%u fog=%u atest=%u fog_atest=%u p10_s8d24=%u fbread_other=%u\n",
+              tag, g_scene_count, sc.draws, sc.n_helper, sc.n_fallback, sc.n_plain, sc.n_tex, sc.n_fog,
+              sc.n_atest, sc.n_fog_atest, sc.n_p10_s8d24, sc.n_fbread_other);
+    if (g_scene_count != 1) {
+        probe_log("M05_FRAME tag=%s err=not_single_scene scenes=%u\n", tag, g_scene_count);
+        rc = -38; goto cleanup;
+    }
+
+    /* Grab pointer & dims of the live 960x544 color buffer for B1 CRC check. */
+    const void *live_ptr = NULL;
+    uint32_t live_w = 0, live_h = 0, live_stride = 0;
+    uint32_t *col_ptr = NULL;
+    uint32_t live_buf_crc = 0;
+    sceGxmFinish(g_gpu.ctx);
+    if (ge_gxm_present_surface(ctx.backend, g_hdr.address, &live_ptr, &live_w, &live_h, &live_stride) == 0 &&
+        live_ptr && live_w > 0 && live_h > 0 && live_h <= 544u && live_stride >= live_w) {
+        col_ptr = (uint32_t *)live_ptr;
+        uint32_t row_crcs[544];
+        for (uint32_t y = 0; y < live_h; ++y)
+            row_crcs[y] = probe_crc32((const uint8_t *)(col_ptr + y * live_stride), live_w * 4u);
+        live_buf_crc = probe_crc32((const uint8_t *)row_crcs, live_h * 4u);
+    }
+
+    unsigned reps = g_gpu.fast_mode ? 2u : 30u;
+    unsigned b2b_n = g_gpu.fast_mode ? 8u : 60u;
+    unsigned b2b_ahead = (sc.draws > 2000u) ? 2u : 4u;
+
+    uint32_t b1_crc = 0;
+    if ((rc = probe_swap_replay_single(tag, g_gpu.ctx, SWAP_B1_BASE, reps, col_ptr, live_w, live_h, live_stride, &b1_crc, NULL)) < 0) goto cleanup;
+    int crc_match = col_ptr ? (b1_crc == live_buf_crc) : 1;
+    probe_log("M05_CRC_CHECK tag=%s w=%u h=%u stride=%u live=%08x b1=%08x crc_match=%d\n",
+              tag, live_w, live_h, live_stride, (unsigned)live_buf_crc, (unsigned)b1_crc, crc_match);
+    if ((rc = probe_swap_replay_b2b(tag, g_gpu.ctx, SWAP_B1_BASE, b2b_n, b2b_ahead)) < 0) goto cleanup;
+
+    if (is_gow) {
+        if ((rc = probe_swap_replay_single(tag, g_gpu.ctx, SWAP_B2_NO_FRAG, reps, NULL, 0, 0, 0, NULL, NULL)) < 0) goto cleanup;
+        if ((rc = probe_swap_replay_single(tag, g_gpu.ctx, SWAP_B3_FLAT, reps, NULL, 0, 0, 0, NULL, NULL)) < 0) goto cleanup;
+    }
+
+    if ((rc = probe_swap_replay_single(tag, g_gpu.ctx, SWAP_B4_LOWER, reps, NULL, 0, 0, 0, NULL, NULL)) < 0) goto cleanup;
+    if ((rc = probe_swap_replay_b2b(tag, g_gpu.ctx, SWAP_B4_LOWER, b2b_n, b2b_ahead)) < 0) goto cleanup;
+
+    if ((rc = probe_swap_replay_single(tag, g_gpu.ctx, SWAP_B5_REALISTIC, reps, NULL, 0, 0, 0, NULL, NULL)) < 0) goto cleanup;
+    if ((rc = probe_swap_replay_b2b(tag, g_gpu.ctx, SWAP_B5_REALISTIC, b2b_n, b2b_ahead)) < 0) goto cleanup;
+
+    if (is_gow) {
+        /* Repeat ONLY baseline (B1) at 444/222/222/166 for comparison with M0 Run 1b. */
+        probe_set_max_clocks();
+        probe_log_clocks("gow_b1_444");
+        if ((rc = probe_swap_replay_single("gow_444", g_gpu.ctx, SWAP_B1_BASE, reps, NULL, 0, 0, 0, NULL, NULL)) < 0) goto cleanup;
+        if ((rc = probe_swap_replay_b2b("gow_444", g_gpu.ctx, SWAP_B1_BASE, b2b_n, b2b_ahead)) < 0) goto cleanup;
+        probe_set_game_clocks();
+    }
+
+    probe_log("M05_FRAME tag=%s done rc=0\n", tag);
+
+cleanup:
+    probe_swap_rec_free();
+    p3_ctx_close(&ctx);
+    for (uint32_t i = 0; i < KZODG_MAX_SNAPSHOTS; ++i) { free(g_snap_data[i]); g_snap_data[i] = NULL; }
+    free(blobs); free(writes);
+    free(img_mrg1); free(img_full1);
+    free(g_vram_prep); g_vram_prep = NULL;
+    free(g_vram); g_vram = NULL;
+    free(g_list_merged); g_list_merged = NULL;
+    free(g_guest_mem); g_guest_mem = NULL;
+    probe_log_memory("after_m05_frame");
+    return rc;
+}
+
+int run_probe_m05_bc(void) {
+    int rc_gow = run_m05_one_frame("gow", PROBE_GEP_PATH, 1);
+    int rc_nfs = run_m05_one_frame("nfs", PROBE_NFS_GEP_PATH, 0);
+    probe_log("M05BC_SUMMARY rc_gow=%d rc_nfs=%d\n", rc_gow, rc_nfs);
+    return rc_gow ? rc_gow : rc_nfs;
 }

@@ -1,0 +1,14 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// M0.5 Part B5 (REALISTIC): minimal textured __nativecolor framebuffer-read shader.
+// shacc: precise
+__nativecolor __regformat unsigned char4 main(
+    __regformat unsigned char4 target : FRAGCOLOR,
+    float3 uv : TEXCOORD0,
+    half4 color : TEXCOORD1,
+    uniform sampler2D tex : TEXUNIT0) : COLOR
+{
+    half4 s = tex2Dproj<half4>(tex, uv) * color;
+    half4 d = (half4)target * (1.0h / 255.0h);
+    half3 rgb = saturate(s.rgb * s.a + d.rgb * (1.0h - s.a));
+    return (unsigned char4)(half4(rgb, d.a) * 255.0h + 0.5h);
+}

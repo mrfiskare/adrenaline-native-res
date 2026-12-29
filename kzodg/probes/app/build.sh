@@ -1,6 +1,6 @@
 #!/bin/sh
 # SPDX-License-Identifier: GPL-3.0-or-later
-# Builds kzodg_probe (M0 Probes 2, 3, and 5) and runs its PC host unit tests.
+# Builds kzodg_probe (M0.5) and runs its PC host unit tests.
 # Set FOR_VITA3K=1 to build build/kzodg_probe_vita3k.vpk for Vita3K 4691 only.
 set -eu
 DIR="$(cd "$(dirname "$0")" && pwd)"
@@ -30,24 +30,51 @@ else
     TAG="vita"
 fi
 
-# 3. Generate embedded shader header from existing GXP assets + kzodg_instanced_v.gxp.
+# 3. Generate embedded shader header from existing GXP assets + M0.5 shaders.
 python3 "$DIR/gen_shaders.py" \
     "$ROOT/vita/shaders" \
     "$GXM/shaders" \
     "$DIR/shaders" \
     "$OUT/probe_shaders.h"
 
-# 4. Compile and link kzodg_probe (Title ID: KZODG0001).
+# 4. Compile and link kzodg_probe (Title ID: KZODG0001) with link-time SceGxm wrappers.
 export VITASDK="${VITASDK:-/usr/local/vitasdk}"
 export PATH="$VITASDK/bin:$PATH"
 TARGET=armv7-sony-vita-newlibeabihf
 WORK="$OUT/$TAG"
 mkdir -p "$WORK"
 
+WRAP_FLAGS="\
+ -Wl,--wrap=sceGxmShaderPatcherRegisterProgram \
+ -Wl,--wrap=sceGxmShaderPatcherUnregisterProgram \
+ -Wl,--wrap=sceGxmShaderPatcherCreateVertexProgram \
+ -Wl,--wrap=sceGxmShaderPatcherReleaseVertexProgram \
+ -Wl,--wrap=sceGxmShaderPatcherCreateFragmentProgram \
+ -Wl,--wrap=sceGxmShaderPatcherReleaseFragmentProgram \
+ -Wl,--wrap=sceGxmBeginScene \
+ -Wl,--wrap=sceGxmEndScene \
+ -Wl,--wrap=sceGxmSetViewport \
+ -Wl,--wrap=sceGxmSetCullMode \
+ -Wl,--wrap=sceGxmSetRegionClip \
+ -Wl,--wrap=sceGxmSetTwoSidedEnable \
+ -Wl,--wrap=sceGxmSetFrontDepthFunc \
+ -Wl,--wrap=sceGxmSetFrontDepthWriteEnable \
+ -Wl,--wrap=sceGxmSetFrontStencilFunc \
+ -Wl,--wrap=sceGxmSetFrontStencilRef \
+ -Wl,--wrap=sceGxmSetVertexProgram \
+ -Wl,--wrap=sceGxmSetFragmentProgram \
+ -Wl,--wrap=sceGxmSetVertexStream \
+ -Wl,--wrap=sceGxmSetVertexUniformBuffer \
+ -Wl,--wrap=sceGxmReserveVertexDefaultUniformBuffer \
+ -Wl,--wrap=sceGxmSetFragmentTexture \
+ -Wl,--wrap=sceGxmReserveFragmentDefaultUniformBuffer \
+ -Wl,--wrap=sceGxmSetFragmentUniformBuffer \
+ -Wl,--wrap=sceGxmDraw"
+
 arm-vita-eabi-gcc -std=gnu11 -O2 -Wall -Wextra -Werror $EXTRA_DEFS \
     -I"$DIR" -I"$OUT" -I"$GXM/include" \
-    "$DIR/main.c" "$DIR/probe_common.c" "$DIR/probe2.c" "$DIR/probe3.c" \
-    -Wl,-q -Wl,--defsym,__sce_headroom=0x2000 \
+    "$DIR/main.c" "$DIR/probe_common.c" "$DIR/probe_swap.c" "$DIR/probe2.c" "$DIR/probe3.c" \
+    $WRAP_FLAGS -Wl,-q -Wl,--defsym,__sce_headroom=0x2000 \
     -o "$WORK/kzodg_probe.elf" \
     "$GXM/build/vita/libgegxm.a" "$GXM/build/rust/$TARGET/release/libgefront.a" \
     -lSceGxm_stub -lSceDisplay_stub -lSceCtrl_stub -lSceLibKernel_stub \
@@ -56,7 +83,7 @@ arm-vita-eabi-gcc -std=gnu11 -O2 -Wall -Wextra -Werror $EXTRA_DEFS \
 
 vita-elf-create "$WORK/kzodg_probe.elf" "$WORK/kzodg_probe.velf"
 vita-make-fself -c "$WORK/kzodg_probe.velf" "$WORK/eboot.bin"
-vita-mksfoex -s TITLE_ID=KZODG0001 -s APP_VER=01.00 'KZODG M0 Probe' "$WORK/param.sfo"
+vita-mksfoex -s TITLE_ID=KZODG0001 -s APP_VER=01.00 'KZODG M0.5 Probe' "$WORK/param.sfo"
 vita-pack-vpk -s "$WORK/param.sfo" -b "$WORK/eboot.bin" \
     -a "$GXM/THIRD_PARTY.md=THIRD_PARTY.md" \
     -a "$ROOT/LICENSE=LICENSE" \

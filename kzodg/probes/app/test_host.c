@@ -10,13 +10,13 @@
 
 static void test_math(void) {
     uint32_t a[5] = { 50, 10, 40, 20, 30 };
-    uint32_t med = 0, mx = 0;
-    probe_stats_u32(a, 5, &med, &mx);
-    assert(med == 30 && mx == 50);
+    uint32_t mn = 0, med = 0, mx = 0;
+    probe_stats_minmax_u32(a, 5, &mn, &med, &mx);
+    assert(mn == 10 && med == 30 && mx == 50);
 
     uint32_t b[4] = { 10, 20, 40, 30 };
-    probe_stats_u32(b, 4, &med, &mx);
-    assert(med == 25 && mx == 40);
+    probe_stats_minmax_u32(b, 4, &mn, &med, &mx);
+    assert(mn == 10 && med == 25 && mx == 40);
 
     uint32_t crc = probe_crc32((const uint8_t *)"123456789", 9);
     assert(crc == 0xcbf43926u);

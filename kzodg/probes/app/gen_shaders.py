@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 # SPDX-License-Identifier: GPL-3.0-or-later
-"""Embed the small set of existing GXP shaders + kzodg_instanced_v.gxp."""
+"""Embed existing GXP shaders + M0.5 probe shaders."""
 import pathlib
 import sys
 
@@ -15,10 +15,17 @@ ASSETS = [
     ("nr_tex_v", nr_shaders / "nativeres_texture_v.gxp"),
     ("nr_tex_tint_f", nr_shaders / "nativeres_texture_tint_f.gxp"),
     ("gxm_pixel_v", gxm_shaders / "pixel_v.gxp"),
+    ("gxm_quick_short_f", gxm_shaders / "quick_short_f.gxp"),
     ("gxm_quick_short_tested_f", gxm_shaders / "quick_short_tested_f.gxp"),
     ("gxm_quick_tex_read_f", gxm_shaders / "quick_textured_read_f.gxp"),
-    ("kz_instanced_v", probe_shaders / "kzodg_instanced_v.gxp"),
     ("kz_min_fbread_f", probe_shaders / "kzodg_min_fbread_f.gxp"),
+    ("kz_fbread_inc_f", probe_shaders / "kzodg_fbread_inc_f.gxp"),
+    ("kz_flat_col_f", probe_shaders / "kzodg_flat_col_f.gxp"),
+    ("kz_simple_tex_f", probe_shaders / "kzodg_simple_tex_f.gxp"),
+    ("kz_simple_tex_fog_f", probe_shaders / "kzodg_simple_tex_fog_f.gxp"),
+    ("kz_simple_tex_atest_f", probe_shaders / "kzodg_simple_tex_atest_f.gxp"),
+    ("kz_simple_tex_fog_atest_f", probe_shaders / "kzodg_simple_tex_fog_atest_f.gxp"),
+    ("kz_simple_fbread_f", probe_shaders / "kzodg_simple_fbread_f.gxp"),
 ]
 
 lines = ["/* SPDX-License-Identifier: GPL-3.0-or-later */",

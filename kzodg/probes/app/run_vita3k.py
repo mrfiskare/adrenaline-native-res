@@ -1,23 +1,12 @@
 #!/usr/bin/env python3
 # SPDX-License-Identifier: GPL-3.0-or-later
-"""Run kzodg_probe_vita3k.vpk in pinned official Vita3K build 4691 (8041ef142).
-
-Generates build/gow11953.gep from hrydgard/ppsspp-framedumps 11953, runs the
-probe suite in fast mode with pixel dumps, verifies all probe assertions, and
-compares the dumped Probe 3 frames against the PSP reference PNG.
-"""
+"""Run kzodg_probe_vita3k.vpk (M0.5) in pinned official Vita3K build 4691 (8041ef142)."""
 import hashlib
-import math
 import pathlib
-import re
 import shutil
-import struct
 import subprocess
 import sys
 import time
-
-import numpy as np
-from PIL import Image
 
 HERE = pathlib.Path(__file__).resolve().parent
 KZODG_ROOT = HERE.parent.parent.parent.parent  # agent-antigravity/kzodg
@@ -29,8 +18,7 @@ RUN_DIR = BUILD_DIR / "vita3k-run"
 
 VITA3K_EXE = pathlib.Path(r"C:\Git\ge-replacement\ge-gxm\build\vita3k-stock-4691\Vita3K.exe")
 GOW_DUMP = pathlib.Path(r"C:\Git\_reference\ppsspp-framedumps-full\dumps\11953 NPUG80325_0001 Performance regression in God Of War 1.8.0.ppdmp")
-GOW_REF = pathlib.Path(r"C:\Git\_reference\ppsspp-framedumps-full\ref\11953 NPUG80325_0001 Performance regression in God Of War 1.8.0-psp.png")
-PPSSPP_TOOLS = pathlib.Path(r"C:\Git\_reference\PPSSPP\Tools")
+NFS_DUMP = pathlib.Path(r"C:\Git\_reference\ppsspp-framedumps-full\dumps\21780 ULUS10114_0001 Need for Speed Carbon.ppdmp")
 
 EXPECTED_VITA3K = "4691-8041ef142"
 CONFIG = """---
@@ -45,14 +33,16 @@ async-pipeline-compilation: false
 high-accuracy: true
 ...
 """
-PIXF = struct.Struct("<4s3I")
 
 
-def psnr_db(a: np.ndarray, b: np.ndarray) -> float:
-    mse = float(np.mean((a.astype(np.float64) - b.astype(np.float64)) ** 2))
-    if mse == 0.0:
-        return 99.99
-    return 10.0 * math.log10((255.0 * 255.0) / mse)
+def ensure_gep(dump_path: pathlib.Path, gep_path: pathlib.Path) -> None:
+    if gep_path.is_file():
+        return
+    sys.path.insert(0, str(GXM_TOOLS))
+    import ppplay
+    body, about = ppplay.convert(dump_path.read_bytes())
+    gep_path.write_bytes(body)
+    print(f"Converted {dump_path.name} -> {gep_path.name} ({len(body)} bytes, disp=0x{about['display']['address']:08x})")
 
 
 def main() -> int:
@@ -67,13 +57,12 @@ def main() -> int:
         sys.exit(f"Refusing non-pinned Vita3K build: '{ver}' (expected {EXPECTED_VITA3K})")
 
     BUILD_DIR.mkdir(parents=True, exist_ok=True)
-    gep_path = BUILD_DIR / "gow11953.gep"
-    if not gep_path.is_file():
-        sys.path.insert(0, str(GXM_TOOLS))
-        import ppplay
-        body, about = ppplay.convert(GOW_DUMP.read_bytes())
-        gep_path.write_bytes(body)
-        print(f"Converted 11953 -> {gep_path.name} ({len(body)} bytes, disp=0x{about['display']['address']:08x})")
+    gow_gep = BUILD_DIR / "gow11953.gep"
+    nfs_gep = BUILD_DIR / "nfs21780.gep"
+    ensure_gep(GOW_DUMP, gow_gep)
+    include_nfs = NFS_DUMP.is_file()
+    if include_nfs:
+        ensure_gep(NFS_DUMP, nfs_gep)
 
     data_dir = PROFILE / "ux0" / "data"
     app_dir = PROFILE / "ux0" / "app" / "KZODG0001"
@@ -81,13 +70,14 @@ def main() -> int:
     shutil.rmtree(app_dir, ignore_errors=True)
 
     log_path = data_dir / "kzodg0001.log"
-    px_path = data_dir / "kzodg0001.pixels"
-    for p in (log_path, px_path, data_dir / "kzodg0001.stop"):
+    for p in (log_path, data_dir / "kzodg0001.stop", data_dir / "kzodg0001.dump_pixels",
+              data_dir / "kzodg0001.pixels", data_dir / "kzodg0001_nfs.gep"):
         p.unlink(missing_ok=True)
 
-    shutil.copyfile(gep_path, data_dir / "kzodg0001.gep")
+    shutil.copyfile(gow_gep, data_dir / "kzodg0001.gep")
+    if include_nfs and nfs_gep.is_file():
+        shutil.copyfile(nfs_gep, data_dir / "kzodg0001_nfs.gep")
     (data_dir / "kzodg0001.fast").write_bytes(b"1\n")
-    (data_dir / "kzodg0001.dump_pixels").write_bytes(b"1\n")
 
     if RUN_DIR.exists():
         shutil.rmtree(RUN_DIR, ignore_errors=True)
@@ -119,7 +109,7 @@ def main() -> int:
             if proc.poll() is None:
                 proc.kill()
                 proc.wait()
-            for p in (data_dir / "kzodg0001.fast", data_dir / "kzodg0001.dump_pixels", data_dir / "kzodg0001.gep"):
+            for p in (data_dir / "kzodg0001.fast", data_dir / "kzodg0001.gep", data_dir / "kzodg0001_nfs.gep"):
                 p.unlink(missing_ok=True)
 
     elapsed = time.monotonic() - t0
@@ -129,49 +119,20 @@ def main() -> int:
     print("=== GUEST LOG ===")
     print(log_text)
 
-    # Parse and compare dumped PIXF images against GoW 11953 reference.
-    if px_path.is_file() and GOW_REF.is_file():
-        raw = px_path.read_bytes()
-        shutil.copyfile(px_path, RUN_DIR / "kzodg0001.pixels")
-        ref = np.asarray(Image.open(GOW_REF).convert("RGB"))[:272, :480]
-        labels = {0: "full_1x", 1: "merged_1x", 2: "merged_2x_down"}
-        at = 0
-        imgs = {}
-        while at + PIXF.size <= len(raw):
-            magic, idx, rows, _ = PIXF.unpack_from(raw, at)
-            if magic != b"PIXF" or rows != 272:
-                break
-            at += PIXF.size
-            size = 480 * 272 * 4
-            if at + size > len(raw):
-                break
-            arr = np.frombuffer(raw, np.uint8, size, at).reshape(272, 480, 4)[:, :, :3].copy()
-            at += size
-            imgs[idx] = arr
-            name = labels.get(idx, f"idx_{idx}")
-            Image.fromarray(arr).save(RUN_DIR / f"p3_{name}.png")
-            diff = np.abs(arr.astype(np.int16) - ref.astype(np.int16))
-            print(f"IMG {name} vs PSP ref: PSNR={psnr_db(arr, ref):.2f}dB mean_abs={diff.mean():.2f} max={diff.max()} nonzero_px={int((arr != 0).any(axis=2).sum())}/130560")
-        if 0 in imgs and 1 in imgs:
-            diff = np.abs(imgs[0].astype(np.int16) - imgs[1].astype(np.int16))
-            exact = int((~diff.any(axis=2)).sum())
-            print(f"IMG merged_1x vs full_1x: PSNR={psnr_db(imgs[0], imgs[1]):.2f}dB exact={exact}/130560 mean_abs={diff.mean():.3f} max={diff.max()}")
-        if 0 in imgs and 1 in imgs and PPSSPP_TOOLS.is_dir():
-            sys.path.insert(0, str(PPSSPP_TOOLS))
-            import argparse, image_compare
-            opts = argparse.Namespace(tolerance=12, radius=1, min_neighbors=5, block=8, block_tolerance=8.0, crop=(480, 272))
-            _, _, area, blocks, bias = image_compare.compare(imgs[1].astype(np.int16), imgs[0].astype(np.int16), opts)
-            print(f"IMG_COMPARE merged_1x vs full_1x: area={int(area.sum())} blocks={int(blocks.sum())} bias={[round(float(-b), 2) for b in bias]}")
-
-    ok = (
-        "INIT rc=0" in log_text
-        and "P3_VERIFY_MERGED_1X" in log_text
-        and "exact=130560/130560" in log_text
-        and "mrg_cd_scenes=1" in log_text
-        and "mrg_mn_scenes=1" in log_text
-        and "PROBE2_MIN_FBREAD done px_fails=0 rc=0" in log_text
-        and "DONE rc=0 cleanup=0" in log_text
-    )
+    log_lines = log_text.splitlines()
+    checks = {
+        "INIT": "INIT rc=0" in log_text,
+        "M05A": "M05A done px_fails=0 rc=0" in log_text,
+        "GOW_EXACT": any(l.startswith("M05_VERIFY_1X tag=gow ") and "exact=130560/130560" in l for l in log_lines),
+        "GOW_CRC": any(l.startswith("M05_CRC_CHECK tag=gow ") and "crc_match=1" in l for l in log_lines),
+        "GOW_DONE": "M05_FRAME tag=gow done rc=0" in log_text,
+        "DONE": "DONE rc=0 cleanup=0" in log_text,
+    }
+    if include_nfs:
+        checks["NFS_CRC"] = any(l.startswith("M05_CRC_CHECK tag=nfs ") and "crc_match=1" in l for l in log_lines)
+        checks["NFS_DONE"] = "M05_FRAME tag=nfs done rc=0" in log_text
+    print("CHECKS:", checks)
+    ok = all(checks.values())
     print("VITA3K CHECK:", "PASS" if ok else "FAIL")
     return 0 if ok else 1
 

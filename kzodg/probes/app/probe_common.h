@@ -10,7 +10,8 @@
 
 #define PROBE_LOG_PATH    "ux0:data/kzodg0001.log"
 #define PROBE_PIXELS_PATH "ux0:data/kzodg0001.pixels"
-#define PROBE_GEP_PATH    "ux0:data/kzodg0001.gep"
+#define PROBE_GEP_PATH     "ux0:data/kzodg0001.gep"
+#define PROBE_NFS_GEP_PATH "ux0:data/kzodg0001_nfs.gep"
 #define PROBE_FAST_FLAG   "ux0:data/kzodg0001.fast"
 #define PROBE_DUMP_FLAG   "ux0:data/kzodg0001.dump_pixels"
 #define PROBE_STOP_FLAG   "ux0:data/kzodg0001.stop"
@@ -69,7 +70,9 @@ extern ProbeGpu g_gpu;
 
 void probe_log_init(void);
 void probe_log(const char *fmt, ...);
+void probe_set_clocks(int cpu, int gpu, int bus, int xbar);
 void probe_set_game_clocks(void);
+void probe_set_max_clocks(void);
 void probe_log_clocks(const char *tag);
 void probe_log_memory(const char *tag);
 
@@ -91,5 +94,7 @@ int run_probe2(void);
 int run_probe2_min_fbread(void);
 int run_probe3(void);
 int run_probe5(void);
+int run_probe_m05_a(void);
+int run_probe_m05_bc(void);
 
 #endif

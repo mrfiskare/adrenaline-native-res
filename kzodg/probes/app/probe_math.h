@@ -17,18 +17,25 @@ static inline void probe_sort_u32(uint32_t *vals, unsigned n) {
     }
 }
 
-static inline void probe_stats_u32(uint32_t *vals, unsigned n, uint32_t *med_out, uint32_t *max_out) {
+static inline void probe_stats_minmax_u32(uint32_t *vals, unsigned n,
+                                          uint32_t *min_out, uint32_t *med_out, uint32_t *max_out) {
     if (!n) {
+        if (min_out) *min_out = 0;
         if (med_out) *med_out = 0;
         if (max_out) *max_out = 0;
         return;
     }
     probe_sort_u32(vals, n);
+    if (min_out) *min_out = vals[0];
     if (med_out) {
         if (n & 1u) *med_out = vals[n / 2u];
         else *med_out = (uint32_t)(((uint64_t)vals[n / 2u - 1u] + (uint64_t)vals[n / 2u]) / 2u);
     }
     if (max_out) *max_out = vals[n - 1u];
+}
+
+static inline void probe_stats_u32(uint32_t *vals, unsigned n, uint32_t *med_out, uint32_t *max_out) {
+    probe_stats_minmax_u32(vals, n, 0, med_out, max_out);
 }
 
 static inline uint32_t probe_crc32_step(uint32_t crc, const uint8_t *data, uint32_t len) {

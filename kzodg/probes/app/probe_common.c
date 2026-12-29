@@ -61,11 +61,20 @@ void probe_log(const char *fmt, ...) {
     }
 }
 
+void probe_set_clocks(int cpu, int gpu, int bus, int xbar) {
+    scePowerSetArmClockFrequency(cpu);
+    scePowerSetBusClockFrequency(bus);
+    scePowerSetGpuClockFrequency(gpu);
+    scePowerSetGpuXbarClockFrequency(xbar);
+}
+
 void probe_set_game_clocks(void) {
-    scePowerSetArmClockFrequency(444);
-    scePowerSetBusClockFrequency(222);
-    scePowerSetGpuClockFrequency(222);
-    scePowerSetGpuXbarClockFrequency(166);
+    /* Stock Adrenaline clocks measured in both GoW and NFS by kzodg_probe_plugin. */
+    probe_set_clocks(333, 222, 222, 111);
+}
+
+void probe_set_max_clocks(void) {
+    probe_set_clocks(444, 222, 222, 166);
 }
 
 void probe_log_clocks(const char *tag) {
