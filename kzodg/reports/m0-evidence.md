@@ -485,3 +485,40 @@ Throwaway probe code only (`kzodg/probes/app`), `ge-gxm` untouched (`a864ca5`), 
 - Pass split / `565 KB` VRAM snapshot copy / sync: `+2–4 ms`
 - CPU-fallback draws: `+1–3 ms`
 - **Total omitted CPU work**: **`+9 to +23 ms`** steady (so even a passing `B2`/`B5` probe result is **not** a 30 fps promise).
+
+## M0.7: grouping and issuing the same draws
+
+Build: 4895529, ge-gxm a864ca5, `kzodg_probe.vpk` SHA-256 `2d480ca27a89174e4e79edc64469d7878d2067c3fb678083603081de716c0d8b`.
+Frames: God of War 11953, Underground Rivals race 17522 ULUS10007_0001. Medians of 30, back to back 60 pictures.
+
+### PHYSICAL_VITA, 29 December 2026, 333/222/222/111 MHz: one run, INCOMPLETE
+
+It stopped answering in the race's pipe part, after the same-stride times and
+before the map of all layers. No crash dump, black screen, the system went on.
+Cause unknown. The race's small step was not measured (834 draws against 835,
+so little was to be gained there).
+
+| ms | God of War | Race |
+|---|---|---|
+| GPU back to back, B5 / B6 / B7 | 32.2 / 29.2 / 29.4 | 21.9 / 21.7 / 21.7, limited by the CPU |
+| Copy the list (C0) | 2.5 | 3.3 |
+| Group, same stride / small step (C1) | 19.9 / 22.1 | 15.7 / not measured |
+| Issue, same stride / small step (C2) | 44.1 / 15.1 | 24.0 / not measured |
+| Draws, same stride / small step | 3,599 / 527 | 834 / 834 (count from the PC) |
+| Vertex time of the raw vertices, small step | 4.8 (ge-gxm's: 12.2) | 5.5 same stride |
+
+- The GPU takes a stream stride smaller than the vertex: the maps of all layers
+  are equal to the pixel in God of War (487,594 pixels not black).
+- Against the rule: both CPU stages pass, God of War's GPU lies between 28 and
+  33.3 ms. Copying, grouping and issuing add up to 39.7 ms in God of War and
+  43.0 in the race, so 30 fps needs them on two cores, a picture later.
+- Not in these numbers: lighting, texture conversion, sprites, effect passes
+  and their copies. The raw vertex programs ran without lighting. The GPU part
+  still used ge-gxm's vertices.
+- The race's merged list differs from the full one in 279 of 130,560 pixels, by
+  17 at most.
+
+### VITA3K 4691
+
+All checks pass, both frames, same map in both modes. Its textures are wrong in
+several places where the Vita's are right: no reference for looks.
