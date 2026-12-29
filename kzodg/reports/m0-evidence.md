@@ -29,8 +29,10 @@ No renderer code has been written. `ge-gxm` remains unmodified. This ledger stri
 | `kzodg_probe.vpk` (Run 1a, superseded) | `501,212` | `17a60717f066ac84726b5b13673444b48ea8905d981b85d9c63bfa9d04040e65` | Probe 2/5 passed; Probe 3 crashed (UAF proven) |
 | `kzodg_probe.vpk` (Run 1b) | `499,959` | `b5daec291056698c1b5e3653ff3dd05ee767e8e53aa5e008d8583e67aba72c6c` | **PASS** (`rc3=0 rcfb=0 DONE rc=0 cleanup=0`) |
 | `kzodg_probe_vita3k.vpk` (Run 1b) | `500,019` | `23f5beb95d67ae9ae799f18f6e45031da7cec01b01d065f112093e721e0aa833` | **PASS** (deterministic across repeat runs) |
-| `kzodg_probe.vpk` (M0.5) | `516,828` | `149c6034cf69f938b03d81634c122bf11f893a3e95114d7d6abf34348db51a78` | Built on PC; **awaiting Roland's approval for Vita** |
-| `kzodg_probe_vita3k.vpk` (M0.5) | `516,853` | `b73658bb7236a72940bb5509c1fd60c728212f078a097fd0835d6a786b0f0d0f` | **PASS** in Vita3K 4691 (all checks green) |
+| `kzodg_probe.vpk` (M0.5, superseded `c593c5c`) | `516,828` | `149c6034cf69f938b03d81634c122bf11f893a3e95114d7d6abf34348db51a78` | Not approved: reused `ge-gxm`'s `DF32` surface |
+| `kzodg_probe_vita3k.vpk` (M0.5, superseded `c593c5c`) | `516,853` | `b73658bb7236a72940bb5509c1fd60c728212f078a097fd0835d6a786b0f0d0f` | Superseded by `84a26571...` |
+| `kzodg_probe.vpk` (M0.5 final) | `520,314` | `2614b8be7ef413425d1b400bc4659239207934a9cf0aea371f78a67e211b1ec4` | Pre-approved for 1 Vita run once Roland confirms at console |
+| `kzodg_probe_vita3k.vpk` (M0.5 final) | `520,307` | `84a26571d50de7b69d5162ea6b9c7742fd7ef725f5b970cb16cae0b01fb6256d` | **PASS** in Vita3K 4691 (incl. stencil proof & PNG check) |
 
 #### M0.5 New `.gxp` Shaders (compiled from `kzodg/probes/app/shaders/*.cg`, `COMPILE_GXP_RC=0`, `GXP\0`)
 
@@ -229,9 +231,10 @@ Using measured `main_merged` (`51.75 ms` CD / `52.10 ms` MN), replacing `P10` (`
   - `B1_base`: original `ge-gxm` fragment programs + uniforms (CRC-verified against the live buffer on the visible `960x544` rect row-by-row after a `0x00000000` full-screen clear).
   - `B2_no_frag`: `SCE_GXM_FRAGMENT_PROGRAM_DISABLED` (vertex + tiling cost).
   - `B3_flat`: `kzodg_flat_col_f.gxp` for every GE draw.
-  - `B4_lower_bound`: `kzodg_simple_tex_f.gxp` (`tex2Dproj * color`) for textured draws, `kzodg_flat_col_f.gxp` for untextured, and `P10` converted to fixed-function `ONE + SRC_ALPHA` blend with hardware S8D24 stencil (`EQUAL 0x10`, written during the initial helper draw).
+  - `B4_lower_bound`: `kzodg_simple_tex_f.gxp` (`tex2Dproj * color`) for textured draws, `kzodg_flat_col_f.gxp` for untextured, and `P10` converted to fixed-function `ONE + SRC_ALPHA` blend on a **dedicated MAIN-memory `S8D24` depth-stencil surface** (`2,228,224` B, `stride=1024`, `th=544`, matching `ge-gxm`'s background depth and force load/store modes). **Correction**: earlier commit `c593c5c` wrongly claimed `B4`/`B5` used an `S8D24` plane, but `emit_recorded_scene()` actually reused `ge-gxm`'s `SCE_GXM_DEPTH_STENCIL_FORMAT_DF32` surface (`ge-gxm/src/surfaces.c:139`), which has **no stencil plane**. `B1`–`B3` keep the original `DF32` surface; `B4`/`B5` now allocate and use their own `S8D24` surface with `cmpMask=0xff`.
   - `B5_realistic`: as `B4`, but draws requiring fog, alpha test, or non-`P10` framebuffer read keep matching minimal shaders (`kzodg_simple_tex_fog_f`, `kzodg_simple_tex_atest_f`, `kzodg_simple_tex_fog_atest_f`, `kzodg_simple_fbread_f`); `fallback` draws (`pixel_quick_textured_f`) keep their original shader.
-- **Back-to-back (`B1`, `B4`, `B5`)**: Submits `60` scenes on hardware (`8` in Vita3K fast mode) with `ahead=4` (`2` if `>2000` draws) and no per-picture wait, reporting `per_pic_us` next to single-picture `min/med/max`.
+- **Timing split**: `M05_SINGLE` now logs `min/med/max` for `cpu_*` (CPU recording/submission time before `sceGxmEndScene`), `vx_*` and `px_*` (**measured from `sceGxmEndScene`**, matching `ge-gxm`'s `52.10 ms`), and `tot_px_*` (total including CPU). `M05_B2B` logs `per_pic_us`, `cpu_per_pic_us`, `wait_per_pic_us`, and `limit=CPU|GPU` (`60` pics on Vita, `8` in Vita3K fast mode, `ahead=4`).
+- **Stencil proof & picture check**: Before timing `B4`, GoW renders `B4` untimed with `skip_p10`, `p10_ref=0x20`, and `p10_ref=0x10`; `changed_0x20 == 0 && changed_0x10 > 0` must hold or `B4`/`B5` are logged `INVALID`. After timing `B1`, `B3` (GoW), `B4`, and `B5`, the target is cleared and drawn once to log `M05_PIC` (`crc`, `nonblack`, `mean_x100`, `max_diff` vs `B1`), saving `B1`/`B4`/`B5` locally as `PIXF` (gitignored PNGs on PC).
 - **Part A (`run_probe_m05_a`, `960x544`, MAIN, `0/1/2/4/8` layers, `30` reps)**: `quick_short_f`, `quick_short_tested_f`, and `nativeres_texture_tint_f` (all alpha-blended so no layer can be HSR-culled), `kzodg_fbread_inc_f` (`+1/255` per channel per layer, exact pixel match proves all `N` layers ran), and `P10` fixed-function blend + hardware S8D24 stencil (`ls` and `nols`).
 
 ### Exact Draw-Category Counts (`M05_CATS`) & `B5` Inaccuracies
@@ -257,11 +260,26 @@ Using measured `main_merged` (`51.75 ms` CD / `52.10 ms` MN), replacing `P10` (`
 - **HOST (`test_host`)**:
   - GoW `11953`: **PASS** (`passes=17 main=3 effect=14 snaps=7 snap_bytes=565248 stalls=3`, `orig=75600 only=73072 merged=75371`).
   - NFS Carbon `21780` (`nfs21780.gep`, `2,198,780 B`, `writes=2`, `blobs=5,120`): **PASS** (`passes=3 main=2 effect=1 snaps=0`, `orig=32727 only=11168 merged=32713`).
-- **VITA3K 4691 (`kzodg_probe_vita3k.vpk`, `b73658bb...`, `32.5s`, exit `0`) — `VITA3K CHECK: PASS`** *(emulator timings excluded from hardware gate)*:
+- **VITA3K 4691 (`kzodg_probe_vita3k.vpk`, `84a26571...`, `37.0s`, exit `0`) — `VITA3K CHECK: PASS`** *(emulator timings excluded from hardware gate)*:
   - `INIT rc=0`, `DONE rc=0 cleanup=0`, memory flat across every stage (`167,936 KiB` user, `94,208 KiB` CDRAM, `26,624 KiB` phycont).
   - `M05A done px_fails=0 rc=0`: all `30/30` entries `px_ok=1` (`layers=0` `112233`, blended `L1` `c89444`, `P10_LS` `c89345`/`c79444`, `P10_NOLS` `6d6654`/`6d6653`, and `m05a_fbread_inc_main` exact on `L1=050709`, `L2=080a0c`, `L4=0e1012`, `L8=1a1c1e`).
-  - GoW `11953`: `M05_VERIFY_1X scenes=1 exact=130560/130560 max_diff=0`, `M05_CRC_CHECK tag=gow w=960 h=544 stride=1024 live=f1480dbf b1=f1480dbf crc_match=1`, `B1`/`B2`/`B3`/`B4`/`B5` + `B1@444` all `rc=0`.
-  - NFS Carbon `21780`: `M05_VERIFY_1X scenes=1 exact=130560/130560 max_diff=0`, `M05_CRC_CHECK tag=nfs w=960 h=544 stride=1024 live=7f949a8a b1=7f949a8a crc_match=1`, `B1`/`B4`/`B5` all `rc=0`.
+  - **Dedicated `S8D24` allocation**: `M05_S8D24 stride=1024 th=544 bytes=2228224 orig_fmt=00044000 fload=0 fstore=4 rc=0` (both GoW & NFS).
+  - **GoW `11953` stencil proof**: `M05_STENCIL_PROOF tag=gow pass=1 status=VALID crc_nop10=f3416fe6 crc_0x20=f3416fe6 changed_0x20=0 crc_0x10=2c260f0a changed_0x10=495130` (`94.8%` of visible `522,240` px).
+  - GoW `11953` 1x/CRC: `M05_VERIFY_1X scenes=1 exact=130560/130560 max_diff=0`, `M05_CRC_CHECK tag=gow w=960 h=544 stride=1024 live=f1480dbf b1=f1480dbf crc_match=1`.
+  - NFS Carbon `21780` 1x/CRC: `M05_VERIFY_1X scenes=1 exact=130560/130560 max_diff=0`, `M05_CRC_CHECK tag=nfs w=960 h=544 stride=1024 live=7f949a8a b1=7f949a8a crc_match=1`.
+  - **Picture checks (`M05_PIC`, `960x544 = 522,240` px)**:
+
+    | Frame | Mode | CRC | `nonblack` | `mean_x100` vs `B1` | `max_diff` vs `B1` |
+    | --- | --- | --- | ---: | ---: | ---: |
+    | GoW `11953` | `B1_base` | `f1480dbf` | `522,240 / 522,240` | `0` | `0` |
+    | GoW `11953` | `B3_flat` | `96cb0f45` | `522,240 / 522,240` | `19,345` | `254` |
+    | GoW `11953` | `B4_lower_bound` | `2c260f0a` | `522,240 / 522,240` | `1,705` | `255` |
+    | GoW `11953` | `B5_realistic` | `6aee5731` | `522,240 / 522,240` | `1,726` | `255` |
+    | NFS `21780` | `B1_base` | `7f949a8a` | `502,694 / 522,240` | `0` | `0` |
+    | NFS `21780` | `B4_lower_bound` | `9d8f5490` | `500,186 / 522,240` | `2,753` | `234` |
+    | NFS `21780` | `B5_realistic` | `b2d11b46` | `501,820 / 522,240` | `2,608` | `224` |
+
+  - **Visual inspection (local gitignored PNGs, never pushed)**: All 6 pictures (`gow_b1.png`, `gow_b4.png`, `gow_b5.png`, `nfs_b1.png`, `nfs_b4.png`, `nfs_b5.png`) show complete scenes with no missing geometry. `B4`/`B5` are darker than `B1` due to omitted `part.z` 2x RGB doubling; GoW `B4`/`B5` also show the full-screen `P10` blur (`495,130` px shaded by hardware `S8D24` stencil `EQUAL 0x10`) under the crisp HUD. Note: NFS `21780` is a Crew House garage menu scene (303 draws, 0 stencil), not a race frame.
 
 ### ESTIMATE (PC Estimate for GoW `11953` `B4` & `B5` — NOT the Gate Verdict)
 
@@ -273,4 +291,4 @@ From physical Vita Run 1b (`main_merged_main = 52.10 ms`, `main_only_main = 39.0
 | **`B5` (`REALISTIC`)** | `~19–30 ms` / `~17–27 ms` | `~27–38 ms` | Adds `483` fog draws, `14` alpha-test (`discard`) draws, `4` minimal `P08` fb-read draws, and `1` `pixel_quick_textured_f` fallback draw |
 
 - **Clock caveat**: Stock Adrenaline runs at **`333/222/222/111 MHz`** (`XBAR 111 MHz` is 33% slower than Run 1b's `166 MHz`, and CPU is 25% slower). Memory-bus-bound main-memory reads/writes could push real Vita numbers toward the upper end of each range.
-- **Status**: **ESTIMATE only.** Final decision follows the fixed M0.5 rule on physical Vita back-to-back timings at `333/222/222/111 MHz` (`B4 > 33.3 ms`: final stop; `B5 <= 28 ms`: GO + M1 plan; else: Roland chooses). Awaiting Roland's approval for `kzodg_probe.vpk` (`149c6034cf69f938b03d81634c122bf11f893a3e95114d7d6abf34348db51a78`).
+- **Status**: **ESTIMATE only.** Final decision follows the fixed M0.5 rule on physical Vita back-to-back timings at `333/222/222/111 MHz` (`B4 > 33.3 ms`: final stop; `B5 <= 28 ms`: GO + M1 plan; else: Roland chooses). Pre-approved `kzodg_probe.vpk` SHA-256: **`2614b8be7ef413425d1b400bc4659239207934a9cf0aea371f78a67e211b1ec4`** — waiting for Roland to confirm he is at the console before starting the single Vita run.

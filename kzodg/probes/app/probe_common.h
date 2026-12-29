@@ -87,6 +87,7 @@ int probe_present_clear(uint32_t argb);
 int probe_wait_notify(volatile uint32_t *slot, uint32_t target, uint32_t timeout_us);
 int probe_file_exists(const char *path);
 int probe_write_pixf(uint32_t index, const uint32_t *rgbx, uint32_t width, uint32_t height, uint32_t stride);
+int probe_write_pixf_rect(uint32_t index, const uint32_t *rgbx, uint32_t width, uint32_t height, uint32_t stride);
 void probe_make_ortho(float m[16], float width, float height);
 
 /* Sub-probes */

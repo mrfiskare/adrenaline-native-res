@@ -35,6 +35,10 @@ void probe_swap_rec_begin(void);
 int probe_swap_rec_end(SwapCounts *counts_out);
 void probe_swap_rec_free(void);
 
+int probe_swap_setup_s8d24(uint32_t height);
+
+int probe_swap_render_once(SceGxmContext *ctx, SwapMode mode, unsigned p10_ref, int skip_p10);
+
 int probe_swap_replay_single(const char *tag, SceGxmContext *ctx, SwapMode mode,
                              unsigned reps, uint32_t *col_buf, uint32_t width, uint32_t height,
                              uint32_t stride, uint32_t *crc_out, uint32_t *px_med_out);

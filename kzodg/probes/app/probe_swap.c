@@ -132,6 +132,11 @@ static SceGxmFragmentProgram *g_clr_fp;
 static const SceGxmProgramParameter *g_clr_wvp;
 static ProbeBlock g_clr_geom;
 
+/* Dedicated S8D24 depth-stencil surface for B4/B5 (ge-gxm's own surface is DF32). */
+static ProbeBlock g_s8d24_blk;
+static SceGxmDepthStencilSurface g_s8d24_dsurf;
+static int g_has_s8d24;
+
 static const float k_zero4[4] = { 0, 0, 0, 0 };
 static const float k_pass_test[4] = { -1.0f, 256.0f, 1.0f, 255.0f };
 
@@ -788,6 +793,9 @@ int probe_swap_rec_end(SwapCounts *counts_out) {
 }
 
 void probe_swap_rec_free(void) {
+    probe_free_block(&g_s8d24_blk);
+    memset(&g_s8d24_dsurf, 0, sizeof(g_s8d24_dsurf));
+    g_has_s8d24 = 0;
     free(g_rec_cmds); g_rec_cmds = NULL;
     g_rec_ncmds = g_rec_cap = 0;
     free(g_rec_ublob); g_rec_ublob = NULL;
@@ -795,6 +803,48 @@ void probe_swap_rec_free(void) {
     g_rec_done = 0;
     g_rec_armed = 0;
     g_rec_in_scene = 0;
+}
+
+int probe_swap_setup_s8d24(uint32_t height) {
+    probe_free_block(&g_s8d24_blk);
+    memset(&g_s8d24_dsurf, 0, sizeof(g_s8d24_dsurf));
+    g_has_s8d24 = 0;
+    if (!g_rec_has_dsurf) {
+        probe_log("M05_S8D24 skipped reason=no_recorded_dsurf\n");
+        return 0;
+    }
+    uint32_t stride = sceGxmDepthStencilSurfaceGetStrideInSamples(&g_rec_dsurf);
+    uint32_t th = (height + 31u) & ~31u;
+    if (!stride || !th) {
+        probe_log("M05_S8D24_ERR bad_dims stride=%u th=%u\n", stride, th);
+        return -41;
+    }
+    uint32_t bytes = (stride * th * 4u + 65535u) & ~65535u;
+    int rc = probe_alloc_block("swap-s8d24", bytes, PROBE_MEM_MAIN_RW, &g_s8d24_blk, NULL);
+    if (rc < 0) {
+        probe_log("M05_S8D24_ERR alloc bytes=%u rc=%08x\n", bytes, (unsigned)rc);
+        return rc;
+    }
+    memset(g_s8d24_blk.ptr, 0, bytes);
+    rc = sceGxmDepthStencilSurfaceInit(&g_s8d24_dsurf, SCE_GXM_DEPTH_STENCIL_FORMAT_S8D24,
+        SCE_GXM_DEPTH_STENCIL_SURFACE_TILED, stride, g_s8d24_blk.ptr, NULL);
+    if (rc < 0) {
+        probe_log("M05_S8D24_ERR init rc=%08x\n", (unsigned)rc);
+        probe_free_block(&g_s8d24_blk);
+        return rc;
+    }
+    float bg_depth = sceGxmDepthStencilSurfaceGetBackgroundDepth(&g_rec_dsurf);
+    SceGxmDepthStencilForceLoadMode fload = sceGxmDepthStencilSurfaceGetForceLoadMode(&g_rec_dsurf);
+    SceGxmDepthStencilForceStoreMode fstore = sceGxmDepthStencilSurfaceGetForceStoreMode(&g_rec_dsurf);
+    SceGxmDepthStencilFormat orig_fmt = sceGxmDepthStencilSurfaceGetFormat(&g_rec_dsurf);
+    sceGxmDepthStencilSurfaceSetBackgroundDepth(&g_s8d24_dsurf, bg_depth);
+    sceGxmDepthStencilSurfaceSetBackgroundStencil(&g_s8d24_dsurf, 0u);
+    sceGxmDepthStencilSurfaceSetForceLoadMode(&g_s8d24_dsurf, fload);
+    sceGxmDepthStencilSurfaceSetForceStoreMode(&g_s8d24_dsurf, fstore);
+    g_has_s8d24 = 1;
+    probe_log("M05_S8D24 stride=%u th=%u bytes=%u orig_fmt=%08x fload=%d fstore=%d rc=0\n",
+              stride, th, bytes, (unsigned)orig_fmt, (int)fload, (int)fstore);
+    return 0;
 }
 
 const char *probe_swap_mode_name(SwapMode mode) {
@@ -833,9 +883,17 @@ static const SceGxmBlendInfo k_blend_p10 = {
 };
 
 static int emit_recorded_scene(SceGxmContext *ctx, SwapMode mode,
-                               const SceGxmNotification *vn, const SceGxmNotification *fn) {
+                               const SceGxmNotification *vn, const SceGxmNotification *fn,
+                               unsigned p10_ref, int skip_p10, uint64_t *t_end_out) {
+    const SceGxmDepthStencilSurface *dsurf = NULL;
+    if (g_rec_has_dsurf) {
+        if ((mode == SWAP_B4_LOWER || mode == SWAP_B5_REALISTIC) && g_has_s8d24)
+            dsurf = &g_s8d24_dsurf;
+        else
+            dsurf = &g_rec_dsurf;
+    }
     int rc = __real_sceGxmBeginScene(ctx, g_rec_flags, g_rec_rt, NULL, NULL, NULL,
-                                     &g_rec_csurf, g_rec_has_dsurf ? &g_rec_dsurf : NULL);
+                                     &g_rec_csurf, dsurf);
     if (rc < 0) return rc;
 
     if (mode == SWAP_B2_NO_FRAG)
@@ -938,7 +996,7 @@ static int emit_recorded_scene(SceGxmContext *ctx, SwapMode mode,
                         if (__real_sceGxmReserveFragmentDefaultUniformBuffer(ctx, &fub) == 0 && fub)
                             memcpy(fub, g_rec_ublob + c->d.draw.fu_off, c->d.draw.fu_len);
                     }
-                    if (kind == GE_KIND_HELPER && !first_helper_done && g_rec_has_dsurf && (mode == SWAP_B4_LOWER || mode == SWAP_B5_REALISTIC)) {
+                    if (kind == GE_KIND_HELPER && !first_helper_done && g_has_s8d24 && (mode == SWAP_B4_LOWER || mode == SWAP_B5_REALISTIC)) {
                         __real_sceGxmSetFrontStencilFunc(ctx, SCE_GXM_STENCIL_FUNC_ALWAYS,
                             SCE_GXM_STENCIL_OP_KEEP, SCE_GXM_STENCIL_OP_KEEP, SCE_GXM_STENCIL_OP_REPLACE, 0xff, 0xff);
                         __real_sceGxmSetFrontStencilRef(ctx, 0x10u);
@@ -957,6 +1015,8 @@ static int emit_recorded_scene(SceGxmContext *ctx, SwapMode mode,
                     break;
                 }
 
+                if (skip_p10 && c->d.draw.is_p10_ff) break;
+
                 if (mode == SWAP_B3_FLAT) {
                     slot = SWAP_FLAT;
                     if (kind == GE_KIND_READ_TEX || kind == GE_KIND_READ_PLAIN) blend = &k_blend_alpha;
@@ -964,7 +1024,7 @@ static int emit_recorded_scene(SceGxmContext *ctx, SwapMode mode,
                     slot = (kind == GE_KIND_PLAIN || kind == GE_KIND_READ_PLAIN) ? SWAP_FLAT : SWAP_TEX;
                     if (c->d.draw.is_p10_ff) {
                         blend = &k_blend_p10;
-                        use_p10_stencil = g_rec_has_dsurf;
+                        use_p10_stencil = g_has_s8d24;
                     } else if (kind == GE_KIND_READ_TEX || kind == GE_KIND_READ_PLAIN) {
                         blend = &k_blend_alpha;
                     }
@@ -974,7 +1034,7 @@ static int emit_recorded_scene(SceGxmContext *ctx, SwapMode mode,
                     } else if (c->d.draw.is_p10_ff) {
                         slot = c->d.draw.fog_active ? SWAP_TEX_FOG : SWAP_TEX;
                         blend = &k_blend_p10;
-                        use_p10_stencil = g_rec_has_dsurf;
+                        use_p10_stencil = g_has_s8d24;
                     } else if (kind == GE_KIND_READ_TEX || kind == GE_KIND_READ_PLAIN) {
                         slot = SWAP_FBREAD;
                         blend = &k_blend_off;
@@ -1007,8 +1067,8 @@ static int emit_recorded_scene(SceGxmContext *ctx, SwapMode mode,
 
                 if (use_p10_stencil) {
                     __real_sceGxmSetFrontStencilFunc(ctx, SCE_GXM_STENCIL_FUNC_EQUAL,
-                        SCE_GXM_STENCIL_OP_KEEP, SCE_GXM_STENCIL_OP_KEEP, SCE_GXM_STENCIL_OP_KEEP, 0x10u, 0x00u);
-                    __real_sceGxmSetFrontStencilRef(ctx, 0x10u);
+                        SCE_GXM_STENCIL_OP_KEEP, SCE_GXM_STENCIL_OP_KEEP, SCE_GXM_STENCIL_OP_KEEP, 0xffu, 0x00u);
+                    __real_sceGxmSetFrontStencilRef(ctx, p10_ref);
                     stencil_forced = 1;
                 }
             }
@@ -1033,6 +1093,7 @@ static int emit_recorded_scene(SceGxmContext *ctx, SwapMode mode,
     if (mode == SWAP_B2_NO_FRAG)
         sceGxmSetFrontFragmentProgramEnable(ctx, SCE_GXM_FRAGMENT_PROGRAM_ENABLED);
 
+    if (t_end_out) *t_end_out = sceKernelGetProcessTimeWide();
     return __real_sceGxmEndScene(ctx, vn, fn);
 }
 
@@ -1061,6 +1122,18 @@ static int clear_recorded_target(SceGxmContext *ctx) {
     return __real_sceGxmEndScene(ctx, NULL, NULL);
 }
 
+int probe_swap_render_once(SceGxmContext *ctx, SwapMode mode, unsigned p10_ref, int skip_p10) {
+    if (!g_rec_done) return -1;
+    sceGxmFinish(ctx);
+    int rc = clear_recorded_target(ctx);
+    if (rc < 0) return rc;
+    sceGxmFinish(ctx);
+    rc = emit_recorded_scene(ctx, mode, NULL, NULL, p10_ref, skip_p10, NULL);
+    if (rc < 0) return rc;
+    sceGxmFinish(ctx);
+    return 0;
+}
+
 int probe_swap_replay_single(const char *tag, SceGxmContext *ctx, SwapMode mode,
                              unsigned reps, uint32_t *col_buf, uint32_t width, uint32_t height,
                              uint32_t stride, uint32_t *crc_out, uint32_t *px_med_out) {
@@ -1068,34 +1141,32 @@ int probe_swap_replay_single(const char *tag, SceGxmContext *ctx, SwapMode mode,
     volatile uint32_t *nv = sceGxmGetNotificationRegion() + PROBE_NOTIFY_P2_V;
     volatile uint32_t *nf = sceGxmGetNotificationRegion() + PROBE_NOTIFY_P2_F;
     uint32_t seq_v = *nv, seq_f = *nf;
-    uint32_t v_times[64], f_times[64];
+    uint32_t cpu_times[64], v_times[64], f_times[64], tot_f_times[64];
 
     for (unsigned r = 0; r <= reps; ++r) {
         uint32_t tv = ++seq_v, tf = ++seq_f;
         SceGxmNotification nvn = { .address = nv, .value = tv };
         SceGxmNotification nfn = { .address = nf, .value = tf };
         uint64_t t0 = sceKernelGetProcessTimeWide();
-        int rc = emit_recorded_scene(ctx, mode, &nvn, &nfn);
+        uint64_t t_end = t0;
+        int rc = emit_recorded_scene(ctx, mode, &nvn, &nfn, 0x10u, 0, &t_end);
         if (rc < 0) return rc;
         if (probe_wait_notify(nv, tv, 10000000u) < 0) { probe_log("SWAP_TIMEOUT_V tag=%s\n", tag); return -60; }
-        uint32_t vt = (uint32_t)(sceKernelGetProcessTimeWide() - t0);
+        uint64_t t_v = sceKernelGetProcessTimeWide();
         if (probe_wait_notify(nf, tf, 10000000u) < 0) { probe_log("SWAP_TIMEOUT_F tag=%s\n", tag); return -61; }
-        uint32_t ft = (uint32_t)(sceKernelGetProcessTimeWide() - t0);
+        uint64_t t_f = sceKernelGetProcessTimeWide();
         if (r > 0) {
-            v_times[r - 1u] = vt;
-            f_times[r - 1u] = ft;
+            cpu_times[r - 1u]   = (uint32_t)(t_end - t0);
+            v_times[r - 1u]     = (uint32_t)(t_v - t_end);
+            f_times[r - 1u]     = (uint32_t)(t_f - t_end);
+            tot_f_times[r - 1u] = (uint32_t)(t_f - t0);
         }
     }
 
     uint32_t crc = 0;
     if (col_buf && width && height && height <= 544u && stride >= width) {
-        sceGxmFinish(ctx);
-        int crc_rc = clear_recorded_target(ctx);
+        int crc_rc = probe_swap_render_once(ctx, mode, 0x10u, 0);
         if (crc_rc < 0) return crc_rc;
-        sceGxmFinish(ctx);
-        crc_rc = emit_recorded_scene(ctx, mode, NULL, NULL);
-        if (crc_rc < 0) return crc_rc;
-        sceGxmFinish(ctx);
         uint32_t row_crcs[544];
         for (uint32_t y = 0; y < height; ++y)
             row_crcs[y] = probe_crc32((const uint8_t *)(col_buf + y * stride), width * 4u);
@@ -1103,15 +1174,25 @@ int probe_swap_replay_single(const char *tag, SceGxmContext *ctx, SwapMode mode,
     }
     if (crc_out) *crc_out = crc;
 
-    uint32_t v_min = 0, v_med = 0, v_max = 0, f_min = 0, f_med = 0, f_max = 0;
+    uint32_t c_min = 0, c_med = 0, c_max = 0;
+    uint32_t v_min = 0, v_med = 0, v_max = 0;
+    uint32_t f_min = 0, f_med = 0, f_max = 0;
+    uint32_t tf_min = 0, tf_med = 0, tf_max = 0;
+    probe_stats_minmax_u32(cpu_times, reps, &c_min, &c_med, &c_max);
     probe_stats_minmax_u32(v_times, reps, &v_min, &v_med, &v_max);
     probe_stats_minmax_u32(f_times, reps, &f_min, &f_med, &f_max);
+    probe_stats_minmax_u32(tot_f_times, reps, &tf_min, &tf_med, &tf_max);
     if (px_med_out) *px_med_out = f_med;
 
-    probe_log("M05_SINGLE tag=%s mode=%s reps=%u vx_min_us=%u vx_med_us=%u vx_max_us=%u "
-              "px_min_us=%u px_med_us=%u px_max_us=%u crc=%08x cpu=%d gpu=%d bus=%d xbar=%d\n",
-              tag, probe_swap_mode_name(mode), reps, v_min, v_med, v_max, f_min, f_med, f_max,
-              (unsigned)crc,
+    probe_log("M05_SINGLE tag=%s mode=%s reps=%u "
+              "cpu_min_us=%u cpu_med_us=%u cpu_max_us=%u "
+              "vx_min_us=%u vx_med_us=%u vx_max_us=%u "
+              "px_min_us=%u px_med_us=%u px_max_us=%u "
+              "tot_px_min_us=%u tot_px_med_us=%u tot_px_max_us=%u "
+              "crc=%08x cpu=%d gpu=%d bus=%d xbar=%d\n",
+              tag, probe_swap_mode_name(mode), reps,
+              c_min, c_med, c_max, v_min, v_med, v_max, f_min, f_med, f_max,
+              tf_min, tf_med, tf_max, (unsigned)crc,
               scePowerGetArmClockFrequency(), scePowerGetGpuClockFrequency(),
               scePowerGetBusClockFrequency(), scePowerGetGpuXbarClockFrequency());
     return 0;
@@ -1129,34 +1210,47 @@ int probe_swap_replay_b2b(const char *tag, SceGxmContext *ctx, SwapMode mode,
     for (unsigned w = 0; w < 2; ++w) {
         uint32_t tf = ++seq;
         SceGxmNotification nfn = { .address = nf, .value = tf };
-        int rc = emit_recorded_scene(ctx, mode, NULL, &nfn);
+        int rc = emit_recorded_scene(ctx, mode, NULL, &nfn, 0x10u, 0, NULL);
         if (rc < 0) return rc;
     }
     if (probe_wait_notify(nf, seq, 10000000u) < 0) return -61;
     sceGxmFinish(ctx);
 
     uint64_t t0 = sceKernelGetProcessTimeWide();
+    uint64_t cpu_sum_us = 0, wait_sum_us = 0;
     uint32_t base_seq = seq;
     for (unsigned i = 0; i < count; ++i) {
         uint32_t tf = ++seq;
         SceGxmNotification nfn = { .address = nf, .value = tf };
-        int rc = emit_recorded_scene(ctx, mode, NULL, &nfn);
+        uint64_t c0 = sceKernelGetProcessTimeWide();
+        int rc = emit_recorded_scene(ctx, mode, NULL, &nfn, 0x10u, 0, NULL);
+        cpu_sum_us += sceKernelGetProcessTimeWide() - c0;
         if (rc < 0) return rc;
         if (i + 1u >= ahead) {
             uint32_t wait_target = base_seq + (i + 1u - ahead) + 1u;
-            if (probe_wait_notify(nf, wait_target, 15000000u) < 0) {
+            uint64_t w0 = sceKernelGetProcessTimeWide();
+            int wrc = probe_wait_notify(nf, wait_target, 15000000u);
+            wait_sum_us += sceKernelGetProcessTimeWide() - w0;
+            if (wrc < 0) {
                 probe_log("SWAP_B2B_TIMEOUT tag=%s i=%u\n", tag, i);
                 return -62;
             }
         }
     }
-    if (probe_wait_notify(nf, seq, 15000000u) < 0) return -63;
+    uint64_t w0 = sceKernelGetProcessTimeWide();
+    int wrc = probe_wait_notify(nf, seq, 15000000u);
+    wait_sum_us += sceKernelGetProcessTimeWide() - w0;
+    if (wrc < 0) return -63;
     uint64_t total_us = sceKernelGetProcessTimeWide() - t0;
     uint32_t per_pic_us = (uint32_t)(total_us / count);
+    uint32_t cpu_per_pic_us = (uint32_t)(cpu_sum_us / count);
+    uint32_t wait_per_pic_us = (uint32_t)(wait_sum_us / count);
+    const char *limit = (cpu_per_pic_us * 10u >= per_pic_us * 9u) ? "CPU" : "GPU";
     probe_log("M05_B2B tag=%s mode=%s count=%u ahead=%u total_us=%u per_pic_us=%u "
+              "cpu_per_pic_us=%u wait_per_pic_us=%u limit=%s "
               "cpu=%d gpu=%d bus=%d xbar=%d\n",
               tag, probe_swap_mode_name(mode), count, ahead,
-              (unsigned)total_us, per_pic_us,
+              (unsigned)total_us, per_pic_us, cpu_per_pic_us, wait_per_pic_us, limit,
               scePowerGetArmClockFrequency(), scePowerGetGpuClockFrequency(),
               scePowerGetBusClockFrequency(), scePowerGetGpuXbarClockFrequency());
     return 0;

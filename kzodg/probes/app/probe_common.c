@@ -370,6 +370,24 @@ int probe_write_pixf(uint32_t index, const uint32_t *rgbx, uint32_t width, uint3
     return rc;
 }
 
+int probe_write_pixf_rect(uint32_t index, const uint32_t *rgbx, uint32_t width, uint32_t height, uint32_t stride) {
+    if (!rgbx || !width || !height || width > 960u || height > 544u || stride < width) return -1;
+    uint32_t header[4] = { 0x46584950u, index, height, width }; /* "PIXF" with explicit width */
+    SceUID fd = sceIoOpen(PROBE_PIXELS_PATH, SCE_O_WRONLY | SCE_O_CREAT | SCE_O_APPEND, 0666);
+    if (fd < 0) return fd;
+    int rc = 0;
+    if (sceIoWrite(fd, header, sizeof(header)) != (int)sizeof(header)) rc = -2;
+    uint32_t line[960];
+    uint32_t row_bytes = width * 4u;
+    for (uint32_t y = 0; y < height && !rc; ++y) {
+        const uint32_t *src = rgbx + y * stride;
+        for (uint32_t x = 0; x < width; ++x) line[x] = src[x] | 0xff000000u;
+        if (sceIoWrite(fd, line, row_bytes) != (int)row_bytes) rc = -3;
+    }
+    sceIoClose(fd);
+    return rc;
+}
+
 void probe_make_ortho(float m[16], float width, float height) {
     memset(m, 0, 16 * sizeof(float));
     /* Row-major / GXM mul(float4, wvp) convention matching nativeres_color_v.cg */

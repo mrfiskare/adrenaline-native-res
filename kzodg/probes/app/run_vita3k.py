@@ -4,9 +4,11 @@
 import hashlib
 import pathlib
 import shutil
+import struct
 import subprocess
 import sys
 import time
+import zlib
 
 HERE = pathlib.Path(__file__).resolve().parent
 KZODG_ROOT = HERE.parent.parent.parent.parent  # agent-antigravity/kzodg
@@ -33,6 +35,50 @@ async-pipeline-compilation: false
 high-accuracy: true
 ...
 """
+
+
+def write_png_rgb(path: pathlib.Path, w: int, h: int, rgba_le: bytes) -> None:
+    def chunk(tag: bytes, data: bytes) -> bytes:
+        return struct.pack(">I", len(data)) + tag + data + struct.pack(">I", zlib.crc32(tag + data) & 0xffffffff)
+    raw = bytearray()
+    row_bytes = w * 4
+    for y in range(h):
+        raw.append(0)
+        row = rgba_le[y * row_bytes:(y + 1) * row_bytes]
+        for x in range(0, row_bytes, 4):
+            raw.extend(row[x:x + 3])
+    ihdr = struct.pack(">IIBBBBB", w, h, 8, 2, 0, 0, 0)
+    png = b"\x89PNG\r\n\x1a\n" + chunk(b"IHDR", ihdr) + chunk(b"IDAT", zlib.compress(bytes(raw), 6)) + chunk(b"IEND", b"")
+    path.write_bytes(png)
+
+
+def decode_pixf_to_pngs(pixels_path: pathlib.Path, out_dir: pathlib.Path) -> list[str]:
+    names = {
+        0: "gow_b1.png", 1: "gow_b4.png", 2: "gow_b5.png",
+        10: "nfs_b1.png", 11: "nfs_b4.png", 12: "nfs_b5.png",
+    }
+    saved: list[str] = []
+    if not pixels_path.is_file():
+        return saved
+    data = pixels_path.read_bytes()
+    off = 0
+    while off + 16 <= len(data):
+        magic, idx, h, w = struct.unpack_from("<IIII", data, off)
+        off += 16
+        if magic != 0x46584950:
+            break
+        if w == 0:
+            w = 480
+        size = w * h * 4
+        if off + size > len(data):
+            break
+        pixels = data[off:off + size]
+        off += size
+        if idx in names:
+            out_path = out_dir / names[idx]
+            write_png_rgb(out_path, w, h, pixels)
+            saved.append(f"{names[idx]}({w}x{h})")
+    return saved
 
 
 def ensure_gep(dump_path: pathlib.Path, gep_path: pathlib.Path) -> None:
@@ -115,9 +161,22 @@ def main() -> int:
     elapsed = time.monotonic() - t0
     log_text = log_path.read_text(errors="replace") if log_path.is_file() else ""
     (RUN_DIR / "kzodg0001.log").write_text(log_text, encoding="utf-8")
+    pixels_path = data_dir / "kzodg0001.pixels"
+    saved_pngs = decode_pixf_to_pngs(pixels_path, RUN_DIR)
+    pixels_path.unlink(missing_ok=True)
     print(f"Vita3K finished in {elapsed:.1f}s (exit={proc.returncode})")
+    if saved_pngs:
+        print("Saved local PNGs:", ", ".join(saved_pngs))
     print("=== GUEST LOG ===")
     print(log_text)
+
+    def pic_ok(tag: str, mode: str) -> bool:
+        prefix = f"M05_PIC tag={tag} mode={mode} "
+        for line in log_lines:
+            if line.startswith(prefix) and "nonblack=" in line:
+                nb_part = line.split("nonblack=", 1)[1].split("/", 1)[0]
+                return nb_part.isdigit() and int(nb_part) > 0
+        return False
 
     log_lines = log_text.splitlines()
     checks = {
@@ -125,11 +184,14 @@ def main() -> int:
         "M05A": "M05A done px_fails=0 rc=0" in log_text,
         "GOW_EXACT": any(l.startswith("M05_VERIFY_1X tag=gow ") and "exact=130560/130560" in l for l in log_lines),
         "GOW_CRC": any(l.startswith("M05_CRC_CHECK tag=gow ") and "crc_match=1" in l for l in log_lines),
+        "GOW_STENCIL": any(l.startswith("M05_STENCIL_PROOF tag=gow ") and "pass=1 status=VALID" in l for l in log_lines),
+        "GOW_PICS": all(pic_ok("gow", m) for m in ("B1_base", "B3_flat", "B4_lower_bound", "B5_realistic")),
         "GOW_DONE": "M05_FRAME tag=gow done rc=0" in log_text,
         "DONE": "DONE rc=0 cleanup=0" in log_text,
     }
     if include_nfs:
         checks["NFS_CRC"] = any(l.startswith("M05_CRC_CHECK tag=nfs ") and "crc_match=1" in l for l in log_lines)
+        checks["NFS_PICS"] = all(pic_ok("nfs", m) for m in ("B1_base", "B4_lower_bound", "B5_realistic"))
         checks["NFS_DONE"] = "M05_FRAME tag=nfs done rc=0" in log_text
     print("CHECKS:", checks)
     ok = all(checks.values())
