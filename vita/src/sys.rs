@@ -203,6 +203,7 @@ extern "C" {
     pub fn scePowerSetArmClockFrequency(mhz: i32) -> i32;
     pub fn scePowerGetBusClockFrequency() -> i32;
     pub fn scePowerGetGpuClockFrequency() -> i32;
+    pub fn scePowerGetGpuXbarClockFrequency() -> i32;
 
     pub fn sceDisplayGetVcount() -> i32;
     pub fn sceDisplaySetFrameBuf(frame: *const SceDisplayFrameBuf, sync: i32) -> i32;

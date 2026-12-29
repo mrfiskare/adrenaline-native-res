@@ -84,7 +84,7 @@ struct SubmitStep {
 /// readbacks of depth, microseconds in the backend's draws (with their waits),
 /// draws whose vertices the GPU moves.
 type GeWork = [u32; GE_WORK];
-const GE_WORK: usize = 26;
+const GE_WORK: usize = 28;
 
 /// `NativeresGeFailure` (vita/ge-gxm/frame.h).
 #[repr(C)]
@@ -2390,8 +2390,13 @@ unsafe extern "C" fn capture_thread(_args: u32, _argp: *mut c_void) -> i32 {
                     HELD.swap(0, Ordering::Relaxed), GIVEN_UP.load(Ordering::Relaxed)
                 ));
                 user_log::report(format_args!(
-                    "OK: ge-gxm depth per frame: {} scenes had it, {} of them loaded what it held",
-                    work[22], work[23]
+                    "OK: ge-gxm depth per frame: {} scenes had it, {} of them loaded what it held, {} kept what they left; {} scenes begun late for it",
+                    work[22], work[23], work[26], few(27)
+                ));
+                let mhz = unsafe { [sys::scePowerGetArmClockFrequency(), sys::scePowerGetGpuClockFrequency(), sys::scePowerGetBusClockFrequency(), sys::scePowerGetGpuXbarClockFrequency()] };
+                user_log::report(format_args!(
+                    "OK: ge-gxm clocks now: {} MHz CPU, {} GPU, {} bus, {} between the GPU and memory",
+                    mhz[0], mhz[1], mhz[2], mhz[3]
                 ));
                 user_log::report(format_args!(
                     "OK: ge-gxm models per frame: {} of the {} the GPU moved were in its memory already, {} KB put there",
