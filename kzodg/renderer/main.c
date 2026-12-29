@@ -41,6 +41,7 @@ static struct {
     int fill;                     /* the list never clears the color: starts from black, as recorded */
 } S;
 
+int run_hang_hunt(const char *path); /* probe_pipe.c, built with KZ_HANG_HUNT */
 static uint32_t now(void) { return (uint32_t)sceKernelGetProcessTimeWide(); }
 
 /* The GPU or a thread is stuck: nothing may be freed or finished any more. */
@@ -312,6 +313,10 @@ int main(void) {
         rc = run("gow", "ux0:data/kzodg0001_gow.kzm", 40u);
         const int race = run("race", "ux0:data/kzodg0001_nfs.kzm", 41u);
         if (!rc) rc = race;
+        /* Last of all: it may get stuck, and then nothing after it runs. */
+        const int hunt = run_hang_hunt("ux0:data/kzodg0001_hunt.gep");
+        if (hunt == 1) { probe_log("DONE rc=%d cleanup=0 stuck=1\n", rc); sceKernelExitProcess(1); }
+        if (!rc) rc = hunt;
     }
     probe_log("STOP rc=%d\n", rc);
     clean = probe_gpu_shutdown();

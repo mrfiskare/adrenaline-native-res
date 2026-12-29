@@ -84,10 +84,11 @@ static struct {
     SceGxmDepthStencilSurface depth;
     ProbeBlock guest, index, color_mem, depth_mem, white;
     float shadow[PIPE_UNIFORMS / 4u];
+    uint32_t hunt; /* the last scene's number, KZ_HANG_HUNT only */
 } P;
 
 static volatile uint32_t g_pipe_sink;
-static void pipe_evict(uint8_t *buf, size_t bytes, uint32_t seed) {
+__attribute__((unused)) static void pipe_evict(uint8_t *buf, size_t bytes, uint32_t seed) {
     uint32_t s = seed;
     for (size_t i = 0; i < bytes; i += 32u) { buf[i] ^= (uint8_t)s; s += buf[i]; }
     g_pipe_sink = s;
@@ -422,6 +423,7 @@ static uint32_t pipe_crc(uint32_t *copy, uint32_t *covered) {
     return probe_crc32((const uint8_t *)rows, sizeof rows);
 }
 
+#ifndef KZ_HANG_HUNT
 int run_probe_m07_pipe(const char *tag, const char *path, uint32_t picture) {
     SceUID fd = sceIoOpen(path, SCE_O_RDONLY, 0);
     if (fd < 0) { probe_log("M07_PIPE tag=%s skipped reason=missing_gep\n", tag); return 0; }
@@ -529,3 +531,79 @@ done:
     probe_log_memory("after_m07_pipe");
     return rc;
 }
+#else
+/* M0.7 stopped on the Vita between the race's timed pictures and the map of
+ * all layers. The same scenes again, by the same code, but each one is in the
+ * log before it starts and is waited for alone, at most five seconds. The last
+ * two are as they were: straight after each other. 1 means the GPU is stuck:
+ * nothing may be freed any more. */
+static int hunt_wait(const char *what, unsigned from, unsigned to, uint64_t start) {
+    volatile uint32_t *nv = sceGxmGetNotificationRegion() + PIPE_NOTE_V, *nf = sceGxmGetNotificationRegion() + PIPE_NOTE_F;
+    const uint32_t value = P.hunt;
+    const int v = probe_wait_notify(nv, value, 5000000u), f = v < 0 ? v : probe_wait_notify(nf, value, 5000000u);
+    if (v < 0 || f < 0) { probe_log("HUNT_STUCK scene=%s groups=%u-%u part=%s vertex=%u fragment=%u wanted=%u\n", what, from, to, v < 0 ? "vertex" : "pixel", (unsigned)*nv, (unsigned)*nf, (unsigned)value); return 1; }
+    probe_log("HUNT_OK scene=%s groups=%u-%u us=%u\n", what, from, to, (unsigned)(sceKernelGetProcessTimeWide() - start));
+    return 0;
+}
+static int hunt_scene(const char *what, const KzpOut *out, const KzpStats *stats, unsigned from, unsigned to, int proof, int wait) {
+    volatile uint32_t *nv = sceGxmGetNotificationRegion() + PIPE_NOTE_V, *nf = sceGxmGetNotificationRegion() + PIPE_NOTE_F;
+    const SceGxmNotification vn = { .address = nv, .value = ++P.hunt }, fn = { .address = nf, .value = P.hunt };
+    KzpOut some = *out;
+    KzpStats part = *stats;
+    PipeCounts counts;
+    uint64_t end = 0;
+    const uint64_t start = sceKernelGetProcessTimeWide();
+    some.groups += from; part.groups = to - from;
+    probe_log("HUNT scene=%s groups=%u-%u\n", what, from, to);
+    const int rc = pipe_issue(g_gpu.ctx, &some, &part, proof, &vn, &fn, &end, &counts);
+    if (rc) { probe_log("HUNT_ERR scene=%s rc=%08x\n", what, (unsigned)rc); return -1; }
+    return wait ? hunt_wait(what, from, to, start) : 0;
+}
+int run_hang_hunt(const char *path) {
+    SceUID fd = sceIoOpen(path, SCE_O_RDONLY, 0);
+    if (fd < 0) return 0;
+    PipeHeader h;
+    int rc = -86;
+    uint32_t *cached = NULL, *pool = malloc(PIPE_POOL * 4u), *picture = malloc(PIPE_W * PIPE_H * 4u);
+    KzpGroup *groups = malloc(PIPE_GROUPS * sizeof *groups);
+    KzpWork *work = malloc(sizeof *work);
+    if (sceIoRead(fd, &h, sizeof h) != (int)sizeof h || h.memory > 8u * 1024u * 1024u || h.words > h.memory / 4u) goto done;
+    cached = malloc(h.memory);
+    if (!cached || !pool || !groups || !work || !picture) { rc = -87; goto done; }
+    if (sceIoRead(fd, cached, h.memory) != (int)h.memory) { rc = -88; goto done; }
+    if ((rc = pipe_open(h.memory)) != 0) goto done;
+    memcpy(P.guest.ptr, cached, h.memory);
+    *(sceGxmGetNotificationRegion() + PIPE_NOTE_V) = *(sceGxmGetNotificationRegion() + PIPE_NOTE_F) = 0;
+    const KzpOut out = { groups, PIPE_GROUPS, P.index.ptr, PIPE_INDICES, pool, PIPE_POOL };
+    for (int small = 0; small < 2; ++small) {
+        KzpStats stats;
+        uint32_t covered = 0;
+        kzp_group(cached, h.words, (const uint8_t *)cached, h.memory, PIPE_RAM, h.address, small, work, &out, &stats);
+        probe_log("HUNT_GROUPS small_step=%d groups=%u overflow=%u\n", small, stats.groups, stats.overflow);
+        if (stats.overflow) { rc = -89; goto done; }
+        if ((rc = hunt_scene("timed_look", &out, &stats, 0, stats.groups, 0, 1)) != 0) goto done;
+        for (unsigned i = 0; i < 32u; ++i)
+            if ((rc = hunt_scene("map_part", &out, &stats, stats.groups * i / 32u, stats.groups * (i + 1u) / 32u, 1, 1)) != 0) goto done;
+        if ((rc = hunt_scene("map_whole", &out, &stats, 0, stats.groups, 1, 1)) != 0) goto done;
+        probe_log("HUNT scene=black_alone\n");
+        if ((rc = pipe_black(h.memory)) != 0) goto done;
+        if ((rc = hunt_scene("after_black", &out, &stats, 0, 1, 0, 1)) != 0) goto done;
+        probe_log("HUNT scene=black, straight before the next\n");
+        if ((rc = pipe_black(h.memory)) != 0) goto done;
+        if ((rc = hunt_scene("map_whole_as_before", &out, &stats, 0, stats.groups, 1, 1)) != 0) goto done;
+        probe_log("HUNT reading the map\n");
+        const uint32_t crc = pipe_crc(picture, &covered);
+        probe_log("HUNT_MAP small_step=%d crc=%08x nonblack=%u\n", small, (unsigned)crc, (unsigned)covered);
+        probe_log("HUNT sceGxmFinish\n");
+        sceGxmFinish(g_gpu.ctx);
+    }
+    probe_log("HUNT_DONE nothing got stuck\n");
+done:
+    sceIoClose(fd);
+    if (rc == 1) return 1;
+    pipe_close();
+    free(picture); free(work); free(groups); free(pool); free(cached);
+    if (rc) probe_log("HUNT_FAIL rc=%08x\n", (unsigned)rc);
+    return rc;
+}
+#endif

@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 # SPDX-License-Identifier: GPL-3.0-or-later
 """Runs build/kzodg_m1_vita3k.vpk in the pinned official Vita3K 4691 (8041ef142):
-run_vita3k.py VITA3K [GOW.kzm] [RACE.kzm]   ("-" leaves one out)
+run_vita3k.py VITA3K [GOW.kzm] [RACE.kzm] [RACE.gep]   ("-" leaves one out)
 Pictures and log go to build/run. Vita3K's times say nothing about a Vita."""
 import pathlib, re, shutil, struct, subprocess, sys, time, zlib
 HERE = pathlib.Path(__file__).resolve().parent
@@ -13,15 +13,15 @@ version = subprocess.run([str(exe), "--version"], cwd=exe.parent, capture_output
 if probe.EXPECTED_VITA3K not in version.split():
     sys.exit(f"not the pinned Vita3K: {version}")
 # Each choice of recordings has its own folders, so that runs can go side by side.
-kind = "_".join(n for n, p in zip(("gow", "nfs"), sys.argv[2:]) if p != "-") or "none"
+kind = "_".join(n for n, p in zip(("gow", "nfs", "hunt"), sys.argv[2:]) if p != "-") or "none"
 profile, run = HERE/"build"/f"profile_{kind}", HERE/"build"/f"run_{kind}"
 data = profile/"ux0"/"data"
 data.mkdir(parents=True, exist_ok=True)
 shutil.rmtree(run, ignore_errors=True); run.mkdir()
 shutil.rmtree(profile/"ux0"/"app"/"KZODG0001", ignore_errors=True)
 for p in data.glob("kzodg0001*"): p.unlink()
-for name, path in zip(("gow", "nfs"), sys.argv[2:]):
-    if path != "-": shutil.copyfile(path, data/f"kzodg0001_{name}.kzm")
+for name, path in zip(("gow", "nfs", "hunt"), sys.argv[2:]):
+    if path != "-": shutil.copyfile(path, data/f"kzodg0001_{name}.{'gep' if name == 'hunt' else 'kzm'}")
 (data/"kzodg0001.fast").write_bytes(b"1"); (data/"kzodg0001.dump_pixels").write_bytes(b"1")
 config = run/"config.yml"
 config.write_text(probe.CONFIG.format(profile=profile.as_posix()), encoding="utf-8")
