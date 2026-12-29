@@ -2,6 +2,7 @@
 /* PC tests of the renderer's parts that need no GPU. With recordings (GEPF) as
  * arguments: what their main pictures need, and that it all can be made. */
 #include "kz_state.h"
+#include "kz_texfast.h"
 #include <stdio.h>
 #include <stdlib.h>
 #undef NDEBUG
@@ -98,6 +99,29 @@ static void places(void) { /* model to screen, against the GE's steps one by one
     }
 }
 
+/* The fast converter against the simple one: every format, swizzled or not,
+ * sizes up to 512, a buffer wider than the texture, also with bytes missing. */
+static void fast(void) {
+    static uint8_t src[1024 * 1024 + 64], a[512 * 64 * 4], b[512 * 64 * 4];
+    for (uint32_t i = 0; i < sizeof src; ++i) src[i] = (uint8_t)rnd();
+    for (uint32_t f = 0; f < 11u; ++f) for (uint32_t w = 1; w <= 512u; w *= 2u) for (uint32_t h = 1; h <= 64u; h *= 2u) for (uint32_t k = 0; k < 6u; ++k) {
+        const uint32_t sw = k & 1u && f < KZ_T_DXT1, pitch = ((w + 7u) & ~7u) * kz_tex_out_bytes(f);
+        uint32_t bw = w;
+        while (bw * kz_tex_bits(f) % 128u) bw *= 2u;
+        if (k > 1u) bw += k / 2u * 128u;
+        const KzTexLevel t = { (uint16_t)w, (uint16_t)h, (uint16_t)bw, (uint8_t)f, (uint8_t)sw, (uint8_t)(rnd() % 9u), (uint8_t)rnd() };
+        const uint32_t bytes = kz_tex_source_bytes(&t);
+        assert(bytes <= sizeof src - 64u);
+        memset(a, 0x77, sizeof a); memset(b, 0x77, sizeof b);
+        assert(!kz_tex_level(&t, src, bytes, a, pitch));
+        assert(!kz_tex_fast(w, h, bw, f, sw, t.shift, t.mask, src, bytes, b, pitch));
+        if (f < KZ_T_DXT5) assert(!memcmp(a, b, sizeof a));
+        else for (uint32_t i = 0; i < sizeof a; ++i) assert(a[i] - b[i] < 2 && b[i] - a[i] < (i % 4u == 3u ? 2 : 1)); /* the steps between alphas are rounded */
+        assert(!kz_tex_fast(w, h, bw, f, sw, t.shift, t.mask, src, rnd() % (bytes + 1u), b, pitch));
+        for (uint32_t i = pitch * h; i < sizeof b; ++i) assert(b[i] == 0x77);
+    }
+}
+
 /* kz_part names every register that a half of the state reads: whatever is
  * changed outside of it, the outcome stays. */
 static void parts(void) {
@@ -168,7 +192,7 @@ static void recording(const char *path) {
 }
 
 int main(int n, char **a) {
-    textures(); blends(); places(); parts();
+    textures(); fast(); blends(); places(); parts();
     for (int i = 1; i < n; ++i) recording(a[i]);
     puts("kzodg renderer host tests pass");
     return 0;

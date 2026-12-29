@@ -1,6 +1,7 @@
 /* SPDX-License-Identifier: GPL-3.0-or-later */
 #include "kz_render.h"
 #include "kz_shaders.h"
+#include "kz_texfast.h"
 #include <malloc.h>
 #include <psp2/kernel/processmgr.h>
 #include <stdlib.h>
@@ -187,11 +188,9 @@ static int texture_made(Events *e, const uint32_t *r, int check, SceGxmTexture *
             uint8_t *data = texels(bytes), *d = data;
             if (!data) return -3;
             for (uint32_t i = 0; i < n; ++i) {
-                KzTexLevel l = level[i];
-                const uint32_t pitch = ((l.w + 7u) & ~7u) * wide, out_bytes = pitch * l.h;
-                while (l.h && kz_tex_source_bytes(&l) > have[i]) l.h -= l.h > 8u ? 8u : 1u;
-                if (l.h < level[i].h) memset(d, 0, out_bytes);
-                if (l.h && kz_tex_level(&l, stage, size[i], d, pitch)) return -4;
+                const KzTexLevel *l = &level[i];
+                const uint32_t pitch = ((l->w + 7u) & ~7u) * wide, out_bytes = pitch * l->h;
+                if (kz_tex_fast(l->w, l->h, l->buffer_width, l->format, l->swizzled, l->shift, l->mask, stage, size[i], d, pitch)) return -4;
                 stage += (size[i] + 63u) & ~63u;
                 d += out_bytes;
             }

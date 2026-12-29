@@ -74,7 +74,7 @@ static inline void kz_dxt_block(uint32_t format, const uint8_t *s, uint32_t out[
     for (uint32_t i = 0; i < 16u; ++i) {
         const uint32_t n = lines >> (2u * i) & 3u;
         const uint32_t a = format == KZ_T_DXT1 ? (n == 3u && !four ? 0u : 255u)
-            : format == KZ_T_DXT3 ? (uint32_t)(abits >> (4u * i) & 15u) * 17u : al[abits >> (3u * i) & 7u];
+            : format == KZ_T_DXT3 ? (uint32_t)(abits >> (4u * i) & 15u) << 4 : al[abits >> (3u * i) & 7u];
         out[i] = col[n][0] | col[n][1] << 8 | col[n][2] << 16 | a << 24;
     }
 }

@@ -7,7 +7,7 @@ DIR="$(cd "$(dirname "$0")" && pwd)"
 OUT="$DIR/build"
 PROBE="$DIR/../probes/app"
 mkdir -p "$OUT"
-gcc -std=c11 -O2 -Wall -Wextra -Werror "$DIR/test_host.c" -o "$OUT/test_host" -lm
+gcc -std=c11 -O2 -Wall -Wextra -Werror "$DIR/test_host.c" "$DIR/kz_texfast.c" "$DIR/texconv.c" -o "$OUT/test_host" -lm
 "$OUT/test_host" "$@"
 python3 "$DIR/gen_shaders.py" "$DIR/shaders" "$OUT/kz_shaders.h"
 # M0.7's pictures once more, for the hang: the same code without its recorder.
@@ -17,8 +17,10 @@ sed 's/__real_//g' "$PROBE/probe_pipe.c" > "$OUT/hunt.c"
 export VITASDK="${VITASDK:-/usr/local/vitasdk}"
 export PATH="$VITASDK/bin:$PATH"
 if [ "${FOR_VITA3K:-0}" = 1 ]; then NAME=kzodg_m1_vita3k; DEFS=-DFOR_VITA3K_BUILD=1; else NAME=kzodg_m1; DEFS=; fi
+# Codex's texture converter, with the flags its instruction counts were made with.
+arm-vita-eabi-gcc -std=c11 -O3 -fno-tree-vectorize -mcpu=cortex-a9 -marm -mfpu=neon -Wall -Wextra -Werror -DKZ_TEX_NEON -c "$DIR/texconv.c" -o "$OUT/texconv.o"
 arm-vita-eabi-gcc -std=gnu11 -O2 -ftree-vectorize -mcpu=cortex-a9 -mfpu=neon -Wall -Wextra -Werror $DEFS ${M1_DEFS:-} -I"$DIR" -I"$OUT" -I"$PROBE" -I"$GXM/include" -DKZ_HANG_HUNT \
-    "$DIR/main.c" "$DIR/kz_render.c" "$PROBE/probe_common.c" "$OUT/hunt.c" -Wl,-q -Wl,--defsym,__sce_headroom=0x2000 -o "$OUT/$NAME.elf" \
+    "$DIR/main.c" "$DIR/kz_render.c" "$DIR/kz_texfast.c" "$OUT/texconv.o" "$PROBE/probe_common.c" "$OUT/hunt.c" -Wl,-q -Wl,--defsym,__sce_headroom=0x2000 -o "$OUT/$NAME.elf" \
     -lSceGxm_stub -lSceDisplay_stub -lSceCtrl_stub -lSceLibKernel_stub -lSceSysmem_stub -lSceKernelThreadMgr_stub -lSceIofilemgr_stub \
     -lScePower_stub -lSceProcessmgr_stub -lm
 vita-elf-create "$OUT/$NAME.elf" "$OUT/$NAME.velf"
