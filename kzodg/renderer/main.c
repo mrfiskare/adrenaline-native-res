@@ -230,7 +230,8 @@ static int open_all(void) {
         if ((rc = probe_alloc_block("kz-index", INDICES * 2u, PROBE_MEM_MAIN_RW, &s->index, NULL)) != 0) return rc;
         if ((rc = probe_alloc_block("kz-corner", CORNERS, PROBE_MEM_MAIN_RW, &s->corner, NULL)) != 0) return rc;
         if ((rc = probe_alloc_block("kz-uniform", UNIFORMS, PROBE_MEM_MAIN_RW, &s->uniforms, NULL)) != 0) return rc;
-        s->out = (KzOut){ s->transfers, TRANSFERS, s->groups, GROUPS, s->index.ptr, INDICES, s->pool, POOL, s->corner.ptr, CORNERS, NULL, NULL, 0, NULL };
+        s->out = (KzOut){ s->transfers, TRANSFERS, s->groups, GROUPS, s->index.ptr, INDICES, s->pool, POOL, s->corner.ptr, CORNERS, NULL, NULL, 0, NULL, malloc(sizeof(KzClears)) };
+        if (!s->out.clears) return -4;
     }
     if ((rc = probe_alloc_block("kz-texels", TEXELS, PROBE_MEM_MAIN_RW, &S.texels, NULL)) != 0) return rc;
     if ((rc = probe_alloc_block("kz-depth", KZ_PITCH * KZ_H * 4u, PROBE_MEM_MAIN_RW, &S.depth, NULL)) != 0) return rc;

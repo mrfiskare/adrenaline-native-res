@@ -13,7 +13,7 @@ enum { CANVAS = KZ_CANVAS_W * KZ_CANVAS_H * 4, CANVAS_DEPTH = KZ_CANVAS_W * 288 
 
 typedef struct { uint32_t *words; uint8_t *kept; uint32_t count, target, number, bad, us, at; } Flat; /* `kept` goes on with the frame into its slot, whose old one comes back */
 typedef struct {
-    KzGroup *groups; uint32_t *pool; KzTransfer *transfers; uint16_t *index; uint8_t *corner, *kept;
+    KzGroup *groups; KzClears *clears; uint32_t *pool; KzTransfer *transfers; uint16_t *index; uint8_t *corner, *kept;
     KzOut out; KzStats stats; KzCull cull;
     uint32_t number, at, issued;      /* the last picture drawn with it */
     uint8_t ours, fill;
@@ -63,7 +63,7 @@ void free(void *p) { (void)p; }
 void kz_live_bytes(uint32_t *surfaces, uint32_t *slots, uint32_t *cached) {
     *surfaces = 4u * COLOR + KZ_CANVASES * CANVAS + CANVAS_DEPTH + TEXELS;
     *slots = SLOTS * (INDICES * 2u + CORNERS) + 2u * UNIFORMS + (LISTS + SLOTS) * KEPT;
-    *cached = LISTS * LIST * 4u + SLOTS * (GROUPS * sizeof(KzGroup) + POOL * 4u + TRANSFERS * sizeof(KzTransfer)) + INDICES * 2u + CORNERS + STAGE + GATHER + ((sizeof(KzKeep) + 63u) & ~63u) + ((sizeof(KzMeshes) + 63u) & ~63u) + 1024u;
+    *cached = LISTS * LIST * 4u + SLOTS * (GROUPS * sizeof(KzGroup) + sizeof(KzClears) + POOL * 4u + TRANSFERS * sizeof(KzTransfer)) + INDICES * 2u + CORNERS + STAGE + GATHER + ((sizeof(KzKeep) + 63u) & ~63u) + ((sizeof(KzMeshes) + 63u) & ~63u) + 1024u;
 }
 
 /* ---- "list" ---- */
@@ -296,7 +296,7 @@ static void dump(const Flat *f, const Slot *s) {
     for (uint32_t p = 0; p < PAGES; ++p) pages += D.marks[p >> 5] >> (p & 31u) & 1u;
     const SceUID fd = sceIoOpen(D.path, SCE_O_WRONLY | SCE_O_CREAT | SCE_O_TRUNC, 0777);
     if (fd < 0) return;
-    const uint32_t head[16] = { 0x31445a4bu, S.m.ram_bytes, f->count, f->target, s->stats.groups, s->stats.pool_words, s->stats.indices, s->stats.corner_bytes,
+    const uint32_t head[16] = { 0x32445a4bu, S.m.ram_bytes, f->count, f->target, s->stats.groups, s->stats.pool_words, s->stats.indices, s->stats.corner_bytes,
         KEPT, pages, KZ_RAM_BASE, sizeof(KzGroup), PAGE, sizeof D.marks, f->number, KZ_VRAM };
     sceIoWrite(fd, head, sizeof head);
     sceIoWrite(fd, D.marks, sizeof D.marks);
@@ -309,6 +309,7 @@ static void dump(const Flat *f, const Slot *s) {
     }
     sceIoWrite(fd, f->words, f->count * 4u);
     sceIoWrite(fd, s->groups, s->stats.groups * sizeof(KzGroup));
+    sceIoWrite(fd, s->clears, sizeof(KzClears));
     sceIoWrite(fd, s->pool, s->stats.pool_words * 4u);
     sceIoWrite(fd, s->index, s->stats.indices * 2u);
     sceIoWrite(fd, s->corner, s->stats.corner_bytes);
@@ -329,7 +330,7 @@ static int grouping(SceSize bytes, void *data) {
         uint8_t *const free_one = s->kept;
         const uint32_t a = now();
         s->kept = f->kept; f->kept = free_one; /* nobody draws with the slot's old one any more */
-        s->out = (KzOut){ s->transfers, TRANSFERS, s->groups, GROUPS, S.scratch, INDICES, s->pool, POOL, S.corners, CORNERS, &S.done, s->kept, KEPT, &s->plan };
+        s->out = (KzOut){ s->transfers, TRANSFERS, s->groups, GROUPS, S.scratch, INDICES, s->pool, POOL, S.corners, CORNERS, &S.done, s->kept, KEPT, &s->plan, s->clears };
         S.done = 0; S.looking = s;
         sceKernelSignalSema(S.look, 1);
         const KzVertices memory = { S.m.ram, s->kept, KZ_RAM_BASE, S.m.ram_bytes, KZ_OWN_BASE, KEPT };
@@ -419,6 +420,7 @@ int kz_live_open(const KzLiveMemory *m) {
         s->kept = p; p += KEPT;
         s->pool = (uint32_t *)(void *)c; c += POOL * 4u;
         s->groups = (KzGroup *)(void *)c; c += GROUPS * sizeof(KzGroup);
+        s->clears = (KzClears *)(void *)c; c += sizeof(KzClears);
         s->transfers = (KzTransfer *)(void *)c; c += TRANSFERS * sizeof(KzTransfer);
     }
     for (uint32_t i = 0; i < LISTS; ++i, p += KEPT) S.lists[i].kept = p;

@@ -25,7 +25,7 @@
 enum { KZ_WORLD = 1, KZ_VIEW = 2, KZ_PROJ = 4, KZ_TGEN = 8, KZ_BONE = 16, KZ_STATE = 32,
     KZ_PIXEL = 64, KZ_TEXTURE = 128, KZ_VERTEX = 256, KZ_LIGHT = 512 /* KZ_STATE's parts, by who reads them */ };
 enum { KZ_ASKS_VRAM = 1 /* a texture in video memory */, KZ_ASKS_ALPHA = 2 /* blending by the stored alpha */ };
-enum { KZ_CLEAR = 4 };
+enum { KZ_CLEARS = 4095, KZ_CLEAR = 256 /* of one group */ };
 enum { KZ_OWN_BASE = 0x0c000000 /* no PSP has memory there: KzOut.kept */ };
 enum { KZ_TRIANGLES = 0, KZ_SPRITES, KZ_LINES /* and points */, KZ_OWN /* triangles whose vertices had to be made */ };
 enum {
@@ -54,8 +54,10 @@ typedef struct {
     uint32_t mesh;          /* KZ_TRIANGLES: a hash of which vertices and indices its draws take */
     uint32_t aux;           /* 1 + the place of its pass in KzOut.plan, 0 without one */
     uint32_t near, near_end; /* which of its indices may have a corner behind the near plane: all, until kz_cull() looked */
-    uint16_t clear[2 * KZ_CLEAR]; /* runs in there that have none, from and to, in triangles; 0, 0: no more */
+    uint16_t clear, clears;  /* runs in there that have none: place of the first in KzOut.clears, and how many */
 } KzGroup;
+/* From and to, in triangles. A frame's, as kz_cull() finds them. */
+typedef struct { uint32_t used; uint16_t run[KZ_CLEARS][2]; } KzClears;
 
 typedef struct {
     uint32_t prims, groups, indices, tris, sprites, other;
@@ -82,6 +84,7 @@ typedef struct {
     uint32_t *done; /* or NULL. For another core that goes on with the groups meanwhile: how many are finished, and KZ_ALL_DONE once it is all */
     const uint8_t *kept; uint32_t kept_bytes; /* vertices and indices taken before the game wrote others there (kz_keep.h), at KZ_OWN_BASE */
     const KzPlan *plan;     /* or NULL: only the main picture is drawn */
+    KzClears *clears;       /* or NULL: all between KzGroup.near and near_end is taken to have such a corner */
 } KzOut;
 #define KZ_ALL_DONE 0x80000000u
 
@@ -515,7 +518,7 @@ static inline void kz_group(const uint32_t *list, uint32_t words, const uint8_t 
             if (out->done) __atomic_store_n(out->done, stats->groups, __ATOMIC_RELEASE);
             KzGroup *n = &out->groups[stats->groups++];
             n->near = 0u; n->near_end = ~0u; n->aux = aux;
-            memset(n->clear, 0, sizeof n->clear);
+            n->clear = n->clears = 0u;
             const int first = g == NULL;
             const uint32_t bones = !curve && (vt >> 9) & 3u ? ((vt >> 14) & 7u) + 1u : 0u;
             n->first = indices; n->count = 0; n->at = i; n->mesh = 0;

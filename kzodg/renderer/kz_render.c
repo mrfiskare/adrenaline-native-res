@@ -1037,7 +1037,7 @@ int kz_render_scene(const KzTarget *to, const KzMemory *mem, const KzOut *out, c
         if (!base) { ++c->skipped; ++c->no_vertices; continue; }
 
         const uint64_t began = to->timed ? sceKernelGetProcessTimeWide() : 0;
-        const int some = g->near_end && (g->near || g->near_end < g->count || g->clear[1]);
+        const int some = g->near_end && (g->near || g->near_end < g->count || g->clears);
         const int straight = g->vtype >> 23 & 1u ? flat : g->kind != KZ_LINES && g->kind != KZ_SPRITES && (!g->near_end || some);
         const int cut = !(g->vtype >> 23 & 1u) && g->kind != KZ_LINES && g->kind != KZ_SPRITES && g->near_end;
         if (cut != v.cut) { v.cut = (uint8_t)cut; todo |= KZ_VERTEX; }
@@ -1267,9 +1267,8 @@ int kz_render_scene(const KzTarget *to, const KzMemory *mem, const KzOut *out, c
         if (flat && some && !(g->vtype >> 23 & 1u)) {
             /* In their order: those the near plane cuts with GXM's perspective, the others without. */
             const uint32_t all = v.draw_vectors * 16u;
-            uint32_t part[2 * KZ_CLEAR + 4] = { 0u, g->near }, parts = 2;
-            for (uint32_t k = 0; k < 2u * KZ_CLEAR && g->clear[k | 1u]; ++k) part[parts++] = 3u * g->clear[k];
-            part[parts++] = g->near_end; part[parts] = g->count;
+            const uint32_t parts = 2u * g->clears + 3u;
+            uint32_t begin = 0;
             if (used + all > to->uniform_bytes) KZ_FAIL(-24);
             float (*d)[4] = (float (*)[4])(void *)(to->uniforms + used);
             memcpy(d, v.draw, all);
@@ -1277,13 +1276,15 @@ int kz_render_scene(const KzTarget *to, const KzMemory *mem, const KzOut *out, c
             used += all;
             const int far = p.lod && p.uniform[4][1] != 0.0f; /* the level goes by the distance */
             for (uint32_t k = 0; k < parts; ++k) {
+                const uint32_t start = begin, end = !k ? g->near : k == parts - 1u ? g->count : k == parts - 2u ? g->near_end : 3u * out->clears->run[g->clear + (k - 1u) / 2u][(k - 1u) & 1u];
+                begin = end;
+                if (start == end) continue;
                 if (k) sceGxmSetVertexUniformBuffer(ctx, 0, k & 1u ? (const void *)d : vectors);
                 if (k && far) {
                     p.uniform[4][1] = k & 1u ? 1.0f : -1.0f;
                     if ((rc = pixel_uniforms(ctx, &p, (const float (*)[4])p.uniform)) != 0) goto end;
                 }
-                if (part[k] == part[k + 1u]) continue;
-                if ((rc = sceGxmDraw(ctx, SCE_GXM_PRIMITIVE_TRIANGLES, SCE_GXM_INDEX_FORMAT_U16, out->index + g->first + part[k], part[k + 1u] - part[k])) != 0) goto end;
+                if ((rc = sceGxmDraw(ctx, SCE_GXM_PRIMITIVE_TRIANGLES, SCE_GXM_INDEX_FORMAT_U16, out->index + g->first + start, end - start)) != 0) goto end;
                 ++c->draws;
             }
             --c->draws; /* counted once more below */

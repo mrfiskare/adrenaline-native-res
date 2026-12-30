@@ -15,7 +15,8 @@ static uint32_t pool[1u << 22];
 static uint8_t corner[1u << 20];
 static KzWork work;
 static KzTransfer transfers[4096];
-static const KzOut out = { transfers, 4096, groups, 16384, indices, 1u << 20, pool, 1u << 22, corner, sizeof corner, NULL, NULL, 0, NULL };
+static KzClears clears;
+static const KzOut out = { transfers, 4096, groups, 16384, indices, 1u << 20, pool, 1u << 22, corner, sizeof corner, NULL, NULL, 0, NULL, &clears };
 
 static uint32_t rnd(void) { static uint32_t s = 1; s ^= s << 13; s ^= s >> 17; s ^= s << 5; return s; }
 
@@ -255,9 +256,7 @@ static void boxes(const uint8_t *mem, uint32_t bytes, const KzStats *s) {
                 kz_cull_view(pool + g->state, pool + g->matrices, pool + g->bone, g->vtype, &v);
                 const uint8_t *from = g->kind == KZ_TRIANGLES ? mem + (g->base - 0x08000000u) : out.corner + g->base;
                 for (uint32_t t = 0; t < g->count; ++t) {
-                    int in = t >= g->near && t < g->near_end;
-                    for (int q = 0; q < KZ_CLEAR; ++q) in = in && !(t / 3u >= g->clear[2 * q] && t / 3u < g->clear[2 * q + 1]);
-                    if (!in) assert(kz_cull_corner(&v, from + (uint32_t)mine[t] * g->step).w > 0.0f);
+                    if (!kz_near_drawn(g, &clears, t)) assert(kz_cull_corner(&v, from + (uint32_t)mine[t] * g->step).w > 0.0f);
                 }
                 cut += g->near_end != 0u; whole += g->near_end && !g->near && g->near_end >= g->count;
             } else if (k && g->count && !(g->vtype >> 23 & 1u)) ++unseen;

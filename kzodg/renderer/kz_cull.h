@@ -107,13 +107,20 @@ static inline int kz_near(const KzCullCorner *t) {
     for (int i = 0; i < 3; ++i) if (t[i].near < 0.0f || !(t[i].w > 0.0f)) return 1;
     return 0;
 }
-static inline void kz_near_add(KzGroup *g, uint32_t *near, uint32_t *near_end, uint32_t *runs, uint32_t n) {
-    if (*near == ~0u) { *near = n; *runs = 0; memset(g->clear, 0, sizeof g->clear); }
-    else if (n > *near_end && *runs < KZ_CLEAR && n / 3u <= 65535u) {
-        g->clear[2u * *runs] = (uint16_t)(*near_end / 3u); g->clear[2u * *runs + 1u] = (uint16_t)(n / 3u);
-        ++*runs;
+static inline void kz_near_add(KzGroup *g, KzClears *all, uint32_t *near, uint32_t *near_end, uint32_t n) {
+    if (*near == ~0u) { *near = n; g->clears = 0; g->clear = all ? (uint16_t)all->used : 0u; }
+    else if (n > *near_end && all && g->clears < KZ_CLEAR && all->used < KZ_CLEARS && n / 3u <= 65535u) {
+        uint16_t *const run = all->run[all->used++];
+        run[0] = (uint16_t)(*near_end / 3u); run[1] = (uint16_t)(n / 3u);
+        ++g->clears;
     }
     *near_end = n + 3u;
+}
+/* Is the triangle at index n drawn as one the near plane cuts? */
+static inline int kz_near_drawn(const KzGroup *g, const KzClears *all, uint32_t n) {
+    if (n < g->near || n >= g->near_end) return 0;
+    for (uint32_t k = 0; k < g->clears; ++k) if (n / 3u >= all->run[g->clear + k][0] && n / 3u < all->run[g->clear + k][1]) return 0;
+    return 1;
 }
 
 typedef struct { uint32_t groups, looked, left_out, known, scanned, near; } KzCull; /* looked: triangles; known: groups their box was enough for; near: triangles the near plane may cut */
@@ -469,6 +476,7 @@ static inline void kz_cull_part_of(const KzOut *out, uint32_t from, uint32_t to,
     uint32_t last_view[28] = { 0 };
     int again = 0;
     memset(&v, 0, sizeof v);
+    if (!from && out->clears) out->clears->used = 0;
     for (uint32_t i = from; i < to; ++i) {
         KzGroup *g = &out->groups[i];
         if (!g->count || (g->vtype >> 23 & 1u)) continue;
@@ -572,7 +580,7 @@ static inline void kz_cull_part_of(const KzOut *out, uint32_t from, uint32_t to,
                     plus_a = whole.a[3]; plus_b = whole.b[3];
                 }
                 const uint32_t *next = meshes->words + mesh->parts;
-                uint32_t near = ~0u, near_end = 0u, runs = 0;
+                uint32_t near = ~0u, near_end = 0u;
                 for (uint32_t first = 0; first + 3u <= g->count; first += KZ_PART * 3u) {
                     const KzPart *const part = (const KzPart *)(const void *)next;
                     const uint32_t end = first + KZ_PART * 3u < g->count ? first + KZ_PART * 3u : g->count - g->count % 3u;
@@ -617,7 +625,7 @@ static inline void kz_cull_part_of(const KzOut *out, uint32_t from, uint32_t to,
                                 KZ_PHASE(KZ_AT_CULL, 9);
                             }
                             if (gone) { ++c->left_out; continue; }
-                            if (near_too) kz_near_add(g, &near, &near_end, &runs, n);
+                            if (near_too) kz_near_add(g, out->clears, &near, &near_end, n);
                         }
                         if (n != k) { index[n] = index[k]; index[n + 1u] = index[k + 1u]; index[n + 2u] = index[k + 2u]; }
                         n += 3u;
@@ -634,7 +642,7 @@ static inline void kz_cull_part_of(const KzOut *out, uint32_t from, uint32_t to,
         KzCullCorner kept[64];
         uint32_t name[64];
         memset(name, 255, sizeof name);
-        uint32_t near = ~0u, near_end = 0u, runs = 0;
+        uint32_t near = ~0u, near_end = 0u;
         c->looked += g->count / 3u;
         for (uint32_t k = 0; k + 3u <= g->count; k += 3u) {
             KzCullCorner t[3];
@@ -649,7 +657,7 @@ static inline void kz_cull_part_of(const KzOut *out, uint32_t from, uint32_t to,
             }
             if (kz_cull_triangle(t, clips)) { ++c->left_out; continue; }
             if (n != k) memmove(index + n, index + k, 6);
-            if (kz_near(t)) kz_near_add(g, &near, &near_end, &runs, n);
+            if (kz_near(t)) kz_near_add(g, out->clears, &near, &near_end, n);
             n += 3u;
         }
         g->count = n;

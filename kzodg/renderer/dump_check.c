@@ -16,6 +16,7 @@ static KzGroup *theirs, mine[16384];
 static uint32_t *list, *their_pool, my_pool[1u << 22];
 static uint16_t *their_index, my_index[ROOM];
 static uint8_t *their_corner, my_corner[ROOM];
+static KzClears *their_clears, clears;
 static KzWork work;
 static KzTransfer transfers[4096];
 static KzPlan plan;
@@ -47,16 +48,16 @@ static void recording(const char *path) {
 
 int main(int n, char **a) {
     FILE *f = n > 1 ? fopen(a[1], "rb") : NULL;
-    if (!f || fread(h, sizeof h, 1, f) != 1 || h[0] != 0x31445a4bu || h[1] > RAM || h[11] != sizeof(KzGroup)) { printf("not a frame of this build\n"); return 1; }
+    if (!f || fread(h, sizeof h, 1, f) != 1 || h[0] != 0x32445a4bu || h[1] > RAM || h[11] != sizeof(KzGroup)) { printf("not a frame of this build\n"); return 1; }
     ram = calloc(1, RAM);
     const uint32_t *const marks = part(f, h[13]);
     for (uint32_t p = 0; p < h[13] * 8u; ++p) if ((marks[p >> 5] >> (p & 31u) & 1u) && fread(ram + p * h[12], 1, h[12], f) != h[12]) { printf("the file is too short\n"); return 1; }
-    list = part(f, h[2] * 4u); theirs = part(f, h[4] * h[11]); their_pool = part(f, h[5] * 4u);
+    list = part(f, h[2] * 4u); theirs = part(f, h[4] * h[11]); their_clears = part(f, sizeof(KzClears)); their_pool = part(f, h[5] * 4u);
     their_index = part(f, h[6] * 2u); their_corner = part(f, h[7]); kept = part(f, h[8]); vram = part(f, h[15]);
     printf("frame %u: list %u, groups %u, pool %u, indices %u, corners %u, pages %u\n", h[14], h[2], h[4], h[5], h[6], h[7], h[9]);
     if (n > 2) recording(a[2]);
 
-    KzOut o = { transfers, 4096, mine, 16384, my_index, ROOM, my_pool, 1u << 22, my_corner, ROOM, NULL, kept, h[8], &plan };
+    KzOut o = { transfers, 4096, mine, 16384, my_index, ROOM, my_pool, 1u << 22, my_corner, ROOM, NULL, kept, h[8], &plan, &clears };
     KzStats s;
     KzCull c = { 0 };
     const KzVertices memory = { ram, kept, h[10], h[1], KZ_OWN_BASE, h[8] };
@@ -128,7 +129,7 @@ int main(int n, char **a) {
 
     /* What the Vita was to draw, with its own numbers. `flat`: drawn as if all corners were in front. */
     KzOut t = o;
-    t.groups = theirs; t.index = their_index; t.pool = their_pool; t.corner = their_corner; t.corner_cap = h[7];
+    t.groups = theirs; t.index = their_index; t.pool = their_pool; t.corner = their_corner; t.corner_cap = h[7]; t.clears = their_clears;
     /* What lies over the picture: every flat draw that spans most of it, and the frame's last draws. */
     for (uint32_t i = 0; i < h[4]; ++i) {
         const KzGroup *g = &theirs[i];
@@ -177,8 +178,7 @@ int main(int n, char **a) {
                 q[j] = kz_cull_corner(&v, base + at);
             }
             if (out) { if (!here_bad++) first_bad = k; continue; }
-            int cut = k >= g->near && k < g->near_end;
-            for (uint32_t e = 0; e < KZ_CLEAR && g->clear[2u * e + 1u]; ++e) if (k / 3u >= g->clear[2u * e] && k / 3u < g->clear[2u * e + 1u]) cut = 0;
+            const int cut = kz_near_drawn(g, their_clears, k);
             const int behind = kz_near(q);
             here_near += (uint32_t)(behind != 0);
             if (behind && !cut) { if (!here_bad++) first_bad = k; }
