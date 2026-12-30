@@ -31,6 +31,33 @@ static inline uint32_t kz_tex_source_bytes(const KzTexLevel *t) {
     return row * (t->h - 1u) + (t->w * bits + 7u) / 8u;
 }
 
+/* The GPU's own order of texels: y and x take turns bit by bit, from y's lowest on, as far as both
+ * have bits; the rest of the longer side is on top. Texels next to each other stay close in memory,
+ * whichever way a triangle turns, so fewer of them are read more than once. */
+static inline uint32_t kz_spread(uint32_t v) { v = (v | v << 8) & 0x00ff00ffu; v = (v | v << 4) & 0x0f0f0f0fu; v = (v | v << 2) & 0x33333333u; return (v | v << 1) & 0x55555555u; }
+static inline uint32_t kz_gather(uint32_t v) { v &= 0x55555555u; v = (v | v >> 1) & 0x33333333u; v = (v | v >> 2) & 0x0f0f0f0fu; v = (v | v >> 4) & 0x00ff00ffu; return (v | v >> 8) & 0xffffu; }
+/* `each`: 1, 2 or 4 bytes; `pitch`: of `from`, in bytes. `to` is written in order, once. */
+static inline void kz_tex_turn(const uint8_t *from, uint32_t pitch, uint32_t w, uint32_t h, uint32_t each, uint8_t *to) {
+    const uint32_t least = w < h ? w : h, area = least * least;
+    if (least < 8u) {
+        for (uint32_t i = 0; i < w * h; ++i) {
+            const uint32_t more = i / area * least, x = kz_gather(i % area >> 1) + (w > h ? more : 0u), y = kz_gather(i % area) + (w > h ? 0u : more);
+            memcpy(to + i * each, from + y * pitch + x * each, each);
+        }
+        return;
+    }
+    uint32_t place[64], piece[64];
+    for (uint32_t k = 0; k < 64u; ++k) place[k] = kz_gather(k) * pitch + kz_gather(k >> 1) * each;
+    for (uint32_t i = 0; i < w * h; i += 64u, to += 64u * each) {
+        const uint32_t more = i / area * least, x = kz_gather(i % area >> 1) + (w > h ? more : 0u), y = kz_gather(i % area) + (w > h ? 0u : more);
+        const uint8_t *const s = from + y * pitch + x * each;
+        if (each == 1u) for (uint32_t k = 0; k < 64u; ++k) ((uint8_t *)piece)[k] = s[place[k]];
+        else if (each == 2u) for (uint32_t k = 0; k < 64u; ++k) memcpy((uint8_t *)piece + 2u * k, s + place[k], 2);
+        else for (uint32_t k = 0; k < 64u; ++k) memcpy(&piece[k], s + place[k], 4);
+        memcpy(to, piece, 64u * each);
+    }
+}
+
 static inline uint32_t kz_565(uint32_t c) {
     const uint32_t r = c & 31u, g = c >> 5 & 63u, b = c >> 11 & 31u;
     return (r << 3 | r >> 2) | (g << 2 | g >> 4) << 8 | (b << 3 | b >> 2) << 16 | 0xff000000u;

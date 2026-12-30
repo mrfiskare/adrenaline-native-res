@@ -561,6 +561,19 @@ static uint32_t pass_at(uint32_t *l, uint32_t n, uint32_t target, uint32_t textu
     l[n++] = 0x04060002u;
     return n;
 }
+static void turns(void) {
+    static uint32_t from[64 * 64], to[64 * 64];
+    for (uint32_t w = 1; w <= 64u; w *= 2u) for (uint32_t h = 1; h <= 64u; h *= 2u) for (uint32_t each = 1; each <= 4u; each *= 2u) {
+        uint8_t *const a = (uint8_t *)from, *const b = (uint8_t *)to;
+        for (uint32_t i = 0; i < w * h * each; ++i) a[i] = (uint8_t)(i * 37u + i / 251u);
+        kz_tex_turn(a, w * each, w, h, each, b);
+        const uint32_t least = w < h ? w : h;
+        for (uint32_t y = 0; y < h; ++y) for (uint32_t x = 0; x < w; ++x) {
+            const uint32_t at = (kz_spread(x & (least - 1u)) << 1 | kz_spread(y & (least - 1u))) + (x / least + y / least) * least * least;
+            assert(!memcmp(a + (y * w + x) * each, b + at * each, each));
+        }
+    }
+}
 static void passes(void) {
     static KzPlan p; static KzUploads u;
     uint32_t l[128], n = 0, column = 9, r[256] = { 0 };
@@ -598,7 +611,7 @@ static void passes(void) {
 }
 
 int main(int n, char **a) {
-    textures(); fast(); sprites(); blends(); places(); parts(); steps(); curves(); lists(); keeps(); passes();
+    textures(); fast(); sprites(); blends(); places(); parts(); steps(); curves(); lists(); keeps(); passes(); turns();
     for (int i = 1; i < n; ++i) recording(a[i]);
     puts("kzodg renderer host tests pass");
     return 0;
