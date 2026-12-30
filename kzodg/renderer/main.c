@@ -9,6 +9,7 @@
 #include <psp2/io/fcntl.h>
 #include <psp2/kernel/processmgr.h>
 #include <psp2/kernel/threadmgr.h>
+#include <stdio.h>
 #include <stdlib.h>
 
 enum { SLOTS = 3, GROUPS = 8192, INDICES = 384 * 1024, POOL = 512 * 1024, CORNERS = 512 * 1024, UNIFORMS = 1536 * 1024, TRANSFERS = 2048,
@@ -251,7 +252,8 @@ static int two_cores(const char *tag, int check, unsigned count) {
     return 0;
 }
 
-static int run(const char *tag, const char *path, uint32_t picture) {
+/* `once`: only the first picture, for the test over many recordings on a PC. */
+static int run(const char *tag, const char *path, uint32_t picture, int once) {
     int rc;
     uint32_t us[5][REPS], crc;
     KzCounts c;
@@ -283,6 +285,7 @@ static int run(const char *tag, const char *path, uint32_t picture) {
     crc = compare(tag, 0, "first");
     show(0);
     if (g_gpu.dump_pixels) probe_write_pixf_rect(picture, S.picture, KZ_W, KZ_H, KZ_W);
+    if (once) goto done;
 
     probe_log("M1_UPLOADS tag=%s recorded=%u", tag, (unsigned)S.h.writes);
     probe_log(" left_out=%u\n", (unsigned)settle_uploads());
@@ -341,9 +344,17 @@ int main(void) {
     probe_log("INIT rc=%d\n", rc);
     if (!rc) {
         probe_present_clear(0xff203040u);
-        rc = run("gow", "ux0:data/kzodg0001_gow.kzm", 40u);
-        const int race = run("race", "ux0:data/kzodg0001_nfs.kzm", 41u);
+        rc = run("gow", "ux0:data/kzodg0001_gow.kzm", 40u, 0);
+        const int race = run("race", "ux0:data/kzodg0001_nfs.kzm", 41u, 0);
         if (!rc) rc = race;
+        for (uint32_t i = 0; i < 100u; ++i) {
+            char path[40], tag[8];
+            snprintf(path, sizeof path, "ux0:data/kzodg0001_c%02u.kzm", (unsigned)i); snprintf(tag, sizeof tag, "c%02u", (unsigned)i);
+            const SceUID there = sceIoOpen(path, SCE_O_RDONLY, 0);
+            if (there < 0) break;
+            sceIoClose(there);
+            run(tag, path, 100u + i, 1);
+        }
         /* Last of all: it may get stuck, and then nothing after it runs. */
         const int hunt = run_hang_hunt("ux0:data/kzodg0001_hunt.gep");
         if (hunt == 1) { probe_log("DONE rc=%d cleanup=0 stuck=1\n", rc); sceKernelExitProcess(1); }

@@ -61,17 +61,24 @@ replaced the modified 8.0.2 in between, so the two runs differ in that too.
 - The slowest picture in the sixteenth mode, issue alone, took 43.3 and 73.2 ms:
   not explained yet.
 
-## After that run, not on a Vita yet
+### Third build, 30 December, 02:03: nothing missing
 
-A new texture's bytes are read once, in bursts (97edd44), and converted by
-Codex's NEON code (c0b618b). Pictures in Vita3K 4691 equal to the pixel.
+3716237 with its shaders (1523f02), `kzodg_m1.vpk` SHA-256
+`6e6ebcc268c20d961f0c5876266a24b08f7675da600813ffc8219dda70a28f79`, one run, same
+clocks, finished cleanly. New: the PSP's own mip levels for 677 draws of the
+race, its 18 3D sprites, new textures read once in bursts (97edd44) and
+converted by Codex's NEON code (c0b618b). No draw of either recording asks for
+something the renderer lacks.
 
-The race's 677 draws in "slope" mip mode and its 18 3D sprites are drawn as the
-GE does (3716237 and the commit after it): no draw of either recording asks for
-something the renderer lacks. In Vita3K 4691 5,099 of the race's 130,560 pixels
-are far from the PSP-sized picture, 5,590 before; God of War's picture is the
-same. Cost on the Vita: not measured. Such a level is a texture read that waits
-for a logarithm, so the race's GPU time will rise.
+| ms (second build) | God of War | Race |
+|---|---|---|
+| Two cores, per picture | 21.2 (21.4) | 30.7 (30.75) |
+| GPU, of it vertices | 21.1, 7.8 | 22.2 (21.0), 4.7 |
+| Group, alone / beside the other core | 17.7 / 21.0 | 13.9 / 18.9 |
+| Issue alone, textures trusted / sixteenth / all bytes | 16.3 / 17.3 / 26.2 (33.7) | 24.0 / 26.4 / 41.4 (48.0) |
+| Issue beside the other core | 19.6 | 30.5 |
+| First picture's CPU time, of it textures | 40.1 (66.8), 21.0 | 73.0 (114.6), 33.1 |
 
-Build for that run, from 3716237 and these shaders: `kzodg_m1.vpk` SHA-256
-`6e6ebcc268c20d961f0c5876266a24b08f7675da600813ffc8219dda70a28f79`.
+- God of War's picture is identical byte for byte (e8239cc7). The race's is new
+  (4e86ae37): 5,140 pixels far from the PSP-sized picture, 5,533 before.
+- Slowest picture in the sixteenth mode: 29.1 and 44.5 (43.3 and 73.2 before).
