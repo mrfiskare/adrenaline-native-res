@@ -230,6 +230,7 @@ static void boxes(const uint8_t *mem, uint32_t bytes, const KzStats *s) {
     KzCull exact = { 0 };
     kz_cull(&out, s, mem, bytes, 0x08000000u, NULL, &exact);
     memcpy(right, groups, gb); memcpy(iright, out.index, ib);
+    uint32_t cut = 0, whole = 0, unseen = 0;
     for (int k = 0; k < 2; ++k) {
         KzCull c = { 0 };
         memcpy(groups, before, gb); memcpy(out.index, ibefore, ib);
@@ -238,6 +239,14 @@ static void boxes(const uint8_t *mem, uint32_t bytes, const KzStats *s) {
         for (uint32_t i = 0; i < s->groups; ++i) {
             const KzGroup *g = &groups[i];
             const uint16_t *mine = out.index + g->first, *all_of = iright + g->first;
+            /* Only the triangles named for it may have a corner behind the eye. */
+            if (k && g->count && !(g->vtype >> 23 & 1u) && g->near_end != ~0u) {
+                KzCullView v;
+                kz_cull_view(pool + g->state, pool + g->matrices, pool + g->bone, g->vtype, &v);
+                const uint8_t *from = g->kind == KZ_TRIANGLES ? mem + (g->base - 0x08000000u) : out.corner + g->base;
+                for (uint32_t t = 0; t < g->count; ++t) if (t < g->near || t >= g->near_end) assert(kz_cull_corner(&v, from + (uint32_t)mine[t] * g->step).w > 0.0f);
+                cut += g->near_end != 0u; whole += g->near_end && !g->near && g->near_end >= g->count;
+            } else if (k && g->count && !(g->vtype >> 23 & 1u)) ++unseen;
             if (g->count == right[i].count) { assert(!memcmp(mine, all_of, g->count * 2u)); continue; }
             assert(g->count < right[i].count && (g->kind == KZ_TRIANGLES || g->kind == KZ_OWN));
             KzCullView v;
@@ -251,6 +260,7 @@ static void boxes(const uint8_t *mem, uint32_t bytes, const KzStats *s) {
             assert(n == g->count);
         }
     }
+    printf("  near plane: groups=%u whole=%u not_looked=%u\n", cut, whole, unseen);
     memcpy(groups, before, gb); memcpy(out.index, ibefore, ib);
     free(before); free(right); free(ibefore); free(iright);
 }

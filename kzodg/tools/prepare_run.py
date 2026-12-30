@@ -8,6 +8,7 @@ Needs probes/app built with FOR_VITA3K=1 PROBE_DEFS=-DPROBE_ONLY_PREPARE. ge-gxm
 in for the chip. The picture to compare to is the PSP's own; `chip_area` says how
 far ge-gxm's is from it (per cent, as coverage_run.py judges): where that is large,
 what it supplied may be wrong as well. --skip: leave out the frames prepared there.
+One recording to a start: in Vita3K a second one is given textures of the first.
 Call again until nothing is left to do. Never commit what it writes."""
 import argparse, concurrent.futures as cf, json, pathlib, re, shutil, struct, subprocess, sys, threading, time
 import numpy as np
@@ -71,7 +72,7 @@ if __name__ == "__main__":
     done = {json.loads(l)["name"] for l in journal.read_text().splitlines()} if journal.is_file() else set()
     if a.skip: done |= {q.stem for q in a.skip.glob("*.kzm")}
     names = [n for n in (a.only.read_text().splitlines() if a.only else sorted(q.stem for q in (a.corpus/"dumps").glob("*.ppdmp"))) if n and n not in done]
-    todo, lock, began, left = [names[i:i + 2] for i in range(0, len(names), 2)], threading.Lock(), time.monotonic(), [len(names)]
+    todo, lock, began, left = [[n] for n in names], threading.Lock(), time.monotonic(), [len(names)]
     def work(slot):
         while True:
             with lock:

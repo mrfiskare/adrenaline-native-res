@@ -246,5 +246,6 @@ void main(
 	float fog = saturate(dot(uFogRow, v));
 	vAdd = uFogColor * (1.0f - fog) + separate * fog;
 	// The distance, or 1 over it: kz_fragment.cg's LOD.
-	vFog = float2(fog, uFlat > 0.5f ? over : place.w);
+	// (A choice between two values here breaks the compiler.)
+	vFog = float2(fog, over * (uFlat > 0.5f ? 1.0f : place.w));
 }

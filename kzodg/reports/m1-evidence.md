@@ -122,3 +122,37 @@ d4bce3f: later layers get a depth lead in steps the buffer can hold (stripes in
 Juiced 2, SSX On Tour, OutRun 2006, Dissidia 012). e1a9798: two clears in a row no
 longer share one stencil value (Colin McRae Dirt 2, OutRun 2006), alpha tests with
 a mask.
+
+### Sixth build, 30 December, morning: the check on a third core, corrected recording
+
+e1a9798, SHA-256 `5fbeb6dc290742d7a822a5a99a9bd17ae6f2c8d1bf6383459d123871d11dcccf`,
+333/222/222/111, one run, finished cleanly. God of War is the corrected recording,
+which changes its effect pictures during the frame.
+
+| ms | God of War | Race | Carbon, garage | Pursuit Force, curves |
+|---|---|---|---|---|
+| Two cores, per picture | 42.7 | 32.6 | 32.4 | 234.6 |
+| Three cores, per picture | 43.0 | 33.0 | 28.1 | 173.3 |
+| Three cores: grouping | 22.7 | 21.0 | 27.8 | 174.8 |
+| Three cores: triangle check | 12.4 | 10.4 | 5.6 | 102.7 |
+| Three cores: issuing | 42.8 | 32.8 | 21.2 | 4.8 |
+| Triangle check alone | 11.0 | 8.1 | 4.4 | 100.9 |
+| Group alone | 17.9 | 13.0 | 23.0 | 134.1 |
+| Issue alone, textures trusted | 38.1 | 25.5 | 17.8 | 4.3 |
+| GPU | 21.0 | 22.1 | 24.8 | 22.9 |
+
+- Issuing is the limit in the first two, so a third core can't help there.
+- God of War's issuing took 18.2 ms with the old recording, whose effect pictures
+  were the same all through the frame. The 20 ms more are most likely the app's own
+  copies into video memory (1,280,000 bytes per picture), which the PSP's chip makes
+  in a game. NOT yet measured apart: the next build does (`us_replay`).
+- The first, the repeated, the two cores' and the three cores' picture are the same
+  in all four. God of War's sky is right.
+
+### Second recordings of a pair were wrong
+
+`prepare_run.py` prepared two recordings to a start of Vita3K, and the second one's
+effect pictures could come from textures of the first (Vita3K keeps them by
+address). Seen in Assassin's Creed: a title logo from another frame. All 444 frames
+with captured pictures are prepared again, one to a start. Results before this
+count such frames as wrong although the renderer may be right.
