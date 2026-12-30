@@ -9,6 +9,8 @@
 // FOG   1: fog, or a separate specular color (kz_vertex.cg puts it in fogAdd)
 // TEST  1: alpha test: test.x < alpha < test.y, or outside with test.z -1
 // KEY   1: color test: every channel within keyWide of key, or not all with key.w -1
+// LOOK  1: a channel of the picture in tex is the place in a palette of 256:
+//          look.rgb picks it and look.w is the first place's middle
 // LOD   1: the PSP's "slope" and constant mip levels: lod.x + lod.y * log2(w)
 // FIX   1: constant or doubled factors: the source is multiplied here, and
 //          the alpha that goes out is the destination's factor
@@ -29,6 +31,9 @@ half4 main(
 #if FUNC
 	uniform sampler2D tex : TEXUNIT0,
 #endif
+#if LOOK
+	uniform sampler2D palette : TEXUNIT1,
+#endif
 	uniform float4 test,
 	uniform float4 env,
 	uniform float4 fixColor,
@@ -37,6 +42,9 @@ half4 main(
 #if KEY
 	, uniform float4 key
 	, uniform float4 keyWide
+#endif
+#if LOOK
+	, uniform float4 look
 #endif
 	) : COLOR
 {
@@ -47,6 +55,8 @@ half4 main(
 #if FOG
 	half fog = (half)fogAndW.x;
 #endif
+#elif LOOK
+	half4 t = tex2D<half4>(palette, float2(dot(tex2Dproj<float4>(tex, uv).rgb, look.rgb) + look.w, 0.5f));
 #elif FUNC
 	half4 t = tex2Dproj<half4>(tex, uv);
 #endif
