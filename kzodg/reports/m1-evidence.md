@@ -201,3 +201,27 @@ picture in one buffer.
   off, 3.3% with it).
 - Reflections (shade mapping) took a normal's length wrong where the world matrix
   stretches a model: Driver's car was up to 30 levels too bright. Fixed at 32f1afb.
+
+### Eighth and ninth build, 30 December: a crash only the Vita shows
+
+Run 8 is 23f99b8 (`d7667bdc`), run 9 is 32f1afb (`71383c17`), 333/222/222/111.
+
+| ms, run 8 | God of War | Race | Carbon, garage | Pursuit Force, curves |
+|---|---|---|---|---|
+| Two cores, per picture | 43.9 | 33.5 | 33.6 | 239.9 |
+| Three cores, per picture | 44.2 | 34.0 | 28.9 | 177.8 |
+| Group alone | 18.3 | 13.1 | 23.5 | 137.7 |
+| Triangle check alone | 11.7 | 8.7 | 4.9 | 101.4 |
+| Issue alone, textures trusted | 39.1 | 26.4 | 18.2 | 3.0 |
+| GPU | 21.8 | 22.7 | 25.2 | 22.5 |
+
+- Run 9's race: 33.6 and 34.1 ms, every picture equal to run 8's. Driver's dark sky
+  is right on the Vita (run 8, first picture).
+- Run 8 stopped in Driver's repeated pictures, run 9 in God Eater 2's first one.
+- Run 9's crash, PROVEN from its dump: the texture converter is ARM code and left for
+  `memset`, which is Thumb, with a jump. For that the linker (GNU ld 2.34) makes a stub
+  that holds an absolute address and no relocation. The Vita loaded the program 0x12000
+  higher than linked, so the jump ended in the middle of another function. Reached only
+  by some textures that are larger than their data. Now it is a call, and the build
+  stops if the linker makes such a stub.
+- Whether Driver stopped for the same reason is NOT proven: no dump was found.

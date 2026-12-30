@@ -470,6 +470,24 @@ done:
     return rc;
 }
 
+/* kzodg0001_c00.kzm and on, as many as there are. */
+static int run_all(int rc, char kind, uint32_t picture) {
+    for (uint32_t i = 0; i < 100u; ++i) {
+        char path[40], tag[8];
+        snprintf(path, sizeof path, "ux0:data/kzodg0001_%c%02u.kzm", kind, (unsigned)i); snprintf(tag, sizeof tag, "%c%02u", kind, (unsigned)i);
+        const SceUID there = sceIoOpen(path, SCE_O_RDONLY, 0);
+        if (there < 0) break;
+        sceIoClose(there);
+#ifdef FOR_VITA3K_BUILD
+        const int one = run(tag, path, picture + i, 1);
+#else
+        const int one = run(tag, path, picture + i, 0);
+#endif
+        if (!rc) rc = one;
+    }
+    return rc;
+}
+
 int main(void) {
     probe_log_init();
     probe_set_game_clocks();
@@ -482,23 +500,11 @@ int main(void) {
         rc = run("gow", "ux0:data/kzodg0001_gow.kzm", 40u, 0);
         const int race = run("race", "ux0:data/kzodg0001_nfs.kzm", 41u, 0);
         if (!rc) rc = race;
-        for (uint32_t i = 0; i < 100u; ++i) {
-            char path[40], tag[8];
-            snprintf(path, sizeof path, "ux0:data/kzodg0001_c%02u.kzm", (unsigned)i); snprintf(tag, sizeof tag, "c%02u", (unsigned)i);
-            const SceUID there = sceIoOpen(path, SCE_O_RDONLY, 0);
-            if (there < 0) break;
-            sceIoClose(there);
-#ifdef FOR_VITA3K_BUILD
-            run(tag, path, 100u + i, 1);
-#else
-            run(tag, path, 100u + i, 0);
-#endif
-        }
-        /* What once got stuck comes last. */
+        rc = run_all(rc, 'c', 100u);
         const int cost = run("cost", "ux0:data/kzodg0001_nfs.kzm", 42u, 1);
         if (!rc) rc = cost;
-        const int last = run("last", "ux0:data/kzodg0001_last.kzm", 43u, 0);
-        if (!rc) rc = last;
+        /* What once stopped the app comes last. */
+        rc = run_all(rc, 'z', 200u);
         /* Last of all: it may get stuck, and then nothing after it runs. */
         const int hunt = run_hang_hunt("ux0:data/kzodg0001_hunt.gep");
         if (hunt == 1) { probe_log("DONE rc=%d cleanup=0 stuck=1\n", rc); sceKernelExitProcess(1); }
