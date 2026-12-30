@@ -22,6 +22,11 @@ enum { POOL = 512 * 1024, INDICES = 384 * 1024, CORNERS = 1536 * 1024 };
 enum { SLOTS = 3, GROUPS = 8192, UNIFORMS = 1536 * 1024, TRANSFERS = 2048,
        TEXELS = 12 * 1024 * 1024, NOTE_V = 8, NOTE_F = 9, PATIENCE = 5000000, REPS = 32 };
 
+#ifdef FOR_VITA3K_BUILD
+#define MEMORY (64u * 1024u * 1024u) /* also a whole game's, from dump_check.c */
+#else
+#define MEMORY (8u * 1024u * 1024u)
+#endif
 typedef struct { uint32_t magic, memory, rows, words, writes, blobs, address, display; } Header;
 typedef struct {
     KzGroup *groups; uint32_t *pool; KzTransfer *transfers; uint32_t *list;
@@ -196,7 +201,7 @@ static int load(const char *path) {
     SceUID fd = sceIoOpen(path, SCE_O_RDONLY, 0);
     if (fd < 0) return 1;
     int rc = -2;
-    if (part(fd, &S.h, sizeof S.h) || S.h.magic != 0x314d5a4bu || S.h.memory > 8u * 1024u * 1024u || S.h.words > S.h.memory / 4u || S.h.writes > 65536u || S.h.blobs > 16u * 1024u * 1024u) goto done;
+    if (part(fd, &S.h, sizeof S.h) || S.h.magic != 0x314d5a4bu || S.h.memory > MEMORY || S.h.words > S.h.memory / 4u || S.h.writes > 65536u || S.h.blobs > 16u * 1024u * 1024u) goto done;
     rc = probe_alloc_block("kz-ram", S.h.memory + 256u, PROBE_MEM_MAIN_RW, &S.ram, NULL);
     if (rc) goto done;
     rc = -3;

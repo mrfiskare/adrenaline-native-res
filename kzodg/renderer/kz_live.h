@@ -30,6 +30,7 @@ typedef struct {
     uint32_t passes, texels;            /* pictures drawn beside the last one, bytes of textures kept */
     uint32_t alive;                     /* 100 * the drawing's place + the group */
     int32_t group_thread, cull_thread;  /* for their CPU time */
+    uint32_t rewritten;                 /* since the start: vertices or indices left in their place that were others by the end of the frame */
     uint32_t us_plan, scanned, looked, known, near; /* of the last one: planning, and kz_cull.h: meshes read anew, triangles looked at, groups their box was enough for */
 } KzLiveNumbers;
 
@@ -53,4 +54,5 @@ int kz_live_draw_open(SceGxmShaderPatcher *patcher);
 int kz_live_draw(SceGxmContext *ctx, const void **pixels, uint32_t *number);
 
 void kz_live_numbers(KzLiveNumbers *n);
+void kz_live_dump(const char *path);                /* the next whole frame, its memory and its groups go to this file, once */
 #endif

@@ -159,6 +159,7 @@ static inline KzWalk kz_walk(KzList *l, KzFlat *f, const uint8_t *ram, uint32_t 
     uint32_t near[KZ_LOOK + 2] __attribute__((aligned(8)));
     uint32_t *out = f->out, n = f->words;
     if (l->paused) return KZ_PAUSED;
+    if (f->keep) f->keep->waited = 1;
 #define KZ_WALK_END(why) do { f->words = n; return (why); } while (0)
     for (uint32_t done = 0; done < most;) {
         if (l->pc == l->stall) KZ_WALK_END(KZ_STALLED);

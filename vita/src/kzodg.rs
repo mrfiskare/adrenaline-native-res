@@ -86,6 +86,7 @@ struct Numbers {
     alive: u32,
     group_thread: i32,
     cull_thread: i32,
+    rewritten: u32,
     us_plan: u32,
     scanned: u32,
     looked: u32,
@@ -108,6 +109,7 @@ extern "C" {
     fn kz_live_draw_open(patcher: *mut gxm::ShaderPatcher) -> i32;
     fn kz_live_draw(context: *mut gxm::Context, pixels: *mut *const c_void, number: *mut u32) -> i32;
     fn kz_live_numbers(numbers: *mut Numbers);
+    fn kz_live_dump(path: *const u8);
 }
 
 const SCE_O_APPEND: i32 = 0x0100;
@@ -528,6 +530,33 @@ fn clocks(n: &Numbers) -> [u64; 10] {
     c
 }
 
+/// Seconds since the start, up to four and in order, at which a whole frame is
+/// written to a file, for a fault only the Vita shows. No such file: never.
+const DUMP_FILE: &[u8] = b"ux0:data/kzodg_dump/when.txt\0";
+const DUMPS: [&[u8]; 4] = [
+    b"ux0:data/kzodg_dump/frame0.bin\0", b"ux0:data/kzodg_dump/frame1.bin\0",
+    b"ux0:data/kzodg_dump/frame2.bin\0", b"ux0:data/kzodg_dump/frame3.bin\0",
+];
+
+unsafe fn dump_times() -> [u32; 4] {
+    let mut times = [0u32; 4];
+    let fd = sys::sceIoOpen(DUMP_FILE.as_ptr(), sys::SCE_O_RDONLY, 0);
+    if fd < 0 {
+        return times;
+    }
+    let mut bytes = [0u8; 64];
+    let read = sys::sceIoRead(fd, bytes.as_mut_ptr().cast(), 64).max(0) as usize;
+    sys::sceIoClose(fd);
+    let mut k = 0;
+    for part in bytes[..read.min(64)].split(|b| !b.is_ascii_digit()).filter(|part| !part.is_empty()) {
+        if k < 4 {
+            times[k] = part.iter().fold(0u32, |sum, b| sum.wrapping_mul(10).wrapping_add((b - b'0') as u32));
+            k += 1;
+        }
+    }
+    times
+}
+
 /// Every few seconds a line of numbers, written to the card by this thread
 /// alone: nobody who draws or follows lists waits for the card. The first
 /// lines come every 5 seconds, later ones every 30.
@@ -537,8 +566,15 @@ unsafe extern "C" fn report_thread(_args: u32, _argp: *mut c_void) -> i32 {
     let mut lines = 0u32;
     let mut last_us = 0u64;
     let mut clocks_before = [0u64; 10];
+    let times = dump_times();
+    let mut dumped = 0;
     loop {
-        sys::sceKernelDelayThread(if lines < 40 { 5_000_000 } else { 30_000_000 });
+        sys::sceKernelDelayThread(if lines < 40 || (dumped < 4 && times[dumped] != 0) { 5_000_000 } else { 30_000_000 });
+        if dumped < 4 && times[dumped] != 0 && OPEN.load(Ordering::Acquire) && sys::now_us() as u64 / 1_000_000 >= times[dumped] as u64 {
+            append(format_args!("t={} dump {}", sys::now_us() / 1000, dumped));
+            kz_live_dump(DUMPS[dumped].as_ptr());
+            dumped += 1;
+        }
         if OPEN.load(Ordering::Acquire) {
             let mut n = Numbers::default();
             kz_live_numbers(&mut n);
@@ -563,10 +599,10 @@ unsafe extern "C" fn report_thread(_args: u32, _argp: *mut c_void) -> i32 {
                     PAUSES.load(Ordering::Relaxed)
                 ));
                 append(format_args!(
-                    "  why no_vertices={} no_texture={} no_corners={} | kept={} sources={} lost={} full={} | saves={} restores={} unsaved={} | gathered={} forgot={} tex={:08x} size={:04x} format={:06x} bytes={} | passes={} texels={} mains={} deep={} us_gpu={} behind={} | plan={} scanned={} looked={} known={} near={}",
+                    "  why no_vertices={} no_texture={} no_corners={} | kept={} sources={} lost={} full={} | saves={} restores={} unsaved={} | gathered={} forgot={} tex={:08x} size={:04x} format={:06x} bytes={} | passes={} texels={} mains={} deep={} us_gpu={} behind={} | plan={} scanned={} looked={} known={} near={} rewritten={}",
                     n.no_vertices, n.no_texture, n.no_corners, n.kept, n.sources, n.lost, n.full, n.saves, n.restores, n.unsaved,
                     n.gathered, n.forgot, n.tex[0], n.tex[1], n.tex[2], n.tex[3], n.passes, n.texels, n.mains, n.deep, n.us_gpu, n.behind,
-                    n.us_plan, n.scanned, n.looked, n.known, n.near
+                    n.us_plan, n.scanned, n.looked, n.known, n.near, n.rewritten
                 ));
                 let c = clocks(&n);
                 let ms = |i: usize| c[i].saturating_sub(clocks_before[i]) / 1000;

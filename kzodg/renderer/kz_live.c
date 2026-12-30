@@ -3,6 +3,7 @@
 #include "kz_cull.h"
 #include "kz_list.h"
 #include "kz_render.h"
+#include <psp2/io/fcntl.h>
 #include <psp2/kernel/processmgr.h>
 #include <psp2/kernel/threadmgr.h>
 
@@ -152,6 +153,7 @@ void kz_live_flip(uint32_t address) {
     for (uint32_t i = 0; i < S.queued; ++i) S.queue[i].l.paused = 0;
     walk();
     if (!S.walked) return; /* the same picture once more */
+    kz_keep_over(S.keep, S.m.ram, KZ_RAM_BASE); S.n.rewritten = S.keep->rewritten;
     Flat *f = &S.lists[S.walking];
     f->count = S.flat.words; f->target = address & 0x1fffffu; f->number = ++S.number; f->bad = S.list_bad; f->us = S.us_walk; f->at = now();
     ++S.n.frames;
@@ -223,6 +225,74 @@ static int culling(SceSize bytes, void *data) {
         sceKernelSignalSema(S.looked, 1);
     }
 }
+/* ---- one frame to a file, asked for by the tests ---- */
+enum { PAGE = 4096, PAGES = 64 * 1024 * 1024 / PAGE };
+static struct { char path[48]; uint32_t wanted, marks[PAGES / 32u]; } D;
+void kz_live_dump(const char *path) {
+    if (__atomic_load_n(&D.wanted, __ATOMIC_ACQUIRE)) return;
+    uint32_t n = 0;
+    while (path[n] && n + 1u < sizeof D.path) { D.path[n] = path[n]; ++n; }
+    D.path[n] = 0;
+    __atomic_store_n(&D.wanted, 1u, __ATOMIC_RELEASE);
+}
+static void mark(uint32_t a, uint32_t bytes) {
+    a &= 0x0fffffffu;
+    if (a < KZ_RAM_BASE || !bytes || a - KZ_RAM_BASE >= S.m.ram_bytes) return;
+    a -= KZ_RAM_BASE;
+    if (bytes > S.m.ram_bytes - a) bytes = S.m.ram_bytes - a;
+    for (uint32_t p = a / PAGE; p <= (a + bytes - 1u) / PAGE && p < PAGES; ++p) D.marks[p >> 5] |= 1u << (p & 31u);
+}
+/* The memory first, which the game goes on using; dump_check.c reads it. */
+static void dump(const Flat *f, const Slot *s) {
+    static uint32_t r[256];
+    static const uint8_t bits[16] = { 16, 16, 16, 32, 4, 8, 16, 32, 4, 8, 8, 8, 8, 8, 8, 8 };
+    uint32_t vaddr = 0, iaddr = 0, pages = 0;
+    memset(D.marks, 0, sizeof D.marks); memset(r, 0, sizeof r);
+    for (uint32_t i = 0; i < f->count; ++i) {
+        const uint32_t op = f->words[i] >> 24, v = f->words[i] & 0xffffffu;
+        r[op] = v;
+        if (op == 0x01u) vaddr = (r[0x10] & 0x0f0000u) << 8 | v;
+        else if (op == 0x02u) iaddr = (r[0x10] & 0x0f0000u) << 8 | v;
+        else if (op == 0xc4u) mark((r[KZ_CLUT_HIGH] & 0x0f0000u) << 8 | (r[KZ_CLUT_LOW] & 0xfffff0u), 1024u);
+        else if (op == 0xeau) mark((r[0xb3] & 0x0f0000u) << 8 | (r[0xb2] & 0xfffff0u), ((r[0xeb] >> 10 & 511u) + (r[0xee] >> 10 & 1023u) + 1u) * (r[0xb3] & 2047u) * 4u);
+        else if (op >= 0x04u && op <= 0x06u) {
+            const uint32_t n = op == 0x04u ? v & 0xffffu : (v & 255u) * (v >> 8 & 255u), it = r[0x12] >> 11 & 3u, size = kzodg_cpu_vtype_size(r[0x12], NULL);
+            uint32_t most = n ? n - 1u : 0u, left = 0;
+            if (it && n) {
+                const uint8_t *const at = kz_there(&s->out, S.m.ram, S.m.ram_bytes, KZ_RAM_BASE, iaddr, &left);
+                mark(iaddr, n * it); most = 0;
+                for (uint32_t k = 0; at && k < n && (k + 1u) * it <= left; ++k) { const uint32_t x = it == 1u ? at[k] : ((const uint16_t *)(const void *)at)[k]; if (x > most) most = x; }
+                iaddr += n * it;
+                mark(vaddr, (most + 1u) * size);
+            } else { mark(vaddr, n * size); vaddr += n * size; }
+            if (r[0x1e] & 1u) for (uint32_t k = 0; k <= (r[0xc2] >> 16 & 7u); ++k)
+                mark((r[0xa8u + k] & 0x0f0000u) << 8 | (r[0xa0u + k] & 0xfffff0u), ((r[0xa8u + k] & 2047u) << (r[0xb8u + k] >> 8 & 15u)) * bits[r[0xc3] & 15u] / 8u);
+        }
+    }
+    for (uint32_t p = 0; p < PAGES; ++p) pages += D.marks[p >> 5] >> (p & 31u) & 1u;
+    const SceUID fd = sceIoOpen(D.path, SCE_O_WRONLY | SCE_O_CREAT | SCE_O_TRUNC, 0777);
+    if (fd < 0) return;
+    const uint32_t head[16] = { 0x31445a4bu, S.m.ram_bytes, f->count, f->target, s->stats.groups, s->stats.pool_words, s->stats.indices, s->stats.corner_bytes,
+        KEPT, pages, KZ_RAM_BASE, sizeof(KzGroup), PAGE, sizeof D.marks, f->number, KZ_VRAM };
+    sceIoWrite(fd, head, sizeof head);
+    sceIoWrite(fd, D.marks, sizeof D.marks);
+    for (uint32_t p = 0; p < PAGES; ) {
+        uint32_t q = p;
+        while (q < PAGES && q - p < 64u && (D.marks[q >> 5] >> (q & 31u) & 1u)) ++q;
+        if (q == p) { ++p; continue; }
+        sceIoWrite(fd, S.m.ram + p * PAGE, (q - p) * PAGE);
+        p = q;
+    }
+    sceIoWrite(fd, f->words, f->count * 4u);
+    sceIoWrite(fd, s->groups, s->stats.groups * sizeof(KzGroup));
+    sceIoWrite(fd, s->pool, s->stats.pool_words * 4u);
+    sceIoWrite(fd, s->index, s->stats.indices * 2u);
+    sceIoWrite(fd, s->corner, s->stats.corner_bytes);
+    sceIoWrite(fd, s->kept, KEPT);
+    sceIoWrite(fd, S.m.vram, KZ_VRAM);
+    sceIoClose(fd);
+}
+
 static int grouping(SceSize bytes, void *data) {
     (void)bytes; (void)data;
     for (;;) {
@@ -257,6 +327,7 @@ static int grouping(SceSize bytes, void *data) {
         if (s->stats.overflow) ++S.n.overflowed;
         else if (!drawn) ++S.n.no_picture;
         if (s->ours) vram_read(s);
+        if (__atomic_load_n(&D.wanted, __ATOMIC_ACQUIRE) && s->ours) { dump(f, s); __atomic_store_n(&D.wanted, 0u, __ATOMIC_RELEASE); }
         S.n.words = f->count; S.n.groups = s->stats.groups; S.n.indices = s->stats.indices; S.n.pool = s->stats.pool_words; S.n.corners = s->stats.corner_bytes;
         S.n.us_walk = f->us; S.n.us_group = now() - a;
         const uint32_t old = __atomic_exchange_n(&S.slot_box, S.grouping_slot | FRESH, __ATOMIC_ACQ_REL);

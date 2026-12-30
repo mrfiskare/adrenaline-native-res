@@ -616,7 +616,12 @@ static inline void kz_group(const uint32_t *list, uint32_t words, const uint8_t 
         } else for (uint32_t k = 0; k < tris; ++k, to += 3) { to[0] = KZ_AT(0u); to[1] = KZ_AT(k + 1u); to[2] = KZ_AT(k + 2u); }
 #undef KZ_INDEX
 #undef KZ_AT
-        if (kind == KZ_TRIANGLES) g->mesh = ((g->mesh ^ start) * 0x9e3779b1u + (cnt << 3 | type)) * 0x85ebca6bu + (it ? iaddr : 0u);
+        if (kind == KZ_TRIANGLES) {
+            uint32_t which = it ? iaddr : 0u;
+            /* Indices in a copy: the next frame has others at that place. */
+            if (it && iaddr >= KZ_OWN_BASE) { const uint32_t bytes = cnt * it; which = bytes; for (uint32_t k = 0; k < bytes; ++k) which = (which ^ ip[k]) * 0x01000193u; }
+            g->mesh = ((g->mesh ^ start) * 0x9e3779b1u + (cnt << 3 | type)) * 0x85ebca6bu + which;
+        }
         indices += tris * 3u;
         g->count += tris * 3u;
         stats->tris += tris;

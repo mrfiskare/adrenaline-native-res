@@ -10,16 +10,23 @@
 
 #include "kz_group.h"
 
-enum { KZ_MOVES = 384, KZ_SEEN = 16384 /* 2048 times 8 */, KZ_LIST_DATA = 256 * 1024, KZ_WORKED_OUT = 64 * 1024, KZ_UNLOOKED = 1024 };
+enum { KZ_MOVES = 384, KZ_SEEN = 16384 /* 2048 times 8 */, KZ_LIST_DATA = 256 * 1024, KZ_WORKED_OUT = 64 * 1024, KZ_UNLOOKED = 1024, KZ_CHECKED = 768, KZ_RESTLESS = 200 };
 
 typedef struct { uint32_t start, end, source; uint8_t steady; } KzMoved; /* source 0: not known */
 
 typedef struct {
     KzMoved moved[KZ_MOVES]; uint32_t moves, low, high; /* this frame's copies, oldest first, and where all of them lie */
     struct { uint32_t what, sample; } seen[KZ_SEEN]; uint32_t turn;
+    /* Runs left in their place whose memory is looked at again when the frame is over, one of
+     * eight each frame. A game that waits for the GE may use the same memory for several draws
+     * of a frame: each time they are met they read as before, and still they don't stay. Such
+     * a run is copied the next KZ_RESTLESS times. */
+    struct { uint32_t a, bytes, at, sample; } checked[KZ_CHECKED]; uint32_t checks, looks, frames, rewritten;
+    uint8_t restless[KZ_SEEN];
     uint32_t data_start, data_end;  /* what the frame's list jumps over */
     uint8_t *room; uint32_t bytes, used; /* the copies of this frame */
     uint32_t from, end, to;         /* the last copy: guest addresses, and its place */
+    int waited;                     /* the list has stalled since, or another began: the game may have written there */
     const uint8_t *vram; int (*vram_ready)(uint32_t address); /* video memory as it was, and whether a KiB of it is there (asks for it if not) */
     uint32_t copied, full, lost, sources; /* since the frame began: bytes, runs without room, reads of nothing, runs drawn from a copy's source */
     uint32_t plain_end, unlooked;   /* where the last run that stays in its place ended, and how much went by since one was looked at */
@@ -31,6 +38,7 @@ static inline void kz_keep_frame(KzKeep *k, uint8_t *room, uint32_t bytes) {
     k->room = room; k->bytes = bytes; k->used = 0;
     k->from = k->end = k->to = k->plain_end = 0;
     k->copied = k->full = k->lost = k->sources = 0;
+    k->checks = k->looks = 0; ++k->frames;
 }
 static inline uint32_t kz_keep_place(uint32_t a) { return a >= 0x04000000u && a < 0x04800000u ? 0x04000000u | (a & 0x1fffffu) : a; }
 
@@ -65,25 +73,49 @@ static inline const uint8_t *kz_keep_view(KzKeep *k, const uint8_t *ram, uint32_
     return NULL;
 }
 
-/* Whether a place read the same the last time it was asked about; notes what it reads now. */
-static inline int kz_keep_same(KzKeep *k, uint32_t a, const uint8_t *p, uint32_t bytes, uint32_t looks) {
+static inline uint32_t kz_keep_sample(const uint8_t *p, uint32_t bytes, uint32_t looks) {
     uint32_t sample = bytes;
-    const uint32_t what = a ^ bytes * 0x85ebca6bu; /* one draw may take more of the same vertices than another */
     const uint8_t *const q = p + (-(uintptr_t)p & 3u);
     const uint32_t lead = (uint32_t)(q - p), words = bytes > lead ? (bytes - lead) / 4u : 0u;
     if (words) for (uint32_t i = 0; i < looks; ++i) sample = (sample ^ *(const uint32_t *)(const void *)(q + (words - 1u) * i / (looks - 1u) * 4u)) * 0x01000193u;
+    return sample;
+}
+/* Whether a place read the same the last time it was asked about; notes what it reads now. */
+static inline int kz_keep_same(KzKeep *k, uint32_t a, const uint8_t *p, uint32_t bytes, uint32_t looks) {
+    const uint32_t sample = kz_keep_sample(p, bytes, looks);
+    const uint32_t what = a ^ bytes * 0x85ebca6bu; /* one draw may take more of the same vertices than another */
     /* Eight places to choose from: draws that share one would push each other out in every frame. */
     const uint32_t mixed = (what ^ what >> 15) * 0x9e3779b1u, set = (((mixed ^ mixed >> 13) * 0xc2b2ae35u) >> 21) * 8u;
     uint32_t at = set;
     while (at < set + 8u && k->seen[at].what != what) ++at;
-    const int same = at < set + 8u && k->seen[at].sample == sample;
+    int same = at < set + 8u && k->seen[at].sample == sample;
     if (at == set + 8u) {
         for (at = set; at < set + 8u && k->seen[at].what; ) ++at;
         if (at == set + 8u) at = set + (k->turn++ & 7u);
-        k->seen[at].what = what;
+        k->seen[at].what = what; k->restless[at] = 0;
     }
     k->seen[at].sample = sample;
+    if (k->restless[at]) { --k->restless[at]; same = 0; }
+    if (same && looks == 3u && ((k->looks++ ^ k->frames) & 7u) == 0u && k->checks < KZ_CHECKED) {
+        k->checked[k->checks].a = a; k->checked[k->checks].bytes = bytes; k->checked[k->checks].at = at; k->checked[k->checks++].sample = sample;
+    }
     return same;
+}
+/* Is the last copy still what stands there? A game that waits for the GE writes the next
+ * draw's vertices where the last one's were. */
+static inline void kz_keep_again(KzKeep *k, const uint8_t *ram, uint32_t ram_base) {
+    k->waited = 0;
+    if (!k->end || k->from < ram_base) return;
+    const uint32_t bytes = k->end - k->from, looks = bytes >= 256u ? 16u : 8u;
+    if (kz_keep_sample(ram + (k->from - ram_base), bytes, looks) != kz_keep_sample(k->room + k->to, bytes, looks)) { k->end = 0; ++k->rewritten; }
+}
+/* The frame is whole: does what was left in its place still stand there? */
+static inline void kz_keep_over(KzKeep *k, const uint8_t *ram, uint32_t ram_base) {
+    for (uint32_t i = 0; i < k->checks; ++i) {
+        if (kz_keep_sample(ram + (k->checked[i].a - ram_base), k->checked[i].bytes, 3u) == k->checked[i].sample) continue;
+        k->restless[k->checked[i].at] = KZ_RESTLESS; ++k->rewritten;
+    }
+    k->checks = 0;
 }
 
 /* The GE copies a rectangle: `r` are its registers. */
@@ -153,6 +185,7 @@ static inline uint32_t kz_keep_run(KzKeep *k, uint32_t a, uint32_t bytes, int wo
     uint32_t len = bytes;
     const KzMoved *m;
     if (!bytes) return a;
+    if (k->waited) { kz_keep_again(k, ram, ram_base); k->plain_end = 0; }
     if (k->end && place >= k->from && place + bytes <= k->end) return KZ_OWN_BASE + k->to + (place - k->from);
     const uint8_t *p = kz_keep_view(k, ram, ram_base, ram_bytes, place, &len, &m);
     if (p && len == bytes) {

@@ -543,6 +543,39 @@ static void keeps(void) {
         if (frame) assert(keep.sources == MODELS - 1u); /* all but the one that changes stay where they are */
         taken = keep.copied; sources = keep.sources;
     }
+    /* The same memory for three walls of one frame, each written once the one before is drawn, and the same in
+     * every frame. After a few frames all three are taken while they are there. */
+    uint32_t right = 0;
+    for (uint32_t frame = 0; frame < 40u; ++frame) {
+        uint32_t *const at = (uint32_t *)(void *)(ram + 0x200000u), n = 0;
+        uint32_t *q = (uint32_t *)(void *)ram;
+        KzList list;
+        kz_keep_frame(&keep, room, ROOM); kz_flat_start(&f, flat, 60000); kz_list_start(&list, 0x08000000u, 0x08000004u);
+        q[n++] = 0x9c000000u; q[n++] = 0x9d040200u; q[n++] = 0x50000001u; q[n++] = 0x120001fcu; /* 8888, float normals and positions */
+        for (uint32_t wall = 0; wall < 3u; ++wall) {
+            const uint32_t verts = 3u + 3u * wall;
+            for (uint32_t v = 0; v < verts * 7u; ++v) { const float x = (float)(100u * wall + v + 1u); memcpy(at + v, &x, 4); }
+            q[n++] = 0x10080000u; q[n++] = 0x01200000u; q[n++] = 0x04030000u | verts;
+            if (wall == 2u) { q[n++] = 0x0f000000u; q[n++] = 0x0c000000u; }
+            list.stall = 0x08000000u + n * 4u;
+            assert(kz_walk(&list, &f, ram, 0x08000000u, BYTES, 1000u) == (wall == 2u ? KZ_FINISHED : KZ_STALLED));
+        }
+        kz_keep_over(&keep, ram, 0x08000000u);
+        KzOut o = out; KzStats st;
+        o.kept = room; o.kept_bytes = ROOM;
+        kz_group(flat, f.words, ram, BYTES, 0x08000000u, 0, 0, &w, &o, &st);
+        uint32_t good = 0, corners = 0;
+        for (uint32_t i = 0; i < st.groups; ++i) for (uint32_t k = 0; k < groups[i].count; ++k, ++corners) {
+            uint32_t left; float x;
+            const uint32_t wall = corners < 3u ? 0u : corners < 9u ? 1u : 2u, v = corners - (wall == 0u ? 0u : wall == 1u ? 3u : 9u);
+            const uint8_t *const p = kz_there(&o, ram, BYTES, 0x08000000u, groups[i].base, &left);
+            memcpy(&x, p + (uint32_t)indices[groups[i].first + k] * groups[i].step + 16u, 4);
+            good += x == (float)(100u * wall + v * 7u + 5u);
+        }
+        assert(corners == 18u);
+        right = good == 18u ? right + 1u : 0u;
+    }
+    assert(right >= 20u && keep.rewritten);
     /* A list in video memory that nothing brought there: asked for, and left out. */
     uint32_t *l = (uint32_t *)(void *)ram;
     l[0] = 0x10040000u; l[1] = 0x0a100000u; l[2] = 0x0f000000u; l[3] = 0x0c000000u;
