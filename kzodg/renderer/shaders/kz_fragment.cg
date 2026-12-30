@@ -51,7 +51,7 @@ half4 main(
 	half4 t = tex2D<half4>(palette, float2(dot(tex2Dproj<float4>(tex, uv.xyw).rgb, look.rgb) + look.w, 0.5f));
 #elif FUNC
 	// Exactly so: the compiler then has the GPU fetch the texel before the program
-	// starts. With <half4>, or a float3, the program waits for it (a third slower).
+	// starts. With <half4>, or a float3, the program asks for it itself and waits.
 	half4 t = tex2Dproj(tex, uv.xyw);
 #endif
 	half4 c;
