@@ -501,6 +501,13 @@ static inline void kz_eye(const float (*view)[4], float *eye) {
     if (long2 > 0.0f) { const float o = 1.0f / sqrtf(long2); for (int k = 0; k < 3; ++k) eye[k] *= o; } else { eye[0] = eye[1] = 0.0f; eye[2] = 1.0f; }
 }
 
+/* The program for lights that only have directions: 3 where none shines or has a power, a
+ * far shorter one, else 1. */
+static inline uint8_t kz_plain_light(const float (*l)[4]) {
+    for (uint32_t i = 0; i < 4u; ++i) if (l[16][i] > 0.0f || l[17][i] > 0.0f) return 1u;
+    return 3u;
+}
+
 /* m: the pool's matrices: world 12, view 12, projection 16, texture 12. */
 static inline void kz_vertex(const uint32_t *r, const uint32_t *m, const KzPixel *p, KzVertex *v) {
     static const float weigh[4] = { 0.0f, 1.0f / 128.0f, 1.0f / 32768.0f, 1.0f };
@@ -656,7 +663,7 @@ static inline void kz_vertex(const uint32_t *r, const uint32_t *m, const KzPixel
     if (v->keep_light && by[0] == v->lit_by[0] && by[1] == v->lit_by[1]) {
         v->same_light = !memcmp(l, world, sizeof world);
         if (!v->same_light) memcpy(l, world, sizeof world);
-        v->lights = v->light_vectors == 37u ? 2u : 1u;
+        v->lights = v->light_vectors == 37u ? 2u : kz_plain_light(l);
         return;
     }
     memcpy(v->lit_by, by, sizeof by);
@@ -668,7 +675,6 @@ static inline void kz_vertex(const uint32_t *r, const uint32_t *m, const KzPixel
         kinds[i] = r[0x18 + i] & 1u ? r[0x5f + i] : ~0u;
         if (kinds[i] != ~0u && (kinds[i] >> 8 & 3u)) far = 1;
     }
-    v->lights = far ? 2u : 1u;
     v->light_vectors = far ? 37u : 26u;
     kz_rgb(l[3], r[0x54]); l[3][3] = kz_f24(r[0x5b]);
     kz_rgb(l[4], r[0x5c]); l[4][3] = (float)(r[0x5d] & 255u) * (1.0f / 255.0f);
@@ -719,6 +725,7 @@ static inline void kz_vertex(const uint32_t *r, const uint32_t *m, const KzPixel
             }
         }
     }
+    v->lights = far ? 2u : kz_plain_light(l);
 }
 
 /* What a corner's place on the screen is in the model's own coordinates: `m`'s inverse in the

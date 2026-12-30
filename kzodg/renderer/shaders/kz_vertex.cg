@@ -9,7 +9,8 @@
 // doubled, fog as a factor and what is added after it.
 //
 // Variants, #defined before this is included:
-// LIGHTS 0 none, 1 directional, 2 any
+// LIGHTS 0 none, 1 directional, 2 any, 3 directional without any shine or power: most
+//        lit vertices are these, and the program is far shorter (9 of 10 corners in God of War)
 // BONES  1 (or none), 4, 8
 // NARROW 1: a color of 16 bits, 0: of 32 bits or none
 // TEXGEN 1: the texture matrix, or a direction of light for shade mapping
@@ -80,7 +81,7 @@ uniform float4 uLight[37] : BUFFER[2];
 #define uFrom uLight[8]
 #define uView uLight[9].xyz
 #define uNormalTurn uLight[9].w
-// LIGHTS 1, a light a channel.
+// LIGHTS 1 and 3, a light a channel.
 #define uToX uLight[10]
 #define uToY uLight[11]
 #define uToZ uLight[12]
@@ -129,8 +130,13 @@ void main(
 	// x, y and what they are divided by (w): only in this order does the GPU fetch the
 	// texel before the pixel program starts. z: the distance, for kz_fragment.cg's LOD.
 	out float4 vTexcoord : TEXCOORD0,
+#ifdef KZ_HALF_OUT
+	out half4 vColor : TEXCOORD1,
+	out half4 vAdd : TEXCOORD4
+#else
 	out float4 vColor : TEXCOORD1,
 	out float4 vAdd : TEXCOORD4 // w: the fog factor
+#endif
 #if CLIP
 	, out float vClip0 : CLP0
 	, out float vClip1 : CLP1
@@ -198,10 +204,16 @@ void main(
 	n = squared > 0.0f ? n * (rsqrt(squared) * uNormalTurn) : float3(0.0f, 0.0f, 1.0f);
 	float4 ambient = lerp(uMaterialAmbient, color, uFrom.x);
 	float3 diffuse = lerp(uMaterialDiffuse, color.xyz, uFrom.y);
-	float3 specular = lerp(uMaterialSpecular, color.xyz, uFrom.z);
 	float3 sum = uEmissive + uAmbient.xyz * ambient.xyz;
-	float3 shine = float3(0.0f, 0.0f, 0.0f), lighted = float3(0.0f, 0.0f, 0.0f);
-#if LIGHTS == 1
+	float3 lighted = float3(0.0f, 0.0f, 0.0f);
+#if LIGHTS != 3
+	float3 specular = lerp(uMaterialSpecular, color.xyz, uFrom.z), shine = float3(0.0f, 0.0f, 0.0f);
+#endif
+#if LIGHTS == 3
+	float4 amount = saturate(n.x * uToX + n.y * uToY + n.z * uToZ);
+	lighted = amount.x * uDiffuse(0) + amount.y * uDiffuse(1) + amount.z * uDiffuse(2) + amount.w * uDiffuse(3);
+	sum += lighted * diffuse;
+#elif LIGHTS == 1
 	float4 faces = n.x * uToX + n.y * uToY + n.z * uToZ;
 	float4 amount = saturate(faces);
 	if (dot(uPowered, float4(1.0f, 1.0f, 1.0f, 1.0f)) > 0.5f) {
@@ -235,10 +247,12 @@ void main(
 		shine += (faces >= 0.0f ? fall * s * uShiny[i] : 0.0f) * uSpecular(i);
 	}
 #endif
+#if LIGHTS != 3
 	sum += lighted * diffuse;
 	shine *= specular;
 	separate = saturate(shine) * (uFrom.w * uLight[7].w);
 	sum += shine * (1.0f - uFrom.w);
+#endif
 	color = float4(saturate(sum), uAmbient.w * ambient.w);
 #endif
 	vColor = float4(color.xyz * uColorTwice, color.w * uAlphaTimes) + uColorPlus;

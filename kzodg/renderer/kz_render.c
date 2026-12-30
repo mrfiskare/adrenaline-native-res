@@ -29,7 +29,7 @@ typedef struct { uint32_t key[MEMO_WORDS]; uint32_t scene, change, transfer; Sce
 
 static struct {
     SceGxmShaderPatcher *patcher;
-    SceGxmShaderPatcherId vid[72], fid[KZ_PROGRAMS];
+    SceGxmShaderPatcherId vid[96], fid[KZ_PROGRAMS];
     Fragment fragments[FRAGMENTS];
     Vertex vertices[VERTICES];
     unsigned nvertices;
@@ -404,7 +404,7 @@ static SceGxmFragmentProgram *fragment(const KzPixel *p, int *uniforms, int *rc)
 }
 
 static const Vertex *vertex(uint32_t vtype, uint32_t step, const KzVertex *kv, int *rc) {
-    const uint32_t vt = vtype & 0x81c7ffu, variant = kv->lights * 12u + (kv->bones == 1u ? 0u : kv->bones == 4u ? 4u : 8u) + kv->narrow * 2u + kv->texgen + kv->clip * 36u;
+    const uint32_t vt = vtype & 0x81c7ffu, variant = kv->lights * 12u + (kv->bones == 1u ? 0u : kv->bones == 4u ? 4u : 8u) + kv->narrow * 2u + kv->texgen + kv->clip * 48u;
     for (unsigned i = 0; i < R.nvertices; ++i)
         if (R.vertices[i].vtype == vt && R.vertices[i].step == step && R.vertices[i].variant == variant) return &R.vertices[i];
     if (R.nvertices == VERTICES) { *rc = -21; return NULL; }
@@ -456,7 +456,7 @@ void kz_render_close(void) {
     for (unsigned i = 0; i < R.nvertices; ++i) sceGxmShaderPatcherReleaseVertexProgram(R.patcher, R.vertices[i].vp);
     for (unsigned i = 0; i < FRAGMENTS; ++i) if (R.fragments[i].key) sceGxmShaderPatcherReleaseFragmentProgram(R.patcher, R.fragments[i].fp);
     for (unsigned i = 0; i < KZ_PROGRAMS; ++i) if (R.fid[i]) sceGxmShaderPatcherUnregisterProgram(R.patcher, R.fid[i]);
-    for (unsigned i = 0; i < 72u; ++i) if (R.vid[i]) sceGxmShaderPatcherUnregisterProgram(R.patcher, R.vid[i]);
+    for (unsigned i = 0; i < 96u; ++i) if (R.vid[i]) sceGxmShaderPatcherUnregisterProgram(R.patcher, R.vid[i]);
     free(R.stage);
     memset(&R, 0, sizeof R);
 }
