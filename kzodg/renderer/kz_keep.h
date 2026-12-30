@@ -32,8 +32,9 @@ typedef struct {
     int waited;                     /* the list has stalled since, or another began: the game may have written there */
     const uint8_t *vram; int (*vram_ready)(uint32_t address); /* video memory as it was, and whether a KiB of it is there (asks for it if not) */
     uint32_t copied, full, lost, sources; /* since the frame began: bytes, runs without room, reads of nothing, runs drawn from a copy's source */
-    uint32_t why[6];                /* of `copied`, by reason: in the list's own memory, worked out though it read as before, worked out and other, new or not as before,
-                                     * out of a copy whose source is, in video memory and nobody knows from where */
+    uint32_t why[10];               /* of `copied`, by reason: in the list's own memory, worked out though it read as before, worked out and other, new or not as before,
+                                     * out of a copy whose source is, in video memory and nobody knows from where. Then the frame's copies of the GE's: all,
+                                     * those whose source was never seen, those whose source was another, and one of those sources */
     uint32_t sampled;               /* what kz_keep_look() saw last */
     uint32_t plain_free;            /* up to where a run after `plain_end` needs no other question */
     uint32_t plain_end, unlooked;   /* where the last run that stays in its place ended, and how much went by since one was looked at */
@@ -163,12 +164,18 @@ static inline void kz_keep_transfer(KzKeep *k, const uint32_t *r, uint32_t word,
     const int whole = rows == 1u || (from_pitch == row && to_pitch == row);
     const uint32_t size = whole ? row * rows : to_pitch * (rows - 1u) + row, end = to + size;
     KzMoved n = { to, end, 0, 0, 0, 0 };
+    ++k->why[6];
     k->end = k->plain_end = k->near_end = 0; /* what was copied for a draw may be something else now */
     if (whole) {
         uint32_t len = size;
         const KzMoved *m;
         const uint8_t *p = from >= ram_base ? kz_keep_view(k, ram, ram_base, ram_bytes, from, &len, &m) : NULL;
-        if (p && len == size && !m && (from >= end || from + size <= to)) { n.source = from; n.steady = kz_keep_look(k, from, p, size, 8u) == KZ_SAME; n.sample = k->sampled; }
+        if (p && len == size && !m && (from >= end || from + size <= to)) {
+            const int met = kz_keep_look(k, from, p, size, 8u);
+            n.source = from; n.steady = met == KZ_SAME; n.sample = k->sampled;
+            k->why[7] += met == KZ_NEW; k->why[8] += met == KZ_CHANGED;
+            if (met != KZ_SAME) k->why[9] = from;
+        }
     }
     uint32_t kept = k->moves;
     if (to < k->high && end > k->low) { /* else it covers none of them: most follow one another */

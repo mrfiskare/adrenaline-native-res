@@ -92,7 +92,7 @@ struct Numbers {
     looked: u32,
     known: u32,
     near: u32,
-    why: [u32; 6],
+    why: [u32; 10],
 }
 
 extern "C" {
