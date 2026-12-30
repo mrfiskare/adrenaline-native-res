@@ -20,7 +20,7 @@
 
 enum { KZ_WORLD = 1, KZ_VIEW = 2, KZ_PROJ = 4, KZ_TGEN = 8, KZ_BONE = 16, KZ_STATE = 32,
     KZ_PIXEL = 64, KZ_TEXTURE = 128, KZ_VERTEX = 256 /* KZ_STATE's parts, by who reads them */ };
-enum { KZ_TRIANGLES = 0, KZ_SPRITES, KZ_OTHER };
+enum { KZ_TRIANGLES = 0, KZ_SPRITES, KZ_LINES /* and points */, KZ_OWN /* triangles whose vertices had to be made */ };
 enum {
     KZ_POOL_STATE = 0xf4, /* registers up to 0xf3 are kept with a group */
     KZ_MAX_CHANGED = 48,
@@ -34,7 +34,7 @@ typedef struct {
 
 typedef struct {
     uint32_t first, count;  /* indices */
-    uint32_t base;          /* guest address of the vertex stream; sprites: place in KzOut.corner */
+    uint32_t base;          /* guest address of the vertex stream; all but KZ_TRIANGLES: place in KzOut.corner */
     uint32_t vtype;
     uint16_t size, step;    /* bytes of a vertex, and of the stream's stride */
     uint16_t kind, bones;   /* KZ_TRIANGLES...; bones the format has weights for */
@@ -66,7 +66,7 @@ typedef struct {
     KzGroup *groups; uint32_t group_cap;
     uint16_t *index;  uint32_t index_cap;
     uint32_t *pool;   uint32_t pool_cap;
-    uint8_t *corner;  uint32_t corner_cap; /* the sprites' vertices, four each */
+    uint8_t *corner;  uint32_t corner_cap; /* the vertices of sprites, lines and KZ_OWN */
 } KzOut;
 
 typedef struct {
@@ -104,10 +104,10 @@ static inline uint32_t kz_part(uint32_t op) {
     uint32_t part = 0;
     if ((op >= 0x17u && op <= 0x1bu) || (op >= 0x1du && op <= 0x24u && op != 0x20u) || op == 0x27u || op == 0x28u || op == 0x50u
         || (op >= 0x5eu && op <= 0x62u) || op == 0x91u || op == 0x94u || op == 0x97u || op == 0x9au || op == 0x9bu || op == 0xc0u
-        || (op >= 0xc8u && op <= 0xcau) || op == 0xd0u || (op >= 0xd2u && op <= 0xd5u) || (op >= 0xdbu && op <= 0xe1u) || (op >= 0xe6u && op <= 0xe9u)) part |= KZ_PIXEL;
+        || (op >= 0xc8u && op <= 0xcau) || op == 0xd0u || (op >= 0xd2u && op <= 0xd5u) || (op >= 0xd8u && op <= 0xe1u) || op == 0xc1u || (op >= 0xe6u && op <= 0xe9u)) part |= KZ_PIXEL;
     if ((op >= 0xa0u && op <= 0xafu) || (op >= 0xb8u && op <= 0xbfu) || (op >= 0xc2u && op <= 0xc8u) || op == KZ_CLUT_LOW || op == KZ_CLUT_HIGH) part |= KZ_TEXTURE;
-    if ((op >= 0x17u && op <= 0x1bu) || op == 0x1eu || op == 0x1fu || (op >= 0x42u && op <= 0x4du) || op == 0x51u || (op >= 0x53u && op <= 0x9au)
-        || op == 0xc0u || op == 0xc9u || (op >= 0xcdu && op <= 0xcfu) || op == 0xd3u) part |= KZ_VERTEX;
+    if ((op >= 0x17u && op <= 0x1cu) || op == 0x1eu || op == 0x1fu || (op >= 0x42u && op <= 0x4du) || op == 0x51u || (op >= 0x53u && op <= 0x9au)
+        || op == 0xc0u || op == 0xc1u || (op >= 0xd4u && op <= 0xd7u) || op == 0xc9u || (op >= 0xcdu && op <= 0xcfu) || op == 0xd3u) part |= KZ_VERTEX;
     if (op == 0x12u) part = KZ_PIXEL | KZ_TEXTURE | KZ_VERTEX;
     return part;
 }
@@ -160,6 +160,53 @@ static inline void kz_sprite(const KzFormat *f, uint32_t vt, uint32_t size, cons
     memcpy(to + (turned ? 1u : 2u) * size + f->texcoord, a + f->texcoord, t);
 }
 
+/* The format of a vertex mixed from the `morph` ones a game gave: floats, a color of 32 bits. */
+static inline uint32_t kz_mixed_type(uint32_t vt) {
+    uint32_t to = vt & ~(7u << 18);
+    if (vt & 3u) to |= 3u;
+    if (vt >> 2 & 7u) to |= 7u << 2;
+    if (vt >> 5 & 3u) to |= 3u << 5;
+    if (vt >> 7 & 3u) to |= 3u << 7;
+    if (vt >> 9 & 3u) to |= 3u << 9;
+    return to;
+}
+/* weights: registers 0x2c.., one for each of the vertices that lie behind one another. */
+static inline void kz_mix(uint32_t vt, uint32_t size, const uint32_t *weights, const uint8_t *from, uint8_t *to) {
+    const uint32_t n = (vt >> 18 & 7u) + 1u, to_vt = kz_mixed_type(vt), through = vt >> 23 & 1u, ct = vt >> 2 & 7u, bones = vt >> 9 & 3u ? (vt >> 14 & 7u) + 1u : 0u;
+    static const float weigh[5] = { 0.0f, 1.0f / 128.0f, 1.0f / 32768.0f, 0.0f, 1.0f };
+    KzFormat f, g;
+    kz_format(vt, &f); kz_format(to_vt, &g);
+    float weight[8], uv[2] = { 0 }, normal[3] = { 0 }, place[3] = { 0 }, bone[8] = { 0 }, color[4] = { 0 };
+    for (uint32_t m = 0; m < n; ++m) { const uint32_t u = weights[m] << 8; memcpy(&weight[m], &u, 4); }
+    size /= n;
+    for (uint32_t m = 0; m < n; ++m, from += size) {
+        const float w = weight[m];
+        for (uint32_t k = 0; k < bones; ++k) { const uint8_t *p = from + k * f.unit[0]; bone[k] += w * (f.unit[0] == 1u ? (float)*p / 128.0f : f.unit[0] == 2u ? (float)(p[0] | p[1] << 8) / 32768.0f : kz_number(p, 4u)); }
+        if (f.texcoord != 0xffffu) for (uint32_t k = 0; k < 2u; ++k) {
+            const uint8_t *p = from + f.texcoord + k * f.unit[1];
+            const float v = f.unit[1] == 1u ? (float)*p : f.unit[1] == 2u ? (float)(p[0] | p[1] << 8) : kz_number(p, 4u);
+            uv[k] += w * v * (through ? 1.0f : weigh[f.unit[1]]);
+        }
+        if (f.normal != 0xffffu) for (uint32_t k = 0; k < 3u; ++k) normal[k] += w * kz_number(from + f.normal + k * f.unit[2], f.unit[2]) * weigh[f.unit[2]];
+        if (f.position != 0xffffu) for (uint32_t k = 0; k < 3u; ++k) place[k] += w * kz_number(from + f.position + k * f.unit[3], f.unit[3]) * (through ? 1.0f : weigh[f.unit[3]]);
+        if (ct) {
+            const uint8_t *p = from + f.color;
+            const uint32_t c = p[0] | (uint32_t)p[1] << 8;
+            float v[4];
+            if (ct == 7u) for (uint32_t k = 0; k < 4u; ++k) v[k] = p[k];
+            else if (ct == 6u) for (uint32_t k = 0; k < 4u; ++k) v[k] = (float)((c >> 4u * k & 15u) * 17u);
+            else if (ct == 5u) { for (uint32_t k = 0; k < 3u; ++k) v[k] = (float)(c >> 5u * k & 31u) * (255.0f / 31.0f); v[3] = c >> 15 ? 255.0f : 0.0f; }
+            else { v[0] = (float)(c & 31u) * (255.0f / 31.0f); v[1] = (float)(c >> 5 & 63u) * (255.0f / 63.0f); v[2] = (float)(c >> 11) * (255.0f / 31.0f); v[3] = 255.0f; }
+            for (uint32_t k = 0; k < 4u; ++k) color[k] += w * v[k];
+        }
+    }
+    if (bones) memcpy(to, bone, bones * 4u);
+    if (g.texcoord != 0xffffu) memcpy(to + g.texcoord, uv, 8);
+    if (g.normal != 0xffffu) memcpy(to + g.normal, normal, 12);
+    if (g.position != 0xffffu) memcpy(to + g.position, place, 12);
+    if (ct) for (uint32_t k = 0; k < 4u; ++k) to[g.color + k] = (uint8_t)(color[k] <= 0.0f ? 0.0f : color[k] >= 255.0f ? 255.0f : color[k] + 0.5f);
+}
+
 static inline void kz_group(const uint32_t *list, uint32_t words, const uint8_t *mem, uint32_t mem_len,
                              uint32_t ram_base, uint32_t target, int small_step,
                              KzWork *work, const KzOut *out, KzStats *stats) {
@@ -206,6 +253,13 @@ static inline void kz_group(const uint32_t *list, uint32_t words, const uint8_t 
                 barrier = 1;
                 continue;
             }
+            case 0x05u: case 0x06u: { /* curved surfaces: not drawn yet */
+                uint32_t it = 0;
+                const uint32_t n = (val & 255u) * (val >> 8 & 255u), size = kzodg_cpu_vtype_size(st->regs[0x12], &it);
+                if (it == 0u) st->vaddr += n * size; else st->iaddr += n * (it == 1u ? 1u : 2u);
+                if (in_target) stats->other++; else barrier = 1;
+                continue;
+            }
             case 0xf0u: case 0xf1u: continue;
             case 0xc4u:
                 for (uint32_t k = 0; k < 2u; ++k) if (st->regs[KZ_CLUT_LOW + k] != st->regs[0xb0u + k]) {
@@ -230,15 +284,13 @@ static inline void kz_group(const uint32_t *list, uint32_t words, const uint8_t 
 
         const uint32_t type = (val >> 16) & 7u, cnt = val & 0xffffu, vt = st->regs[0x12];
         uint32_t it = 0;
-        const uint32_t size = kzodg_cpu_vtype_size(vt, &it), vaddr = st->vaddr, iaddr = st->iaddr;
-        if (it == 0u) st->vaddr += cnt * size;
+        const uint32_t given = kzodg_cpu_vtype_size(vt, &it), vaddr = st->vaddr, iaddr = st->iaddr;
+        if (it == 0u) st->vaddr += cnt * given;
         else st->iaddr += cnt * (it == 1u ? 1u : 2u);
         if (!in_target) { barrier = 1; continue; }
         stats->prims++;
-        if (!size || !cnt) continue;
-
-        const uint32_t kind = type >= 3u && type <= 5u ? KZ_TRIANGLES : type == 6u ? KZ_SPRITES : KZ_OTHER;
-        const uint32_t step = small_step && kind != KZ_SPRITES ? kz_gcd(size, 16u) : size, times = size / step;
+        if (!given || !cnt) continue;
+        if (type == 7u) { stats->other++; continue; }
 
         /* The game's indices and the highest of them. */
         const uint8_t *ip = NULL;
@@ -251,6 +303,35 @@ static inline void kz_group(const uint32_t *list, uint32_t words, const uint8_t 
             if (it == 1u) { for (uint32_t k = 0; k < cnt; ++k) if (ip[k] > most) most = ip[k]; }
             else { const uint16_t *p = (const uint16_t *)(const void *)ip; for (uint32_t k = 0; k < cnt; ++k) if (p[k] > most) most = p[k]; }
         }
+
+        /* Most triangles are drawn from where the game has them. Mixed vertices are not there,
+         * nor are those of flat triangles, which take their last corner's color. */
+        const uint32_t mixed = vt >> 18 & 7u, own_vt = mixed ? kz_mixed_type(vt) : vt, size = mixed ? kzodg_cpu_vtype_size(own_vt, NULL) : given;
+        const uint8_t *vertices = NULL;
+        uint32_t flat = 0;
+        if (type >= 3u && type <= 5u && !(st->regs[0x50] & 1u) && ((vt >> 2 & 7u) || ((vt >> 5 & 3u) && (st->regs[0x17] & 1u) && !(vt >> 23 & 1u)))) flat = 1;
+        if (mixed || flat || type < 3u || type == 6u) {
+            const uint32_t off = vaddr - ram_base;
+            if (vaddr < ram_base || off > mem_len || (most + 1u) * given > mem_len - off) { stats->bad_index++; continue; }
+            vertices = mem + off;
+        }
+#define KZ_INDEX(k) (it == 0u ? (k) : it == 1u ? (uint32_t)ip[k] : (uint32_t)((const uint16_t *)(const void *)ip)[k])
+        KzFormat f = { 0 };
+        if (vertices) kz_format(own_vt, &f);
+        const uint32_t hue = (vt >> 2 & 7u) == 7u ? 4u : 2u;
+        if (flat && !mixed && f.color != 0xffffu) { /* one color all over is no different */
+            const uint8_t *const c = vertices + f.color;
+            uint32_t k = 1;
+            while (k < cnt && !memcmp(c + KZ_INDEX(k) * size, c + KZ_INDEX(0u) * size, hue)) ++k;
+            flat = k < cnt;
+        }
+        const uint32_t kind = type == 6u ? KZ_SPRITES : type < 3u ? KZ_LINES : mixed || flat ? KZ_OWN : KZ_TRIANGLES;
+        const uint32_t step = small_step && kind == KZ_TRIANGLES ? kz_gcd(size, 16u) : size, times = size / step;
+        const uint32_t tris = type == 3u ? cnt / 3u : type == 4u || type == 5u ? (cnt > 2u ? cnt - 2u : 0u) : type == 6u ? cnt / 2u * 2u
+            : type == 0u ? cnt * 2u : type == 1u ? cnt / 2u * 2u : (cnt - 1u) * 2u;
+        const uint32_t made = kind == KZ_TRIANGLES ? 0u : kind != KZ_OWN ? tris * 2u : flat ? tris * 3u : most + 1u; /* vertices */
+        if (!tris) continue;
+        if (made > 65535u) { stats->overflow = 1; continue; }
 
         /* Does it go on with the open group? */
         uint32_t why_state = 0, why_matrix = 0, why_vertex = 0, start = 0, part = 0;
@@ -272,9 +353,9 @@ static inline void kz_group(const uint32_t *list, uint32_t words, const uint8_t 
                 if ((matrix_dirty & KZ_TGEN) && memcmp(st->tgen, work->held.tgen, sizeof st->tgen)) why_matrix |= KZ_TGEN;
                 if ((matrix_dirty & KZ_BONE) && bones && memcmp(st->bone, work->held.bone, bones * 48u)) why_matrix |= KZ_BONE;
             }
-            if (kind == KZ_SPRITES) {
+            if (kind != KZ_TRIANGLES) {
                 start = (corner - g->base) / size;
-                why_vertex = kind != last_kind || size != g->size || cnt * 2u > 65535u - start;
+                why_vertex = kind != last_kind || size != g->size || start > 65535u || made > 65535u - start;
             } else {
                 const uint32_t gap = vaddr - g->base;
                 start = gap / step;
@@ -290,14 +371,14 @@ static inline void kz_group(const uint32_t *list, uint32_t words, const uint8_t 
                 stats->split_barrier += barrier;
                 stats->vertex_only += why_vertex && !why_state && !why_matrix && !barrier;
             }
-            if (kind == KZ_SPRITES) corner = kzodg_cpu_align(corner, 16u);
+            if (kind != KZ_TRIANGLES) corner = kzodg_cpu_align(corner, 16u);
             if (most * times > 65535u) { stats->overflow = 1; continue; }
             if (stats->groups >= out->group_cap || pool + KZ_POOL_STATE + 52u + 96u > out->pool_cap) { stats->overflow = 1; break; }
             KzGroup *n = &out->groups[stats->groups++];
             const int first = g == NULL;
             const uint32_t bones = (vt >> 9) & 3u ? ((vt >> 14) & 7u) + 1u : 0u;
             n->first = indices; n->count = 0; n->at = i;
-            n->base = kind == KZ_SPRITES ? corner : vaddr; n->vtype = vt;
+            n->base = kind != KZ_TRIANGLES ? corner : vaddr; n->vtype = own_vt;
             n->size = (uint16_t)size; n->step = (uint16_t)step;
             n->kind = (uint16_t)kind; n->bones = (uint16_t)bones;
             n->changed = (uint16_t)(first ? 0xffffu : why_matrix | (why_state ? KZ_STATE : 0u) | part);
@@ -306,6 +387,7 @@ static inline void kz_group(const uint32_t *list, uint32_t words, const uint8_t 
                 memcpy(out->pool + pool, st->regs, KZ_POOL_STATE * 4u);
                 if (first || many_changed) memcpy(work->held_regs, st->regs, KZ_POOL_STATE * 4u);
                 else for (uint32_t k = 0; k < n_changed; ++k) work->held_regs[work->changed[k]] = st->regs[work->changed[k]];
+                out->pool[pool + 0x12u] = own_vt;
                 pool += KZ_POOL_STATE;
                 stats->state_sets++;
             } else n->state = g->state;
@@ -338,14 +420,50 @@ static inline void kz_group(const uint32_t *list, uint32_t words, const uint8_t 
         }
 
         /* Its corners. */
-        const uint32_t tris = type == 3u ? cnt / 3u : type == 4u || type == 5u ? (cnt > 2u ? cnt - 2u : 0u) : type == 6u ? cnt / 2u * 2u : 0u;
         if (kind == KZ_SPRITES) stats->sprites += cnt / 2u;
-        if (kind == KZ_OTHER) { stats->other++; continue; }
         if (indices + tris * 3u > out->index_cap) { stats->overflow = 1; break; }
         uint16_t *to = out->index + indices;
         const uint16_t *ip16 = (const uint16_t *)(const void *)ip;
 #define KZ_AT(k) (uint16_t)(start + times * (it == 0u ? (k) : it == 1u ? ip[k] : ip16[k]))
-        if (it == 0u && type == 4u) { /* nearly all there is: no multiplication for each corner */
+        if (kind != KZ_TRIANGLES) {
+            if (corner + made * size > out->corner_cap) { stats->overflow = 1; break; }
+            uint8_t mix[3][96];
+            const uint8_t *from[3];
+#define KZ_FROM(n, k) do { const uint8_t *q = vertices + KZ_INDEX(k) * given; if (mixed) { kz_mix(vt, given, st->regs + 0x2c, q, mix[n]); q = mix[n]; } from[n] = q; } while (0)
+            uint8_t *v = out->corner + corner;
+            if (kind == KZ_OWN && !flat) {
+                for (uint32_t k = 0; k < made; ++k) kz_mix(vt, given, st->regs + 0x2c, vertices + k * given, v + k * size);
+                for (uint32_t k = 0; k < tris; ++k, to += 3) {
+                    const uint32_t odd = type == 4u && (k & 1u), first = type == 3u ? 3u * k : type == 4u ? k : 0u, second = type == 5u ? k + 1u : first + 1u;
+                    to[0] = (uint16_t)(start + KZ_INDEX(first)); to[1] = (uint16_t)(start + KZ_INDEX(second + odd)); to[2] = (uint16_t)(start + KZ_INDEX(second + 1u - odd));
+                }
+            } else if (kind == KZ_OWN) {
+                const int turn = f.normal != 0xffffu && (st->regs[0x17] & 1u) && !(st->regs[0xc0] & 3u);
+                for (uint32_t k = 0; k < tris; ++k, to += 3, start += 3u) {
+                    const uint32_t first = type == 3u ? 3u * k : type == 4u ? k : 0u, second = type == 5u ? k + 1u : first + 1u;
+                    KZ_FROM(0, first); KZ_FROM(1, second); KZ_FROM(2, second + 1u);
+                    for (uint32_t c = 0; c < 3u; ++c, v += size) {
+                        memcpy(v, from[c], size);
+                        if (f.color != 0xffffu) memcpy(v + f.color, from[2] + f.color, mixed ? 4u : hue);
+                        if (turn) memcpy(v + f.normal, from[2] + f.normal, 3u * f.unit[2]);
+                    }
+                    const uint32_t odd = type == 4u && (k & 1u);
+                    to[0] = (uint16_t)start; to[1] = (uint16_t)(start + 1u + odd); to[2] = (uint16_t)(start + 2u - odd);
+                }
+            } else for (uint32_t k = 0; k < tris / 2u; ++k, to += 6, start += 4u, v += 4u * size) {
+                const uint32_t first = type == 0u || type == 2u ? k : 2u * k, second = type == 0u ? k : first + 1u;
+                KZ_FROM(0, first); KZ_FROM(1, second);
+                if (kind == KZ_SPRITES) kz_sprite(&f, own_vt, size, from[0], from[1], v);
+                else {
+                    for (uint32_t c = 0; c < 4u; ++c) memcpy(v + c * size, from[c >> 1], size);
+                    if (!(st->regs[0x50] & 1u) && f.color != 0xffffu) for (uint32_t c = 0; c < 2u; ++c) memcpy(v + c * size + f.color, from[1] + f.color, mixed ? 4u : hue);
+                }
+                to[0] = (uint16_t)start; to[1] = (uint16_t)(start + 1u); to[2] = (uint16_t)(start + 2u);
+                to[3] = to[2]; to[4] = to[1]; to[5] = (uint16_t)(start + 3u);
+            }
+#undef KZ_FROM
+            corner += made * size;
+        } else if (it == 0u && type == 4u) { /* nearly all there is: no multiplication for each corner */
             uint32_t a = start, b = start + times, c = b + times;
             for (uint32_t k = 0; k < tris; ++k, to += 3) {
                 to[0] = (uint16_t)a;
@@ -357,22 +475,8 @@ static inline void kz_group(const uint32_t *list, uint32_t words, const uint8_t 
             for (uint32_t k = 0; k < tris * 3u; ++k) *to++ = KZ_AT(k);
         } else if (type == 4u) {
             for (uint32_t k = 0; k < tris; ++k, to += 3) { to[0] = KZ_AT(k); to[1] = KZ_AT(k + 1u + (k & 1u)); to[2] = KZ_AT(k + 2u - (k & 1u)); }
-        } else if (type == 5u) {
-            for (uint32_t k = 0; k < tris; ++k, to += 3) { to[0] = KZ_AT(0u); to[1] = KZ_AT(k + 1u); to[2] = KZ_AT(k + 2u); }
-        } else {
-            KzFormat f;
-            kz_format(vt, &f);
-            const uint32_t off = vaddr - ram_base;
-            if (vaddr < ram_base || off > mem_len || (most + 1u) * size > mem_len - off) { stats->bad_index++; continue; }
-            if (corner + cnt * 2u * size > out->corner_cap) { stats->overflow = 1; break; }
-            for (uint32_t k = 0; k + 1u < cnt; k += 2u, to += 6, start += 4u, corner += 4u * size) {
-                const uint8_t *a = mem + off + size * (it == 0u ? k : it == 1u ? ip[k] : ip16[k]);
-                const uint8_t *b = mem + off + size * (it == 0u ? k + 1u : it == 1u ? ip[k + 1u] : ip16[k + 1u]);
-                kz_sprite(&f, vt, size, a, b, out->corner + corner);
-                to[0] = (uint16_t)start; to[1] = (uint16_t)(start + 1u); to[2] = (uint16_t)(start + 2u);
-                to[3] = to[2]; to[4] = to[1]; to[5] = (uint16_t)(start + 3u);
-            }
-        }
+        } else for (uint32_t k = 0; k < tris; ++k, to += 3) { to[0] = KZ_AT(0u); to[1] = KZ_AT(k + 1u); to[2] = KZ_AT(k + 2u); }
+#undef KZ_INDEX
 #undef KZ_AT
         indices += tris * 3u;
         g->count += tris * 3u;

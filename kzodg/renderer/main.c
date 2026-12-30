@@ -12,7 +12,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 
-enum { SLOTS = 3, GROUPS = 8192, INDICES = 384 * 1024, POOL = 512 * 1024, CORNERS = 512 * 1024, UNIFORMS = 1536 * 1024, TRANSFERS = 2048,
+enum { SLOTS = 3, GROUPS = 8192, INDICES = 384 * 1024, POOL = 512 * 1024, CORNERS = 1536 * 1024, UNIFORMS = 1536 * 1024, TRANSFERS = 2048,
        TEXELS = 12 * 1024 * 1024, NOTE_V = 8, NOTE_F = 9, PATIENCE = 5000000, REPS = 32 };
 
 typedef struct { uint32_t magic, memory, rows, words, writes, blobs, address, display; } Header;
@@ -114,7 +114,7 @@ static int open_all(void) {
             SCE_GXM_OUTPUT_REGISTER_SIZE_32BIT, KZ_W, KZ_H, KZ_PITCH, S.color[i].ptr)) != 0) return rc;
     }
     if ((rc = sceGxmDepthStencilSurfaceInit(&S.ds, SCE_GXM_DEPTH_STENCIL_FORMAT_S8D24, SCE_GXM_DEPTH_STENCIL_SURFACE_TILED, KZ_PITCH, S.depth.ptr, NULL)) != 0) return rc;
-    sceGxmDepthStencilSurfaceSetBackgroundDepth(&S.ds, 0.5f); /* the PSP's depth 0 */
+    sceGxmDepthStencilSurfaceSetBackgroundDepth(&S.ds, 0.0f); /* the PSP's depth 0 */
     SceGxmRenderTargetParams rt;
     memset(&rt, 0, sizeof rt);
     rt.width = KZ_W; rt.height = KZ_H; rt.scenesPerFrame = 1; rt.driverMemBlock = -1; rt.multisampleMode = SCE_GXM_MULTISAMPLE_NONE;

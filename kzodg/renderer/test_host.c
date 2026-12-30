@@ -91,7 +91,7 @@ static void places(void) { /* model to screen, against the GE's steps one by one
         for (int i = 0; i < 4; ++i) g[i] = v.draw[i][0] * at[0] + v.draw[i][1] * at[1] + v.draw[i][2] * at[2] + v.draw[i][3];
         if (fabsf(c[3]) < 0.05f) continue;
         const float x = 240 * c[0] / c[3] + 2048 - 1808, y = -136 * c[1] / c[3] + 2048 - 1912, z = -32767 * c[2] / c[3] + 32767;
-        const float gx = 240 + 240 * g[0] / g[3], gy = 136 - 136 * g[1] / g[3], gz = (g[2] / g[3] + 1) * 65535;
+        const float gx = 240 + 240 * g[0] / g[3], gy = 136 - 136 * g[1] / g[3], gz = (v.depth[0] + v.depth[1] * g[2] / g[3]) * 65535;
         const float near = 0.02f + 0.0002f * (fabsf(x) + fabsf(y));
         if (fabsf(x - gx) > near || fabsf(y - gy) > near || fabsf(z - gz) > 1.0f + 0.001f * fabsf(z)) { printf("%f %f %f, %f %f %f\n", x, y, z, gx, gy, gz); assert(0); }
         const float fog = (e[2] + 5) * 0.125f, gf = v.draw[4][0] * at[0] + v.draw[4][1] * at[1] + v.draw[4][2] * at[2] + v.draw[4][3];
@@ -114,7 +114,8 @@ static void sprites(void) {
         for (uint32_t i = 0; i < 16u; ++i) { a[i] = (uint8_t)rnd(); b[i] = (uint8_t)rnd(); }
         kz_sprite(&f, VT, 16u, a, b, four);
         uint32_t vt, size;
-        if (!kz_sprites_3d((const float (*)[4])m, VT, 16u, four, 1u, made, sizeof made, &vt, &size)) continue;
+        int screen;
+        if (!kz_corners(KZ_SPRITES, (const float (*)[4])m, VT, 16u, four, 1u, made, sizeof made, &vt, &size, &screen) || screen) continue;
         kz_format(vt, &n);
         assert(size == 20u && vt == ((uint32_t)VT | 3u << 7));
         float pa[3], pb[3];
@@ -178,7 +179,7 @@ static void parts(void) {
         if (turn & 1u) r[0x12] |= 0x800000u; else r[0x12] &= 0x7fffffu;
         if (turn & 2u) r[0xd3] &= ~1u;
         if (turn & 4u) r[0x17] |= 1u;
-        for (uint32_t kind = 0; kind < 2u; ++kind) for (uint32_t c = 0; c < 256u; ++c) {
+        for (uint32_t kind = 0; kind < 4u; ++kind) for (uint32_t c = 0; c < 256u; ++c) {
             if (c == 0x12u) continue;
             const uint32_t was = r[c], part = kz_part(c) | (c == 0xb8u && turn & 1u ? KZ_VERTEX : 0u);
             memset(&v, 0, sizeof v); memset(&w, 0, sizeof w);
@@ -199,7 +200,7 @@ static void parts(void) {
 }
 
 static void recording(const char *path) {
-    static const char *const miss[KZ_MISS_COUNT] = { "shade_map", "dst_alpha", "fix_color", "blend_op", "scissor", "mask", "logic", "color_test", "flat", "morph", "sprite_3d", "stencil_step", "blend_mix", "lod" };
+    static const char *const miss[KZ_MISS_COUNT] = { "shade_map", "dst_alpha", "fix_color", "blend_op", "scissor", "mask", "logic", "color_test", "flat", "morph", "sprite_3d", "stencil_step", "blend_mix", "lod", "own_picture" };
     FILE *f = fopen(path, "rb");
     uint32_t h[8];
     assert(f && fread(h, 4, 8, f) == 8 && (h[0] == 0x46504547u || h[0] == 0x314d5a4bu));
@@ -213,13 +214,13 @@ static void recording(const char *path) {
     uint64_t moved = 0;
     for (uint32_t i = 0; i < s.transfers; ++i) moved += (uint64_t)transfers[i].row * transfers[i].rows;
     printf("  transfers=%u bytes=%llu\n", s.transfers, (unsigned long long)moved);
-    uint32_t count[KZ_MISS_COUNT] = { 0 }, fragment[168] = { 0 }, vertex[1024] = { 0 }, nothing = 0;
+    uint32_t count[KZ_MISS_COUNT] = { 0 }, fragment[KZ_PROGRAMS] = { 0 }, vertex[1024] = { 0 }, nothing = 0;
     for (uint32_t i = 0; i < s.groups; ++i) {
         KzPixel p; KzVertex v;
         const uint32_t *r = pool + groups[i].state;
         kz_pixel(r, groups[i].kind, &p); kz_vertex(r, pool + groups[i].matrices, &p, &v);
         if (p.nothing) { ++nothing; continue; }
-        assert(kz_program_index(&p) < 168u);
+        assert(kz_program_index(&p) < KZ_PROGRAMS);
         ++fragment[kz_program_index(&p)];
         ++vertex[v.lights * 64u + v.bones * 4u + v.narrow * 2u + v.texgen];
         for (uint32_t k = 0; k < KZ_MISS_COUNT; ++k) count[k] += (p.missing | (p.textured ? kz_texture_missing(r) : 0u)) >> k & 1u;
@@ -228,7 +229,7 @@ static void recording(const char *path) {
     printf("  nothing=%u missing:", nothing);
     for (uint32_t k = 0; k < KZ_MISS_COUNT; ++k) if (count[k]) printf(" %s=%u", miss[k], count[k]);
     printf("\n  fragment (func*2-1+tcc, fog, test, fix):");
-    for (uint32_t k = 0; k < 168u; ++k) if (fragment[k]) printf(" %s%u%u%u%u=%u", k < 88u ? "" : "lod ", (k < 88u ? k : k - 80u) >> 3, k >> 2 & 1u, k >> 1 & 1u, k & 1u, fragment[k]);
+    for (uint32_t k = 0; k < KZ_PROGRAMS; ++k) if (fragment[k]) printf(" %s%u%u%u%u=%u", k < 88u ? "" : k < 168u ? "lod " : "key ", (k < 88u ? k : k - 80u) >> 3, k >> 2 & 1u, k >> 1 & 1u, k & 1u, fragment[k]);
     printf("\n  vertex (lights bones narrow texgen):");
     for (uint32_t k = 0; k < 1024u; ++k) if (vertex[k]) printf(" %u%u%u%u=%u", k / 64u, k / 4u % 16u, k >> 1 & 1u, k & 1u, vertex[k]);
     printf("\n");

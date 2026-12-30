@@ -6,8 +6,9 @@ coverage_run.py VITA3K KZM_DIR RUN_DIR [--workers N] [--batch N] [--only FILE] [
 
 Each worker's emulator has folders of its own; a finished frame is in
 RUN_DIR/results.jsonl and is not drawn again. Our picture is brought to the
-PSP's size, each 2x2 averaged. `area`: per cent of the 8x8 blocks that hold at
-least 8 pixels more than 24 levels off, the outer rows and columns left out."""
+PSP's size, each 2x2 averaged. `area`: per cent of the 8x8 blocks whose mean
+color is more than 12 levels off in a channel, the outer blocks left out: finer
+textures and edges, which are ours to draw sharper, hardly change a mean."""
 import argparse, concurrent.futures as cf, json, pathlib, re, shutil, struct, subprocess, sys, threading, time
 import numpy as np
 from PIL import Image
@@ -19,9 +20,9 @@ def judge(ours, kzm):
     with open(kzm, "rb") as f:
         f.seek(-480*272*4, 2); psp = np.frombuffer(f.read(), "u1").reshape(272, 480, 4)[..., :3].astype(int)
     small = (ours[..., :3].astype(int).reshape(272, 2, 480, 2, 3).sum(axis=(1, 3)) + 2)//4
-    off = np.abs(small - psp).max(axis=2) > 24
-    blocks = off[:, :].reshape(34, 8, 60, 8).sum(axis=(1, 3)) >= 8
-    return dict(area=round(100*float(blocks[1:-1, 1:-1].mean()), 2), far=int(off.sum()), black=bool(small.max() < 8), psp_black=bool(psp.max() < 8))
+    off = np.abs(small - psp).max(axis=2)
+    mean = np.abs((small - psp).reshape(34, 8, 60, 8, 3).mean(axis=(1, 3))).max(axis=2) > 12
+    return dict(area=round(100*float(mean[1:-1, 1:-1].mean()), 2), far=int((off > 24).sum()), black=bool(small.max() < 8), psp_black=bool(psp.max() < 8))
 
 def launch(names, a, slot):
     home = a.out/f"worker{slot}"; profile, run = home/"profile", home/"run"
@@ -70,6 +71,7 @@ if __name__ == "__main__":
     p.add_argument("vita3k", type=pathlib.Path); p.add_argument("kzm", type=pathlib.Path); p.add_argument("out", type=pathlib.Path)
     p.add_argument("--workers", type=int, default=4); p.add_argument("--batch", type=int, default=1); p.add_argument("--only", type=pathlib.Path)
     p.add_argument("--seconds", type=float, default=1e9, help="start nothing new after this time"); p.add_argument("--link", action="store_true")
+    p.add_argument("--again", action="store_true", help="judge the kept pictures again")
     a = p.parse_args(); a.vita3k = a.vita3k.resolve(); a.out = a.out.resolve(); (a.out/"pictures").mkdir(parents=True, exist_ok=True)
     journal = a.out/"results.jsonl"
     done = {json.loads(l)["name"] for l in journal.read_text().splitlines()} if journal.is_file() else set()
@@ -89,4 +91,9 @@ if __name__ == "__main__":
                 if len(batch) > 1: todo.extend([n] for n in lost)
     with cf.ThreadPoolExecutor(a.workers) as pool: list(pool.map(work, range(a.workers)))
     rows = [json.loads(l) for l in journal.read_text().splitlines()]
+    if a.again:
+        for r in rows:
+            q = a.out/"pictures"/f"{r['name']}.png"
+            if q.is_file(): r.update(judge(np.asarray(Image.open(q).convert("RGB")), a.kzm/f"{r['name']}.kzm"))
+        journal.write_text("".join(json.dumps(r) + "\n" for r in rows))
     print(len(rows), "drawn,", len(names) - sum(r["name"] in set(names) for r in rows), "to do,", sum(r.get("area", 100) < 1 for r in rows), "right (under 1% of the area off),", sum("fail" in r or "lost" in r for r in rows), "without a picture")
