@@ -577,6 +577,17 @@ static void passes(void) {
     assert(p.pass[3].canvas != p.pass[2].canvas && p.pass[4].canvas == p.pass[2].canvas && p.pass[4].x == 384u && p.pass[4].keeps);
     r[0x1e] = 1u; r[0xa0] = 0x162600u; r[0xa8] = 0x040200u; r[0xc3] = 3u;
     assert(kz_plan_canvas(&p, 5, r, &column) == &p.pass[4] && column == 384u && !kz_plan_main(&p, 5, r));
+    assert(!p.pass[2].early && !p.pass[4].early); /* it began with the main picture */
+    /* One that needs nothing of the main picture goes before it, unless the main picture used what was there first. */
+    n = pass_at(l, 0, 0x088000u, ~0u, 0); n = pass_at(l, n, 0x0cc000u, ~0u, 0); n = pass_at(l, n, 0x088000u, 0x0cc000u, 0x909u);
+    kz_plan(&p, &u, l, n, 0x088000u);
+    assert(p.passes == 3u && p.pass[1].early && p.pass[2].read[0].from == 1u);
+    n = pass_at(l, n, 0x0cc000u, ~0u, 0); n = pass_at(l, n, 0x088000u, 0x0cc000u, 0x808u);
+    kz_plan(&p, &u, l, n, 0x088000u);
+    assert(p.passes == 5u && p.pass[1].early && !p.pass[3].early && p.pass[4].read[0].from == 3u && p.pass[3].canvas == p.pass[1].canvas);
+    n = pass_at(l, 0, 0x100000u, ~0u, 0); n = pass_at(l, n, 0x088000u, ~0u, 0); n = pass_at(l, n, 0x162000u, 0x088000u, 0x909u);
+    n = pass_at(l, n, 0x162400u, 0x162000u, 0x808u); n = pass_at(l, n, 0x162600u, 0x162400u, 0x707u); n = pass_at(l, n, 0x088000u, 0x162600u, 0x606u);
+    kz_plan(&p, &u, l, n, 0x088000u);
     /* Something copied over it in between: the texture is that. */
     const uint32_t before = p.pass[5].begin - 1u;
     uint32_t m = before;

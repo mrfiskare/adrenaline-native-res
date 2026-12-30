@@ -19,7 +19,7 @@ use nativeres_core::syscalls::{HookReport, REPORT_ADDRESS, REPORT_MAGIC};
 use nativeres_core::psp_link::{VramRequestTable, VRAM_COPY_PHYSICAL, VRAM_REQUESTS_ADDRESS};
 use nativeres_core::vram_requests::{VramRange, VramRequests, VRAM_START};
 
-use crate::{arenas, basic_programs, frame_loop, gxm, options, platform, sys, targets, user_log, SingleThreaded};
+use crate::{arenas, basic_programs, display_hooks, frame_loop, gxm, options, platform, sys, targets, user_log, SingleThreaded};
 
 #[repr(C)]
 struct LiveMemory {
@@ -72,9 +72,15 @@ struct Numbers {
     gathered: u32,
     forgot: u32,
     tex: [u32; 4],
+    mains: u32,
+    deep: u32,
+    us_gpu: u32,
+    behind: u32,
     passes: u32,
     texels: u32,
     alive: u32,
+    group_thread: i32,
+    cull_thread: i32,
 }
 
 extern "C" {
@@ -442,6 +448,35 @@ unsafe fn append_link() {
     ));
 }
 
+static CAPTURE_THREAD: AtomicI32 = AtomicI32::new(-1);
+static REPORT_THREAD: AtomicI32 = AtomicI32::new(-1);
+static DRAW_THREAD: AtomicI32 = AtomicI32::new(-1);
+
+/// What our threads have run, then what each of the four cores has idled,
+/// in microseconds since the start: wall times include waiting for a core.
+/// capture, group, cull, draw, display, report | cores 0 to 3
+fn clocks(n: &Numbers) -> [u64; 10] {
+    let run = |thread: i32| if thread > 0 { crate::threads::run_us_of(thread) } else { 0 };
+    let mut c = [
+        run(CAPTURE_THREAD.load(Ordering::Relaxed)),
+        run(n.group_thread),
+        run(n.cull_thread),
+        run(DRAW_THREAD.load(Ordering::Relaxed)),
+        run(display_hooks::display_thread()),
+        run(REPORT_THREAD.load(Ordering::Relaxed)),
+        0, 0, 0, 0,
+    ];
+    // Safe: all zeroes is a valid SceKernelSystemInfo, and it is sized.
+    let mut info: sys::SceKernelSystemInfo = unsafe { core::mem::zeroed() };
+    info.size = core::mem::size_of::<sys::SceKernelSystemInfo>() as u32;
+    if unsafe { sys::sceKernelGetSystemInfo(&mut info) } >= 0 {
+        for (to, cpu) in c[6..].iter_mut().zip(&info.cpu_info) {
+            *to = cpu.idle_clock;
+        }
+    }
+    c
+}
+
 /// Every few seconds a line of numbers, written to the card by this thread
 /// alone: nobody who draws or follows lists waits for the card. The first
 /// lines come every 5 seconds, later ones every 30.
@@ -450,6 +485,7 @@ unsafe extern "C" fn report_thread(_args: u32, _argp: *mut c_void) -> i32 {
     let mut shown = 0;
     let mut lines = 0u32;
     let mut last_us = 0u64;
+    let mut clocks_before = [0u64; 10];
     loop {
         sys::sceKernelDelayThread(if lines < 40 { 5_000_000 } else { 30_000_000 });
         if OPEN.load(Ordering::Acquire) {
@@ -476,10 +512,17 @@ unsafe extern "C" fn report_thread(_args: u32, _argp: *mut c_void) -> i32 {
                     PAUSES.load(Ordering::Relaxed)
                 ));
                 append(format_args!(
-                    "  why no_vertices={} no_texture={} no_corners={} | kept={} sources={} lost={} full={} | saves={} restores={} unsaved={} | gathered={} forgot={} tex={:08x} size={:04x} format={:06x} bytes={} | passes={} texels={}",
+                    "  why no_vertices={} no_texture={} no_corners={} | kept={} sources={} lost={} full={} | saves={} restores={} unsaved={} | gathered={} forgot={} tex={:08x} size={:04x} format={:06x} bytes={} | passes={} texels={} mains={} deep={} us_gpu={} behind={}",
                     n.no_vertices, n.no_texture, n.no_corners, n.kept, n.sources, n.lost, n.full, n.saves, n.restores, n.unsaved,
-                    n.gathered, n.forgot, n.tex[0], n.tex[1], n.tex[2], n.tex[3], n.passes, n.texels
+                    n.gathered, n.forgot, n.tex[0], n.tex[1], n.tex[2], n.tex[3], n.passes, n.texels, n.mains, n.deep, n.us_gpu, n.behind
                 ));
+                let c = clocks(&n);
+                let ms = |i: usize| c[i].saturating_sub(clocks_before[i]) / 1000;
+                append(format_args!(
+                    "  cpu ms capture={} group={} cull={} draw={} display={} report={} | idle {} {} {} {}",
+                    ms(0), ms(1), ms(2), ms(3), ms(4), ms(5), ms(6), ms(7), ms(8), ms(9)
+                ));
+                clocks_before = c;
                 lines += 1;
             }
             before = n;
@@ -493,18 +536,19 @@ unsafe extern "C" fn report_thread(_args: u32, _argp: *mut c_void) -> i32 {
     }
 }
 
-fn start_thread(name: &'static [u8], entry: sys::ThreadEntry, priority: i32, stack: u32) -> bool {
+fn start_thread(name: &'static [u8], entry: sys::ThreadEntry, priority: i32, stack: u32, id: &AtomicI32) -> bool {
     // Safe: plain system calls with valid arguments.
     unsafe {
         let thread = sys::sceKernelCreateThread(name.as_ptr(), entry, priority, stack, 0, 0, null_mut());
         sys::note_thread(thread);
+        id.store(thread, Ordering::Relaxed);
         thread >= 0 && sys::sceKernelStartThread(thread, 0, null_mut()) >= 0
     }
 }
 
 pub(crate) fn start_capture() {
-    start_thread(b"KzodgCapture\0", capture_thread, CAPTURE_PRIORITY, 0x10000);
-    start_thread(b"KzodgReport\0", report_thread, 0xB0, 0x4000);
+    start_thread(b"KzodgCapture\0", capture_thread, CAPTURE_PRIORITY, 0x10000, &CAPTURE_THREAD);
+    start_thread(b"KzodgReport\0", report_thread, 0xB0, 0x4000, &REPORT_THREAD);
 }
 
 // ------------------------------------------------------------ the display's side
@@ -569,7 +613,7 @@ unsafe fn open_drawing() -> bool {
     }
     ASK.store(sys::sceKernelCreateSema(b"KzodgAsk\0".as_ptr(), 0, 0, 1, null_mut()), Ordering::Release);
     DONE.store(sys::sceKernelCreateSema(b"KzodgDone\0".as_ptr(), 0, 0, 1, null_mut()), Ordering::Release);
-    if ASK.load(Ordering::Relaxed) < 0 || DONE.load(Ordering::Relaxed) < 0 || !start_thread(b"KzodgDraw\0", draw_thread, DRAW_PRIORITY, 0x20000) {
+    if ASK.load(Ordering::Relaxed) < 0 || DONE.load(Ordering::Relaxed) < 0 || !start_thread(b"KzodgDraw\0", draw_thread, DRAW_PRIORITY, 0x20000, &DRAW_THREAD) {
         user_log::line(format_args!("ERROR: KZODG: no drawing thread"));
         return false;
     }

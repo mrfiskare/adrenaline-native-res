@@ -17,7 +17,7 @@ typedef struct {
     uint32_t target, stride, psm;
     KzRead read[KZ_READS]; uint32_t reads;
     uint16_t x;                 /* where its own column 0 lies in the canvas */
-    uint8_t main, wanted, canvas, keeps; /* keeps: the canvas holds something already */
+    uint8_t main, wanted, canvas, keeps, early; /* keeps: the canvas holds something already; early: drawn before the main picture */
 } KzPass;
 typedef struct {
     KzPass pass[KZ_PASSES]; uint32_t passes;
@@ -40,6 +40,52 @@ static inline int kz_plan_column(const KzPass *j, const KzRead *r) {
     const uint32_t wide = kz_pass_wide(j->psm), off = r->address - j->target;
     if (r->address < j->target || r->format != j->psm || r->width != j->stride || off >= j->stride * wide) return -1;
     return off / wide < KZ_CANVAS_W ? (int)(off / wide) : -1;
+}
+
+/* Do two passes draw into the same texture? */
+static inline int kz_plan_together(const KzPass *a, const KzPass *b) {
+    const uint32_t off = a->target < b->target ? b->target - a->target : a->target - b->target;
+    return a->psm == b->psm && a->stride == b->stride && off < a->stride * kz_pass_wide(a->psm);
+}
+/* Their canvases, in the order they are drawn in. */
+static inline void kz_plan_place(KzPlan *p, const KzUploads *u) {
+    uint8_t turn[KZ_PASSES], at[KZ_PASSES]; /* the pass that is drawn then, and when a pass is */
+    uint32_t n = 0;
+    for (uint32_t late = 0; late < 2u; ++late) for (uint32_t i = 0; i < p->passes; ++i) if ((p->pass[i].early ? 0u : 1u) == late) { at[i] = (uint8_t)n; turn[n++] = (uint8_t)i; }
+    struct { uint32_t base, stride, psm, last; int32_t until, drawn; /* read, and drawn on, for the last time */ } canvas[KZ_CANVASES];
+    for (uint32_t c = 0; c < KZ_CANVASES; ++c) { memset(&canvas[c], 0, sizeof canvas[c]); canvas[c].until = canvas[c].drawn = -1; canvas[c].base = ~0u; }
+    for (uint32_t t = 0; t < p->passes; ++t) {
+        const uint32_t i = turn[t];
+        KzPass *q = &p->pass[i];
+        if (q->main || !q->wanted) continue;
+        const uint32_t wide = kz_pass_wide(q->psm);
+        uint32_t use = KZ_CANVASES;
+        for (uint32_t c = 0; c < KZ_CANVASES; ++c) {
+            if (canvas[c].base == ~0u || canvas[c].stride != q->stride || canvas[c].psm != q->psm || q->target < canvas[c].base) continue;
+            const uint32_t off = (q->target - canvas[c].base) / wide;
+            if (off >= q->stride || off >= KZ_CANVAS_W || kz_plan_covered(u, q->target, 64u, p->pass[canvas[c].last].end, q->begin)) continue;
+            int reads = 0;
+            for (uint32_t k = 0; k < q->reads; ++k) reads |= q->read[k].from < KZ_PASSES && p->pass[q->read[k].from].canvas == c;
+            if (reads) continue;
+            /* The one that has this very target goes first: it may be drawn on. */
+            if (use == KZ_CANVASES || p->pass[canvas[c].last].target == q->target || at[canvas[c].last] > at[canvas[use].last]) { use = c; q->x = (uint16_t)off; q->keeps = 1; }
+        }
+        /* A free one, if there is any that nobody draws on again either. */
+        for (uint32_t any = 0; any < 2u && use == KZ_CANVASES; ++any)
+            for (uint32_t c = 0; c < KZ_CANVASES && use == KZ_CANVASES; ++c) if (canvas[c].until < (int32_t)t && (any || canvas[c].drawn < (int32_t)t)) use = c;
+        if (use == KZ_CANVASES) { ++p->more; q->wanted = 0; continue; }
+        if (!q->keeps) { canvas[use].base = q->target; canvas[use].stride = q->stride; canvas[use].psm = q->psm; canvas[use].until = canvas[use].drawn = -1; q->x = 0; }
+        canvas[use].last = i;
+        q->canvas = (uint8_t)use;
+        if (canvas[use].until < (int32_t)t) canvas[use].until = (int32_t)t;
+        for (uint32_t j = 0; j < p->passes; ++j) {
+            const KzPass *o = &p->pass[j];
+            const int32_t then = at[j];
+            if (!o->wanted || then <= (int32_t)t) continue;
+            if (!o->main && o->target == q->target && o->stride == q->stride && o->psm == q->psm && canvas[use].drawn < then) canvas[use].drawn = then;
+            for (uint32_t k = 0; k < o->reads; ++k) if (o->read[k].from == i && canvas[use].until < then) canvas[use].until = then;
+        }
+    }
 }
 
 static inline void kz_plan(KzPlan *p, KzUploads *u, const uint32_t *list, uint32_t words, uint32_t target) {
@@ -126,33 +172,32 @@ static inline void kz_plan(KzPlan *p, KzUploads *u, const uint32_t *list, uint32
             }
         }
     }
-    /* Their canvases, in the list's order. */
-    struct { uint32_t base, stride, psm, last; int32_t until; } canvas[KZ_CANVASES];
-    for (uint32_t c = 0; c < KZ_CANVASES; ++c) { memset(&canvas[c], 0, sizeof canvas[c]); canvas[c].until = -1; canvas[c].base = ~0u; }
+    /* Those that need nothing of the main picture are drawn before it: leaving that and going on
+     * costs the GPU its color, depth and stencil once out and once in. */
+    int any_early = 0;
     for (uint32_t i = 0; i < p->passes; ++i) {
         KzPass *q = &p->pass[i];
-        if (q->main || !q->wanted) continue;
-        const uint32_t wide = kz_pass_wide(q->psm);
-        uint32_t use = KZ_CANVASES;
-        for (uint32_t c = 0; c < KZ_CANVASES; ++c) {
-            if (canvas[c].base == ~0u || canvas[c].stride != q->stride || canvas[c].psm != q->psm || q->target < canvas[c].base) continue;
-            const uint32_t off = (q->target - canvas[c].base) / wide;
-            if (off >= q->stride || off >= KZ_CANVAS_W || kz_plan_covered(u, q->target, 64u, p->pass[canvas[c].last].end, q->begin)) continue;
-            int reads = 0;
-            for (uint32_t k = 0; k < q->reads; ++k) reads |= q->read[k].from < KZ_PASSES && p->pass[q->read[k].from].canvas == c;
-            if (reads) continue;
-            /* The one that has this very target goes first: it may be drawn on. */
-            if (use == KZ_CANVASES || p->pass[canvas[c].last].target == q->target || canvas[c].last > canvas[use].last) { use = c; q->x = (uint16_t)off; q->keeps = 1; }
+        int early = !q->main && q->wanted;
+        for (uint32_t k = 0; k < q->reads && early; ++k) early = q->read[k].from == KZ_FROM_NONE || (q->read[k].from < KZ_PASSES && p->pass[q->read[k].from].early);
+        for (uint32_t j = 0; j < i && early; ++j) {
+            const KzPass *o = &p->pass[j];
+            if (!o->wanted) continue;
+            if (!o->main && !o->early && kz_plan_together(o, q)) early = 0; /* it was drawn on */
+            for (uint32_t k = 0; k < o->reads && early && !o->early; ++k) early = o->read[k].from >= KZ_PASSES || !kz_plan_together(&p->pass[o->read[k].from], q); /* or read as it was */
         }
-        if (use == KZ_CANVASES) for (uint32_t c = 0; c < KZ_CANVASES && use == KZ_CANVASES; ++c) if (canvas[c].until < (int32_t)i) use = c;
-        if (use == KZ_CANVASES) { ++p->more; q->wanted = 0; continue; }
-        if (!q->keeps) { canvas[use].base = q->target; canvas[use].stride = q->stride; canvas[use].psm = q->psm; canvas[use].until = -1; q->x = 0; }
-        canvas[use].last = i;
-        q->canvas = (uint8_t)use;
-        if (canvas[use].until < (int32_t)i) canvas[use].until = (int32_t)i;
-        for (uint32_t j = i + 1u; j < p->passes; ++j) for (uint32_t k = 0; k < p->pass[j].reads; ++k)
-            if (p->pass[j].wanted && p->pass[j].read[k].from == i && canvas[use].until < (int32_t)j) canvas[use].until = (int32_t)j;
+        q->early = (uint8_t)early; any_early |= early;
     }
+    if (any_early) {
+        uint64_t was = 0;
+        for (uint32_t i = 0; i < p->passes; ++i) was |= (uint64_t)p->pass[i].wanted << i;
+        kz_plan_place(p, u);
+        if (p->more) { /* they need their canvases for too long that way */
+            for (uint32_t i = 0; i < p->passes; ++i) { p->pass[i].wanted = was >> i & 1u; p->pass[i].early = p->pass[i].keeps = 0; p->pass[i].x = 0; p->pass[i].canvas = KZ_CANVASES; }
+            p->more = 0;
+            any_early = 0;
+        }
+    }
+    if (!any_early) kz_plan_place(p, u);
     for (uint32_t i = 0; i < p->passes; ++i) for (uint32_t k = 0; k < p->pass[i].reads; ++k) {
         KzRead *d = &p->pass[i].read[k];
         if (d->from < KZ_PASSES && p->pass[d->from].canvas == KZ_CANVASES) d->from = KZ_FROM_NONE;

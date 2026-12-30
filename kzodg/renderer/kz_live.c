@@ -38,7 +38,8 @@ static struct {
     Slot slot[SLOTS]; Slot *looking;
     uint32_t slot_box;            /* group -> draw */
     uint32_t vram_used[64];
-    SceUID given, look, looked;
+    SceUID given, look, looked, gave;
+    volatile uint32_t gave_at, gave_picture;
     /* "draw" */
     uint32_t spare[2];            /* slots drawn last, the older one first */
     SceGxmRenderTarget *rt; SceGxmColorSurface surface[3]; SceGxmDepthStencilSurface ds; KzCanvases canvases;
@@ -164,6 +165,8 @@ void kz_live_vram(uint32_t used[64]) {
     for (uint32_t i = 0; i < 64u; ++i) used[i] = __atomic_exchange_n(&S.vram_used[i], 0u, __ATOMIC_RELAXED);
 }
 
+static int gpu_behind(uint32_t picture) { return (int32_t)(S.m.notify[1] - picture) < 0; }
+
 /* ---- groups, on two cores ---- */
 
 static void vram_range(uint32_t *used, uint32_t address, uint32_t bytes) {
@@ -258,6 +261,20 @@ static int grouping(SceSize bytes, void *data) {
     }
 }
 
+/* How long the GPU has each picture: from when it was given, or the one before was done. */
+static int timing(SceSize bytes, void *data) {
+    (void)bytes; (void)data;
+    uint32_t last = now();
+    for (;;) {
+        if (sceKernelWaitSema(S.gave, 1, NULL) < 0) return 0;
+        const uint32_t given = S.gave_at, picture = S.gave_picture;
+        while (gpu_behind(picture)) sceKernelDelayThread(500);
+        const uint32_t done = now();
+        S.n.us_gpu = done - ((int32_t)(given - last) > 0 ? given : last);
+        last = done;
+    }
+}
+
 int kz_live_open(const KzLiveMemory *m) {
     memset(&S, 0, sizeof S);
     S.m = *m;
@@ -292,10 +309,17 @@ int kz_live_open(const KzLiveMemory *m) {
     S.given = sceKernelCreateSema("kz-given", 0, 0, 4, NULL);
     S.look = sceKernelCreateSema("kz-look", 0, 0, 1, NULL);
     S.looked = sceKernelCreateSema("kz-looked", 0, 0, 1, NULL);
-    if (S.given < 0 || S.look < 0 || S.looked < 0) return -1;
-    const SceUID a = sceKernelCreateThread("KzodgGroup", grouping, 0xa0, 0x8000, 0, SCE_KERNEL_CPU_MASK_USER_1, NULL);
-    const SceUID b = sceKernelCreateThread("KzodgCull", culling, 0xa0, 0x8000, 0, SCE_KERNEL_CPU_MASK_USER_2, NULL);
+    S.gave = sceKernelCreateSema("kz-gave", 0, 0, 1, NULL);
+    if (S.gave < 0 || S.given < 0 || S.look < 0 || S.looked < 0) return -1;
+    /* Just below Adrenaline's display thread (0xa0), which would wait for them otherwise; on whichever
+     * of the three cores is free, as the game's own threads take turns on all of them. */
+    const int cores = SCE_KERNEL_CPU_MASK_USER_0 | SCE_KERNEL_CPU_MASK_USER_1 | SCE_KERNEL_CPU_MASK_USER_2;
+    const SceUID a = sceKernelCreateThread("KzodgGroup", grouping, 0xa1, 0x8000, 0, cores, NULL);
+    const SceUID b = sceKernelCreateThread("KzodgCull", culling, 0xa1, 0x8000, 0, cores, NULL);
     if (a < 0 || b < 0) return a < 0 ? a : b;
+    const SceUID t = sceKernelCreateThread("KzodgTime", timing, 0x90, 0x1000, 0, cores, NULL);
+    if (t >= 0) sceKernelStartThread(t, 0, NULL); /* only for the numbers */
+    S.n.group_thread = a; S.n.cull_thread = b;
     const int rc = sceKernelStartThread(b, 0, NULL);
     return rc < 0 ? rc : sceKernelStartThread(a, 0, NULL);
 }
@@ -318,13 +342,12 @@ int kz_live_draw_open(SceGxmShaderPatcher *patcher) {
     S.opened = 1;
     return 0;
 }
-static int gpu_behind(uint32_t picture) { return (int32_t)(S.m.notify[1] - picture) < 0; }
 
 int kz_live_draw(SceGxmContext *ctx, const void **pixels, uint32_t *number) {
     if (!S.opened) return -1;
     if (!(__atomic_load_n(&S.slot_box, __ATOMIC_ACQUIRE) & FRESH)) return 0;
     /* The older of the two slots goes back: the GPU has to be done with it. */
-    if (gpu_behind(S.slot[S.spare[0]].issued)) return 0;
+    if (gpu_behind(S.slot[S.spare[0]].issued)) { ++S.n.behind; return 0; }
     const uint32_t got = __atomic_exchange_n(&S.slot_box, S.spare[0], __ATOMIC_ACQ_REL) & 0xffu;
     S.spare[0] = S.spare[1]; S.spare[1] = got;
     Slot *s = &S.slot[got];
@@ -338,10 +361,14 @@ int kz_live_draw(SceGxmContext *ctx, const void **pixels, uint32_t *number) {
     KzCounts c;
     const uint32_t a = now();
     s->issued = S.pictures;
-    const int rc = kz_render_scene(&t, &m, &s->out, &s->stats, &c);
+    int rc = kz_render_scene(&t, &m, &s->out, &s->stats, &c);
+    if (rc == -33) { /* no room for another texture: once more, with none kept (films fill it in a few pictures) */
+        sceGxmFinish(ctx); kz_render_forget(); ++S.n.forgot;
+        rc = kz_render_scene(&t, &m, &s->out, &s->stats, &c);
+    }
     S.n.us_issue = now() - a; S.n.us_age = now() - s->at;
     S.n.no_vertices = c.no_vertices; S.n.no_texture = c.no_texture; S.n.no_corners = c.no_corners; S.n.gathered = c.gathered; memcpy(S.n.tex, c.tex, sizeof c.tex);
-    S.n.draws = c.draws; S.n.skipped = c.skipped; S.n.missing |= c.missing; S.n.passes = c.passes; S.n.texels = kz_render_texel_bytes(); S.n.uniforms = c.uniform_bytes;
+    S.n.draws = c.draws; S.n.skipped = c.skipped; S.n.missing |= c.missing; S.n.passes = c.passes; S.n.mains = c.mains; S.n.deep = c.deep; S.n.texels = kz_render_texel_bytes(); S.n.uniforms = c.uniform_bytes;
     /* As the display's own scenes expect it. */
     sceGxmSetFrontStencilFunc(ctx, SCE_GXM_STENCIL_FUNC_ALWAYS, SCE_GXM_STENCIL_OP_KEEP, SCE_GXM_STENCIL_OP_KEEP, SCE_GXM_STENCIL_OP_KEEP, 0xffu, 0xffu);
     if (rc) {
@@ -352,6 +379,8 @@ int kz_live_draw(SceGxmContext *ctx, const void **pixels, uint32_t *number) {
     }
     if (!c.draws) return ++S.others < 4u ? 0 : 2; /* nothing of it could be drawn: no picture of ours */
     S.others = 0;
+    S.gave_at = now(); S.gave_picture = S.pictures;
+    sceKernelSignalSema(S.gave, 1);
     ++S.n.drawn; S.crowded = 0;
     S.shown = to;
     *pixels = S.color[to];

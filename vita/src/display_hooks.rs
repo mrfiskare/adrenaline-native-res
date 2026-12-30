@@ -111,6 +111,11 @@ pub static nativeres_plan_library_vita2d_pool: u32 = 1024 * 1024;
 static CONTEXT: AtomicPtr<Context> = AtomicPtr::new(null_mut());
 /// The display thread (AdrenalineDraw), from the same call; 0 before.
 static DISPLAY_THREAD: AtomicI32 = AtomicI32::new(0);
+/// The same, for its CPU time.
+#[cfg(feature = "kzodg")]
+pub(crate) fn display_thread() -> i32 {
+    DISPLAY_THREAD.load(Relaxed)
+}
 /// The texture data Sony's picture is copied into (menu.c `psp_data`),
 /// from the loop's first copy; 0 before.
 static PSP_DATA: AtomicUsize = AtomicUsize::new(0);

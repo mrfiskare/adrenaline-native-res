@@ -39,6 +39,7 @@ typedef struct {
     uint8_t apart;                       /* a factor: what is there is multiplied by it in a pass before, which leaves out the source; 0: none */
     uint8_t split; float part[3];        /* 1: a pass for each channel, whose factor of what is there is its own */
     uint8_t brighter; float more[3];     /* 1: a second pass multiplies by 1 + more * the color, which GXM's blending can't in one */
+    uint8_t alpha;                       /* the caller's, for pictures whose alpha is the PSP's stored one: 1 leave it, 2 write it */
     uint8_t clip;                        /* a scissor that is off GXM's tiles: the vertex program cuts */
     uint16_t left, top, right, bottom;   /* PSP pixels, the last ones included */
     float uniform[KZ_UNIFORMS][4];       /* test, env, fixColor, fixAlpha, lod, key, keyWide, look */

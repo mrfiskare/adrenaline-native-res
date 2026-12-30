@@ -28,6 +28,7 @@ typedef struct {
     uint32_t missing, skipped;              /* KZ_MISS_*, groups not drawn */
     uint32_t no_vertices, no_texture, no_corners; /* why */
     uint32_t passes;                        /* scenes for pictures beside the main one */
+    uint32_t mains, deep;                   /* scenes that go on with the main one or begin it after others, and those that load its depth */
     uint32_t gathered, tex[4];              /* what was put together from several copies, and the last such: address, size, format and width, bytes */
 } KzCounts;
 
