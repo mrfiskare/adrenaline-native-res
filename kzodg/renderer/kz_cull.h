@@ -51,14 +51,13 @@ static inline void kz_cull_view(const uint32_t *r, const uint32_t *m, const uint
     for (uint32_t b = 0; b < v->bones; ++b) kz_rows3(v->bone[b], bone + 12u * b);
 }
 
-static inline KzCullCorner kz_cull_corner(const KzCullView *v, const uint8_t *vertex) {
-    const uint32_t pt = v->vtype >> 7 & 3u;
-    float p[3], q[3];
-    for (unsigned i = 0; i < 3u; ++i) p[i] = kz_cull_number(vertex + v->f.position + i * v->f.unit[3], pt) * v->scale;
+/* `from`: the position, scaled, then the weights, as a KzPart keeps them. */
+static inline KzCullCorner kz_cull_place(const KzCullView *v, const float *from) {
+    float p[3] = { from[0], from[1], from[2] }, q[3];
     if (v->bones) {
         q[0] = q[1] = q[2] = 0.0f;
         for (uint32_t b = 0; b < v->bones; ++b) {
-            const float w = kz_cull_part(vertex + v->f.weight + b * v->f.unit[0], v->vtype >> 9 & 3u);
+            const float w = from[3u + b];
             for (unsigned i = 0; i < 3u; ++i) q[i] += w * (v->bone[b][i][0] * p[0] + v->bone[b][i][1] * p[1] + v->bone[b][i][2] * p[2] + v->bone[b][i][3]);
         }
         memcpy(p, q, sizeof p);
@@ -66,6 +65,13 @@ static inline KzCullCorner kz_cull_corner(const KzCullView *v, const uint8_t *ve
     float o[6];
     for (unsigned i = 0; i < 6u; ++i) o[i] = v->row[i][0] * p[0] + v->row[i][1] * p[1] + v->row[i][2] * p[2] + v->row[i][3];
     return (KzCullCorner){ o[0], o[1], o[2], o[3], o[4], o[5] };
+}
+static inline KzCullCorner kz_cull_corner(const KzCullView *v, const uint8_t *vertex) {
+    const uint32_t pt = v->vtype >> 7 & 3u;
+    float p[3 + 8];
+    for (unsigned i = 0; i < 3u; ++i) p[i] = kz_cull_number(vertex + v->f.position + i * v->f.unit[3], pt) * v->scale;
+    for (uint32_t b = 0; b < v->bones; ++b) p[3u + b] = kz_cull_part(vertex + v->f.weight + b * v->f.unit[0], v->vtype >> 9 & 3u);
+    return kz_cull_place(v, p);
 }
 static inline int kz_cull_out(const KzCullCorner *c, int clips) {
     float x = c->x, y = c->y, z = c->z, w = c->w;
@@ -281,11 +287,25 @@ static inline KzMesh *kz_mesh(KzMeshes *all, const KzGroup *g, const KzCullView 
 typedef struct { KzFour a[4], b[4], c[4]; } KzSides;
 static inline void kz_sides(const float (*row)[4], int clips, const float edge[4], KzSides *s) {
     const float *const d = row[clips ? 4 : 2], *const w = row[3];
+#ifdef __ARM_NEON
+    /* The limits one by one, then turned: a limit's four numbers go to the four columns. */
+    const float32x4_t x = vld1q_f32(row[0]), y = vld1q_f32(row[1]), wide = vld1q_f32(w), deep = vld1q_f32(d), all = vmulq_n_f32(wide, 4096.0f);
+    const float32x4_t rows[3][4] = { { x, y, wide, deep },
+        { vsubq_f32(all, x), vsubq_f32(all, y), wide, clips ? vld1q_f32(row[5]) : vsubq_f32(vmulq_n_f32(wide, 65536.0f), deep) },
+        { vmlsq_n_f32(x, wide, edge[0]), vmlsq_n_f32(y, wide, edge[1]), vsubq_f32(vmulq_n_f32(wide, edge[2]), x), vsubq_f32(vmulq_n_f32(wide, edge[3]), y) } };
+    KzFour *const to[3] = { s->a, s->b, s->c };
+    for (unsigned k = 0; k < 3u; ++k) {
+        const float32x4x2_t p = vtrnq_f32(rows[k][0], rows[k][1]), q = vtrnq_f32(rows[k][2], rows[k][3]);
+        to[k][0] = vcombine_f32(vget_low_f32(p.val[0]), vget_low_f32(q.val[0])); to[k][1] = vcombine_f32(vget_low_f32(p.val[1]), vget_low_f32(q.val[1]));
+        to[k][2] = vcombine_f32(vget_high_f32(p.val[0]), vget_high_f32(q.val[0])); to[k][3] = vcombine_f32(vget_high_f32(p.val[1]), vget_high_f32(q.val[1]));
+    }
+#else
     for (unsigned c = 0; c < 4u; ++c) {
         const float a[4] = { row[0][c], row[1][c], w[c], d[c] }, b[4] = { 4096.0f * w[c] - row[0][c], 4096.0f * w[c] - row[1][c], w[c], clips ? row[5][c] : 65536.0f * w[c] - d[c] };
         const float e[4] = { row[0][c] - edge[0] * w[c], row[1][c] - edge[1] * w[c], edge[2] * w[c] - row[0][c], edge[3] * w[c] - row[1][c] };
         s->a[c] = kz4(a); s->b[c] = kz4(b); s->c[c] = kz4(e);
     }
+#endif
 }
 static inline KzFour kz_sides_at(const KzFour c[4], const float *p) { return kz4_add(kz4_more(kz4_more(kz4_times(c[0], p[0]), c[1], p[1]), c[2], p[2]), c[3]); }
 
@@ -367,7 +387,8 @@ static inline void kz_cull_part_of(const KzOut *out, uint32_t from, uint32_t to,
     KzCullView v;
     KzSides side[8];
     uint32_t last_matrices = ~0u, last_screen[11] = { 0 }, last_vtype = ~0u, last_bone = ~0u;
-    float edge[4] = { 0 };
+    float edge[4] = { 0 }, seen[6][4] = { { 0 } };
+    uint32_t last_view[28] = { 0 };
     int again = 0;
     memset(&v, 0, sizeof v);
     for (uint32_t i = from; i < to; ++i) {
@@ -409,19 +430,26 @@ static inline void kz_cull_part_of(const KzOut *out, uint32_t from, uint32_t to,
                 last_vtype = g->vtype; last_bone = ~0u;
             }
             if (g->matrices != last_matrices || memcmp(screen, last_screen, sizeof screen)) {
-                float world[3][4], view[3][4], vw[3][4], all[6][4];
-                for (unsigned k = 0; k < 4u; ++k) {
-                    const float p2 = kz_f24(m[24u + 4u * k + 2u]), p3 = kz_f24(m[24u + 4u * k + 3u]);
-                    all[0][k] = kz_f24(r[0x42]) * kz_f24(m[24u + 4u * k]) + kz_f24(r[0x45]) * p3;
-                    all[1][k] = kz_f24(r[0x43]) * kz_f24(m[24u + 4u * k + 1u]) + kz_f24(r[0x46]) * p3;
-                    all[2][k] = kz_f24(r[0x44]) * p2 + kz_f24(r[0x47]) * p3;
-                    all[3][k] = p3;
-                    all[4][k] = p2 + p3;
-                    all[5][k] = p3 * KZ_FAR - p2;
+                /* The way from the world to the screen is the same for most models of a scene. */
+                const int moved = memcmp(screen, last_screen, 28), other = moved || memcmp(m + 12, last_view, sizeof last_view);
+                float world[3][4];
+                if (other) {
+                    float view[3][4], all[6][4];
+                    for (unsigned k = 0; k < 4u; ++k) {
+                        const float p2 = kz_f24(m[24u + 4u * k + 2u]), p3 = kz_f24(m[24u + 4u * k + 3u]);
+                        all[0][k] = kz_f24(r[0x42]) * kz_f24(m[24u + 4u * k]) + kz_f24(r[0x45]) * p3;
+                        all[1][k] = kz_f24(r[0x43]) * kz_f24(m[24u + 4u * k + 1u]) + kz_f24(r[0x46]) * p3;
+                        all[2][k] = kz_f24(r[0x44]) * p2 + kz_f24(r[0x47]) * p3;
+                        all[3][k] = p3;
+                        all[4][k] = p2 + p3;
+                        all[5][k] = p3 * KZ_FAR - p2;
+                    }
+                    kz_rows3(view, m + 12);
+                    kz4_rows(seen, (const float (*)[4])all, 6u, (const float (*)[4])view);
+                    memcpy(last_view, m + 12, sizeof last_view);
                 }
-                kz_rows3(world, m); kz_rows3(view, m + 12);
-                kz4_rows(vw, (const float (*)[4])view, 3u, (const float (*)[4])world);
-                kz4_rows(v.row, (const float (*)[4])all, 6u, (const float (*)[4])vw);
+                kz_rows3(world, m);
+                kz4_rows(v.row, (const float (*)[4])seen, 6u, (const float (*)[4])world);
                 const float left = (float)(r[0x4c] & 0xffffu) / 16.0f, top = (float)(r[0x4d] & 0xffffu) / 16.0f; /* and a pixel to spare */
                 edge[0] = left + (float)(r[0xd4] & 1023u) - 1.0f; edge[2] = left + (float)(r[0xd5] & 1023u) + 2.0f;
                 edge[1] = top + (float)(r[0xd4] >> 10 & 1023u) - 1.0f; edge[3] = top + (float)(r[0xd5] >> 10 & 1023u) + 2.0f;
@@ -500,7 +528,7 @@ static inline void kz_cull_part_of(const KzOut *out, uint32_t from, uint32_t to,
                             int near_too = 0, gone = ((any & 1u) && !(any & 6u)) || (c0 & c1 & c2 & 10u); /* not so simple where it is cut: one of two pieces may stay */
                             if (!gone && (any & 7u)) { /* the near plane cuts it: rare */
                                 KzCullCorner t[3];
-                                for (uint32_t j = 0; j < 3u; ++j) t[j] = kz_cull_corner(&v, base + (uint32_t)index[k + j] * g->step);
+                                for (uint32_t j = 0; j < 3u; ++j) t[j] = kz_cull_place(&v, places + corner[j] * stride);
                                 gone = kz_cull_triangle(t, clips);
                                 near_too = kz_near(t);
                                 ++again;
