@@ -729,6 +729,7 @@ int kz_render_scene(const KzTarget *to, const KzMemory *mem, const KzOut *out, c
         pass = 0;
         if (again) todo |= KZ_PIXEL;
         todo |= g->changed; /* what no draw has taken up yet, also from groups left out */
+        if (g->changed & (KZ_LIGHT | KZ_VIEW)) v.keep_light = 0;
 #ifdef KZ_STOP /* looking for the group that spoils a picture */
         if (i >= KZ_STOP) break;
 #endif

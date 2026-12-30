@@ -71,6 +71,9 @@ typedef struct {
 extern ProbeGpu g_gpu;
 
 void probe_log_init(void);
+extern volatile uint32_t probe_log_retries;
+void probe_log_thread(void);
+void probe_log_flush(void);
 void probe_log(const char *fmt, ...);
 void probe_set_clocks(int cpu, int gpu, int bus, int xbar);
 void probe_set_game_clocks(void);

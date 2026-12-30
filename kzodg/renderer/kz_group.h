@@ -21,7 +21,7 @@
 #include "../probes/app/probe_cpu.h"
 
 enum { KZ_WORLD = 1, KZ_VIEW = 2, KZ_PROJ = 4, KZ_TGEN = 8, KZ_BONE = 16, KZ_STATE = 32,
-    KZ_PIXEL = 64, KZ_TEXTURE = 128, KZ_VERTEX = 256 /* KZ_STATE's parts, by who reads them */ };
+    KZ_PIXEL = 64, KZ_TEXTURE = 128, KZ_VERTEX = 256, KZ_LIGHT = 512 /* KZ_STATE's parts, by who reads them */ };
 enum { KZ_ASKS_VRAM = 1 /* a texture in video memory */, KZ_ASKS_ALPHA = 2 /* blending by the stored alpha */ };
 enum { KZ_CLEAR = 4 };
 enum { KZ_TRIANGLES = 0, KZ_SPRITES, KZ_LINES /* and points */, KZ_OWN /* triangles whose vertices had to be made */ };
@@ -112,6 +112,7 @@ static inline uint32_t kz_part(uint32_t op) {
     if ((op >= 0x17u && op <= 0x1cu) || op == 0x1eu || op == 0x1fu || (op >= 0x42u && op <= 0x4du) || op == 0x51u || (op >= 0x53u && op <= 0x9au)
         || op == 0xc0u || op == 0xc1u || (op >= 0xd4u && op <= 0xd7u) || op == 0xc9u || (op >= 0xcdu && op <= 0xcfu) || op == 0xd3u) part |= KZ_VERTEX;
     if (op == 0x12u) part = KZ_PIXEL | KZ_TEXTURE | KZ_VERTEX;
+    if ((op >= 0x17u && op <= 0x1bu) || op == 0x51u || (op >= 0x53u && op <= 0x9au)) part |= KZ_LIGHT;
     return part;
 }
 
@@ -401,7 +402,7 @@ static inline void kz_group(const uint32_t *list, uint32_t words, const uint8_t 
         uint32_t why_state = 0, why_matrix = 0, why_vertex = 0, start = 0, part = 0;
         if (g) {
             why_state = many_changed;
-            part = many_changed ? KZ_PIXEL | KZ_TEXTURE | KZ_VERTEX : 0u;
+            part = many_changed ? KZ_PIXEL | KZ_TEXTURE | KZ_VERTEX | KZ_LIGHT : 0u;
             for (uint32_t k = 0; k < n_changed; ++k) {
                 const uint32_t c = work->changed[k];
                 if (st->regs[c] == work->held_regs[c]) continue;

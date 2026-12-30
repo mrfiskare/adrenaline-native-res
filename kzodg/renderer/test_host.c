@@ -195,6 +195,14 @@ static void parts(void) {
                 r[c] = was ^ 1u << bit;
                 kz_pixel(r, kind, &q);
                 if (memcmp(&p, &q, sizeof p) && !(part & KZ_PIXEL) && !(p.material && (part & KZ_VERTEX))) { printf("register %02x is part of the pixel state\n", c); assert(0); }
+                if ((part & KZ_VERTEX) && !(part & KZ_LIGHT)) { /* the lights that were kept are those it would make */
+                    static KzVertex kept;
+                    kept = v;
+                    kz_vertex(r, m, &q, &kept);
+                    memset(&w, 0, sizeof w);
+                    kz_vertex(r, m, &q, &w);
+                    if (w.lights != kept.lights || (w.lights && (w.light_vectors != kept.light_vectors || memcmp(w.light, kept.light, w.light_vectors * 16u)))) { printf("register %02x is part of the lights\n", c); assert(0); }
+                }
                 if (part & KZ_VERTEX) continue;
                 memset(&w, 0, sizeof w);
                 kz_vertex(r, m, &q, &w);

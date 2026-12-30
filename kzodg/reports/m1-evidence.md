@@ -289,3 +289,28 @@ the copy costs 3.3 ms for the race's whole list), page versions of video memory 
 fewer bytes checked in God of War, none in the race or Driver, and in a game the PSP's
 chip writes there unseen), reading copied textures from their source (in a game the
 PSP's chip makes those copies, they cost us nothing).
+
+### Twelfth build, 30 December: faster curves and vertices, and Driver stops again
+
+e85d4a2 (`14f6c523`), 333/222/222/111. In brackets run 11, for Pursuit Force and
+Carbon run 8. Every picture equals the earlier run's.
+
+| ms | God of War | Race | Pursuit Force | Carbon | Driver |
+|---|---|---|---|---|---|
+| Two cores, per picture | 44.1 (43.2) | 31.6 (31.3) | 182.6 (239.9) | 32.6 (33.6) | - |
+| Three cores, per picture | 44.5 (43.6) | 32.1 (31.9) | 137.6 (177.8) | 27.5 (28.9) | - |
+| Group alone | 18.1 (17.9) | 12.8 (13.3) | 97.5 (137.7) | 21.9 (23.5) | 33.5 (43.2) |
+| Triangle check alone | 11.7 | 8.6 | 80.6 (101.4) | 4.8 | 23.5 (24.0) |
+| Issue alone, textures trusted | 39.3 (38.5) | 24.7 (24.5) | 3.1 | 16.6 (18.2) | 41.3 (39.7) |
+
+- Reading vertices in bursts and NEON curves pay. Keeping the lights did not: vertex
+  uniforms cost 6 to 12% more, though a third fewer bytes are written. Comparing 92
+  registers a draw is the likely cause. Now the list's changes say whether a light's
+  register changed. Not measured yet.
+- Driver stopped in "each step alone", like in run 8; runs 10 and 11 passed. No crash
+  dump, and the watchdog wrote nothing within 60 s, though it should after 20. So the
+  whole app stood still, or the log file blocked every thread that wanted to write.
+  The log was read over FTP every 8 s. Cause UNKNOWN.
+- To tell them apart, the log has a thread of its own now, a second file
+  (`kzodg_alive.txt`) says every 4 s where the app is, and the app keeps the console
+  awake, which it did not before.

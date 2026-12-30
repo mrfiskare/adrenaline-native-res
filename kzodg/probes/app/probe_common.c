@@ -46,6 +46,39 @@ void probe_log_init(void) {
     sceIoRemove(PROBE_PIXELS_PATH);
 }
 
+volatile uint32_t probe_log_retries;
+static int log_write(const char *p, uint32_t n) {
+    SceUID fd = -1;
+    /* Someone may be reading the log over the network just now. */
+    for (int k = 0; k < 100 && (fd = sceIoOpen(PROBE_LOG_PATH, SCE_O_WRONLY | SCE_O_CREAT | SCE_O_APPEND, 0666)) < 0; ++k) { ++probe_log_retries; sceKernelDelayThread(10000); }
+    if (fd < 0) return 0;
+    const int done = sceIoWrite(fd, p, (SceSize)n);
+    return sceIoClose(fd) >= 0 && done == (int)n;
+}
+/* With probe_log_thread() a thread of its own writes the log, so a file that blocks stops nobody else. */
+static struct { char text[128 * 1024]; volatile uint32_t end, written; SceUID thread, lock, more; } L = { .thread = -1 };
+static int log_thread(SceSize bytes, void *data) {
+    (void)bytes; (void)data;
+    for (;;) {
+        sceKernelWaitSema(L.more, 1, NULL);
+        while (L.written != L.end) {
+            const uint32_t end = L.end;
+            if (log_write(L.text + L.written, end - L.written)) L.written = end; else sceKernelDelayThread(100000);
+        }
+    }
+    return 0;
+}
+void probe_log_thread(void) {
+    L.lock = sceKernelCreateSema("kz-log-lock", 0, 1, 1, NULL);
+    L.more = sceKernelCreateSema("kz-log-more", 0, 0, 0x7fff, NULL);
+    const SceUID thread = sceKernelCreateThread("kz-log", log_thread, sceKernelGetThreadCurrentPriority() - 2, 0x4000, 0, SCE_KERNEL_CPU_MASK_USER_2, NULL);
+    if (L.lock < 0 || L.more < 0 || thread < 0 || sceKernelStartThread(thread, 0, NULL) < 0) return;
+    L.thread = thread;
+}
+/* Before the end: waits for what is still to be written, but not for ever. */
+void probe_log_flush(void) {
+    for (int k = 0; L.thread >= 0 && L.written != L.end && k < 300; ++k) sceKernelDelayThread(10000);
+}
 void probe_log(const char *fmt, ...) {
     char buf[768];
     va_list args;
@@ -54,11 +87,11 @@ void probe_log(const char *fmt, ...) {
     va_end(args);
     if (n <= 0) return;
     if (n >= (int)sizeof(buf)) n = (int)sizeof(buf) - 1;
-    SceUID fd = sceIoOpen(PROBE_LOG_PATH, SCE_O_WRONLY | SCE_O_CREAT | SCE_O_APPEND, 0666);
-    if (fd >= 0) {
-        sceIoWrite(fd, buf, (SceSize)n);
-        sceIoClose(fd);
-    }
+    if (L.thread < 0) { log_write(buf, (uint32_t)n); return; }
+    sceKernelWaitSema(L.lock, 1, NULL);
+    if (L.end + (uint32_t)n <= sizeof L.text) { memcpy(L.text + L.end, buf, (size_t)n); L.end += (uint32_t)n; }
+    sceKernelSignalSema(L.lock, 1);
+    sceKernelSignalSema(L.more, 1);
 }
 
 void probe_set_clocks(int cpu, int gpu, int bus, int xbar) {

@@ -62,7 +62,7 @@ static uint32_t now(void) { return (uint32_t)sceKernelGetProcessTimeWide(); }
 /* The GPU or a thread is stuck: nothing may be freed or finished any more. */
 static void give_up(const char *where) {
     probe_log("STUCK at=%s vertex=%u fragment=%u issued=%u\nDONE rc=-99 cleanup=0\n", where, (unsigned)*S.nv, (unsigned)*S.nf, (unsigned)S.pictures);
-    sceKernelExitProcess(1);
+    probe_log_flush(); sceKernelExitProcess(1);
     for (;;) sceKernelDelayThread(1000000);
 }
 static void gpu_done(uint32_t value, const char *where) { if (probe_wait_notify(S.nf, value, PATIENCE) < 0) give_up(where); }
@@ -70,17 +70,28 @@ static void gpu_done(uint32_t value, const char *where) { if (probe_wait_notify(
 /* Says where everything stopped, when nothing has moved for a while: in GXM's own calls nothing else can. */
 static struct { volatile uint32_t beat, check, rep, step; } W;
 #define STEP_AT(s) do { W.step = (s); ++W.beat; } while (0)
+/* Not the log: if that is what blocks, or the whole app was stopped, this file tells which. */
+static void alive(uint32_t seconds, uint32_t still) {
+    char line[256];
+    const int n = snprintf(line, sizeof line, "ALIVE s=%u still=%u beat=%u check=%u rep=%u step=%u group=%u place=%u issued=%u vertex=%u fragment=%u log_retries=%u\n", (unsigned)seconds, (unsigned)still, (unsigned)W.beat,
+        (unsigned)W.check, (unsigned)W.rep, (unsigned)W.step, (unsigned)kz_render_at[0], (unsigned)kz_render_at[1], (unsigned)S.pictures, S.nv ? (unsigned)*S.nv : 0u, S.nf ? (unsigned)*S.nf : 0u, (unsigned)probe_log_retries);
+    const SceUID fd = sceIoOpen("ux0:data/kzodg_alive.txt", SCE_O_WRONLY | SCE_O_CREAT | SCE_O_TRUNC, 0666);
+    if (fd < 0) return;
+    sceIoWrite(fd, line, (SceSize)n); sceIoClose(fd);
+}
 static int watching(SceSize bytes, void *data) {
     (void)bytes; (void)data;
     uint32_t last[5] = { 0 }, still = 0;
-    for (;;) {
+    for (uint32_t seconds = 1;; ++seconds) {
         sceKernelDelayThread(1000000);
+        sceKernelPowerTick(SCE_KERNEL_POWER_TICK_DEFAULT); /* nobody presses a button here */
+        if (!(seconds & 3u) || still) alive(seconds, still);
         const uint32_t is[5] = { W.beat, S.pictures, kz_render_at[0], kz_render_at[1], S.nv ? *S.nv + *S.nf : 0u };
         if (memcmp(is, last, sizeof is)) { memcpy(last, is, sizeof is); still = 0; continue; }
         if (++still < 20u) continue;
         probe_log("HUNG check=%u rep=%u step=%u group=%u place=%u issued=%u vertex=%u fragment=%u\nDONE rc=-98 cleanup=0\n", (unsigned)W.check, (unsigned)W.rep, (unsigned)W.step,
             (unsigned)kz_render_at[0], (unsigned)kz_render_at[1], (unsigned)S.pictures, S.nv ? (unsigned)*S.nv : 0u, S.nf ? (unsigned)*S.nf : 0u);
-        sceKernelExitProcess(1);
+        probe_log_flush(); sceKernelExitProcess(1);
     }
     return 0;
 }
@@ -493,6 +504,7 @@ static int run_all(int rc, char kind, uint32_t picture) {
 
 int main(void) {
     probe_log_init();
+    probe_log_thread();
     probe_set_game_clocks();
     int rc = probe_gpu_init(), clean;
     probe_log("INIT rc=%d\n", rc);
@@ -510,12 +522,12 @@ int main(void) {
         rc = run_all(rc, 'z', 200u);
         /* Last of all: it may get stuck, and then nothing after it runs. */
         const int hunt = run_hang_hunt("ux0:data/kzodg0001_hunt.gep");
-        if (hunt == 1) { probe_log("DONE rc=%d cleanup=0 stuck=1\n", rc); sceKernelExitProcess(1); }
+        if (hunt == 1) { probe_log("DONE rc=%d cleanup=0 stuck=1\n", rc); probe_log_flush(); sceKernelExitProcess(1); }
         if (!rc) rc = hunt;
     }
     probe_log("STOP rc=%d\n", rc);
     clean = probe_gpu_shutdown();
     probe_log("DONE rc=%d cleanup=%d\n", rc, clean);
-    sceKernelExitProcess(rc || clean ? 1 : 0);
+    probe_log_flush(); sceKernelExitProcess(rc || clean ? 1 : 0);
     return 0;
 }
