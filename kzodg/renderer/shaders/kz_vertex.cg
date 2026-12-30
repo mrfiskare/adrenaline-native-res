@@ -49,10 +49,10 @@ uniform float4 uDraw[KZ_DRAW_VECTORS] : BUFFER[0];
 #define uTexgenQ uDraw[16]
 // Position, coordinates or normal; w: the normal at length 1.
 #define uTexgenFrom uDraw[17]
-// The PSP keeps what lies beyond the end of its depth range, at the end's
-// depth: which z / w those ends are (x: uNarrowOver.w, y: uNarrowStep.w).
-#define uDepthFrom uDraw[11].w
-#define uDepthTo uDraw[12].w
+// The PSP keeps what lies beyond the far end of its depth range, at the end's
+// depth: which z / w that end is, and a number to keep out of reach if not.
+#define uDepthEnd uDraw[12].w
+#define uDepthFree uDraw[11].w
 // The scissor's edges: -left, right, top, -bottom, in GXM's -1..1.
 #define uScissor uDraw[18]
 
@@ -149,9 +149,8 @@ void main(
 #endif
 	float4 v = float4(dot(bone0, raw), dot(bone1, raw), dot(bone2, raw), 1.0f);
 	vPosition = float4(dot(uClipX, v), dot(uClipY, v), dot(uClipZ, v), dot(uClipW, v));
-	// Before the near plane (z < -w) nothing is kept: GXM cuts there.
-	float within = min(max(vPosition.z, uDepthFrom * vPosition.w), uDepthTo * vPosition.w);
-	vPosition.z = vPosition.z >= -vPosition.w && vPosition.w > 0.0f ? within : vPosition.z;
+	// GXM itself cuts at the near plane, z = -w.
+	vPosition.z = min(vPosition.z, uDepthEnd * vPosition.w + uDepthFree);
 #if CLIP
 	float4 inside = float4(vPosition.x, -vPosition.x, -vPosition.y, vPosition.y) + vPosition.w * uScissor;
 	vClip0 = inside.x;
