@@ -130,8 +130,9 @@ void main(
 	// x, y and what they are divided by (w): only in this order does the GPU fetch the
 	// texel before the pixel program starts. z: the distance, for kz_fragment.cg's LOD.
 	out float4 vTexcoord : TEXCOORD0,
-	out float4 vColor : TEXCOORD1,
-	out float4 vAdd : TEXCOORD4 // w: the fog factor
+	// Halves: the program's header says so, and the tiles keep 16 bytes a vertex less.
+	out half4 vColor : TEXCOORD1,
+	out half4 vAdd : TEXCOORD4 // w: the fog factor
 #if CLIP
 	, out float vClip0 : CLP0
 	, out float vClip1 : CLP1
