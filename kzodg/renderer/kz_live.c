@@ -6,13 +6,13 @@
 #include <psp2/kernel/processmgr.h>
 #include <psp2/kernel/threadmgr.h>
 
-enum { GROUPS = 4096, POOL = 288 * 1024, INDICES = 256 * 1024, CORNERS = 768 * 1024, UNIFORMS = 768 * 1024, TRANSFERS = 2048,
+enum { GROUPS = 4096, POOL = 288 * 1024, GATHER = 1024 * 1024 + 4096, INDICES = 448 * 1024, CORNERS = 512 * 1024, UNIFORMS = 384 * 1024, TRANSFERS = 2048,
        LIST = 160 * 1024 /* words */, TEXELS = 10 * 1024 * 1024, COLOR = KZ_PITCH * KZ_H * 4, STAGE = 1536 * 1024,
-       LISTS = 3, SLOTS = 4, QUEUE = 32, CALLED = 16, BEHIND = 2 /* pictures the GPU may still have to do */, MOST = 400000 };
+       LISTS = 3, SLOTS = 4, KEPT = 512 * 1024, CONTEXTS = 8, QUEUE = 32, CALLED = 16, BEHIND = 2 /* pictures the GPU may still have to do */, MOST = 400000 };
 
-typedef struct { uint32_t *words; uint32_t count, target, number, bad, us, at; } Flat;
+typedef struct { uint32_t *words; uint8_t *kept; uint32_t count, target, number, bad, us, at; } Flat; /* `kept` goes on with the frame into its slot, whose old one comes back */
 typedef struct {
-    KzGroup *groups; uint32_t *pool; KzTransfer *transfers; uint16_t *index; uint8_t *corner, *uniforms;
+    KzGroup *groups; uint32_t *pool; KzTransfer *transfers; uint16_t *index; uint8_t *corner, *uniforms, *kept;
     KzOut out; KzStats stats; KzCull cull;
     uint32_t number, at, issued;      /* the last picture drawn with it */
     uint8_t ours, fill;
@@ -24,7 +24,9 @@ static struct {
     /* "list" */
     KzGe ge; KzFlat flat;
     struct { KzList l; int32_t id; } queue[QUEUE];
-    uint32_t queued, walking, number, us_walk, list_bad, state_words;
+    uint32_t queued, walking, number, us_walk, list_bad, walked;
+    KzKeep *keep;
+    struct { uint32_t address, base, vaddr, iaddr; KzGe ge; } saved[CONTEXTS]; uint32_t saveds, next_saved;
     KzCalled called[CALLED]; uint32_t calleds;
     Flat lists[LISTS];
     uint32_t flat_box;            /* list -> group: the newest whole frame, or an old buffer */
@@ -39,8 +41,8 @@ static struct {
     /* "draw" */
     uint32_t spare[2];            /* slots drawn last, the older one first */
     SceGxmRenderTarget *rt; SceGxmColorSurface surface[3]; SceGxmDepthStencilSurface ds;
-    uint8_t *color[3], *depth, *texels, *stage;
-    uint32_t pictures, shown, opened, others; /* others: frames in a row that were not for us */
+    uint8_t *color[3], *depth, *texels, *stage, *gather;
+    uint32_t pictures, shown, opened, others, crowded; /* crowded: pictures in a row whose textures had no room; others: frames in a row that were not for us */
     KzLiveNumbers n;
 } S;
 
@@ -55,28 +57,53 @@ void free(void *p) { (void)p; }
 
 void kz_live_bytes(uint32_t *surfaces, uint32_t *slots, uint32_t *cached) {
     *surfaces = 4u * COLOR + TEXELS;
-    *slots = SLOTS * (INDICES * 2u + CORNERS + UNIFORMS);
-    *cached = LISTS * LIST * 4u + SLOTS * (GROUPS * sizeof(KzGroup) + POOL * 4u + TRANSFERS * sizeof(KzTransfer)) + INDICES * 2u + CORNERS + STAGE + ((sizeof(KzMeshes) + 63u) & ~63u) + 1024u;
+    *slots = SLOTS * (INDICES * 2u + CORNERS + UNIFORMS) + (LISTS + SLOTS) * KEPT;
+    *cached = LISTS * LIST * 4u + SLOTS * (GROUPS * sizeof(KzGroup) + POOL * 4u + TRANSFERS * sizeof(KzTransfer)) + INDICES * 2u + CORNERS + STAGE + GATHER + ((sizeof(KzKeep) + 63u) & ~63u) + ((sizeof(KzMeshes) + 63u) & ~63u) + 1024u;
 }
 
 /* ---- "list" ---- */
 
 static void next_flat(void) {
     Flat *f = &S.lists[S.walking];
-    const uint32_t base = S.flat.base;
     kz_flat_start(&S.flat, f->words, LIST);
-    S.flat.base = base; S.flat.ge = &S.ge; S.flat.called = S.called;
+    kz_keep_frame(S.keep, f->kept, KEPT);
+    S.flat.keep = S.keep; S.flat.ge = &S.ge; S.flat.called = S.called;
     kz_ge_words(&S.ge, &S.flat);
-    S.state_words = S.flat.words;
-    S.us_walk = S.list_bad = 0;
+    S.walked = S.us_walk = S.list_bad = 0;
 }
+static void save(uint32_t context) {
+    context &= 0x0fffffffu;
+    uint32_t i = 0;
+    while (i < S.saveds && S.saved[i].address != context) ++i;
+    if (i == S.saveds) { if (i < CONTEXTS) ++S.saveds; else { i = S.next_saved; S.next_saved = (i + 1u) % CONTEXTS; } }
+    S.saved[i].address = context; S.saved[i].base = S.flat.base; S.saved[i].vaddr = S.flat.vaddr; S.saved[i].iaddr = S.flat.iaddr; S.saved[i].ge = S.ge;
+    ++S.n.saves;
+}
+static void restore(uint32_t context) {
+    context &= 0x0fffffffu;
+    for (uint32_t i = 0; i < S.saveds; ++i) if (S.saved[i].address == context) {
+        S.ge = S.saved[i].ge; S.flat.base = S.saved[i].base; S.flat.vaddr = S.saved[i].vaddr; S.flat.iaddr = S.saved[i].iaddr;
+        if (S.flat.words + KZ_GE_WORDS > S.flat.room) S.list_bad = 1;
+        kz_ge_words(&S.ge, &S.flat);
+        ++S.n.restores;
+        return;
+    }
+    ++S.n.unsaved; /* the caller asks for the GE's own state then */
+}
+void kz_live_save(uint32_t context) { save(context); }
+void kz_live_restore(uint32_t context) { restore(context); }
 static void walk(void) {
     const uint32_t a = now();
     while (S.queued) {
         S.flat.calleds = S.calleds;
+        KzList *const l = &S.queue[0].l;
+        if (l->context && !l->saved) { save(l->context); l->saved = 1; }
+        const uint32_t before = S.flat.words;
         const KzWalk w = kz_walk(&S.queue[0].l, &S.flat, S.m.ram, KZ_RAM_BASE, S.m.ram_bytes, MOST);
+        S.walked += S.flat.words - before;
         if (w == KZ_STALLED || w == KZ_PAUSED) break;
         if (w != KZ_FINISHED) { S.list_bad = 1; ++S.n.bad_lists; }
+        if (l->context) restore(l->context);
         --S.queued;
         memmove(&S.queue[0], &S.queue[1], S.queued * sizeof S.queue[0]);
     }
@@ -84,20 +111,21 @@ static void walk(void) {
 }
 void kz_live_reset(void) {
     memset(&S.ge, 0, sizeof S.ge);
-    S.queued = S.calleds = 0; S.flat.base = 0;
+    S.queued = S.calleds = S.saveds = S.next_saved = 0; S.flat.base = S.flat.vaddr = S.flat.iaddr = 0;
+    memset(S.keep, 0, offsetof(KzKeep, room));
     next_flat();
 }
 void kz_live_state(const uint32_t *words) {
     kz_ge_from(&S.ge, &S.flat, words);
     if (S.flat.words + 2u < S.flat.room) kz_ge_words(&S.ge, &S.flat); /* the draws after it have it too */
 }
-void kz_live_enqueue(uint32_t address, uint32_t stall, int32_t id, int head) {
+void kz_live_enqueue(uint32_t address, uint32_t stall, int32_t id, int head, uint32_t context) {
     if (id < 0) return;
     if (S.queued == QUEUE) { S.list_bad = 1; ++S.n.bad_lists; return; }
     const uint32_t at = head ? 0u : S.queued;
     if (head) memmove(&S.queue[1], &S.queue[0], S.queued * sizeof S.queue[0]);
     kz_list_start(&S.queue[at].l, address, stall);
-    S.queue[at].id = id;
+    S.queue[at].id = id; S.queue[at].l.context = context;
     ++S.queued;
     if (!at) walk();
 }
@@ -119,10 +147,11 @@ void kz_live_called(uint32_t address, const uint32_t words[3]) {
 void kz_live_flip(uint32_t address) {
     for (uint32_t i = 0; i < S.queued; ++i) S.queue[i].l.paused = 0;
     walk();
-    if (S.flat.words == S.state_words) return; /* the same picture once more */
+    if (!S.walked) return; /* the same picture once more */
     Flat *f = &S.lists[S.walking];
     f->count = S.flat.words; f->target = address & 0x1fffffu; f->number = ++S.number; f->bad = S.list_bad; f->us = S.us_walk; f->at = now();
     ++S.n.frames;
+    S.n.kept = S.keep->copied; S.n.sources = S.keep->sources; S.n.lost = S.keep->lost; S.n.full = S.keep->full;
     const uint32_t old = __atomic_exchange_n(&S.flat_box, S.walking | FRESH, __ATOMIC_ACQ_REL);
     if (old & FRESH) ++S.n.dropped;
     else sceKernelSignalSema(S.given, 1); /* else the signal is still there */
@@ -193,10 +222,12 @@ static int grouping(SceSize bytes, void *data) {
         const uint32_t got = __atomic_exchange_n(&S.flat_box, S.grouping_list, __ATOMIC_ACQ_REL);
         S.grouping_list = got & 0xffu;
         if (!(got & FRESH)) continue;
-        const Flat *f = &S.lists[S.grouping_list];
+        Flat *f = &S.lists[S.grouping_list];
         Slot *s = &S.slot[S.grouping_slot];
+        uint8_t *const free_one = s->kept;
         const uint32_t a = now();
-        s->out = (KzOut){ s->transfers, TRANSFERS, s->groups, GROUPS, S.scratch, INDICES, s->pool, POOL, S.corners, CORNERS, &S.done };
+        s->kept = f->kept; f->kept = free_one; /* nobody draws with the slot's old one any more */
+        s->out = (KzOut){ s->transfers, TRANSFERS, s->groups, GROUPS, S.scratch, INDICES, s->pool, POOL, S.corners, CORNERS, &S.done, s->kept, KEPT };
         S.done = 0; S.looking = s;
         sceKernelSignalSema(S.look, 1);
         kz_group(f->words, f->count, S.m.ram, S.m.ram_bytes, KZ_RAM_BASE, f->target, 1, &S.work, &s->out, &s->stats);
@@ -235,16 +266,22 @@ int kz_live_open(const KzLiveMemory *m) {
     for (uint32_t i = 0; i < SLOTS; ++i) {
         Slot *s = &S.slot[i];
         s->index = (uint16_t *)(void *)p; s->corner = p + INDICES * 2u; s->uniforms = s->corner + CORNERS; p = s->uniforms + UNIFORMS;
+        s->kept = p; p += KEPT;
         s->pool = (uint32_t *)(void *)c; c += POOL * 4u;
         s->groups = (KzGroup *)(void *)c; c += GROUPS * sizeof(KzGroup);
         s->transfers = (KzTransfer *)(void *)c; c += TRANSFERS * sizeof(KzTransfer);
     }
+    for (uint32_t i = 0; i < LISTS; ++i, p += KEPT) S.lists[i].kept = p;
     c = (uint8_t *)(((uintptr_t)c + 63u) & ~(uintptr_t)63u);
+    S.keep = (KzKeep *)(void *)c; c += (sizeof(KzKeep) + 63u) & ~63u;
+    S.gather = c; c += GATHER;
     S.corners = c; c += CORNERS;
     S.stage = c; c += STAGE;
     S.scratch = (uint16_t *)(void *)c; c += INDICES * 2u;
     S.boxes = (KzMeshes *)(void *)c;
     memset(S.boxes, 0, sizeof *S.boxes);
+    memset(S.keep, 0, sizeof *S.keep);
+    S.keep->vram = m->vram; S.keep->vram_ready = m->vram_ready;
     S.walking = 0; S.flat_box = 1; S.grouping_list = 2;
     S.grouping_slot = 0; S.slot_box = 1; S.spare[0] = 2; S.spare[1] = 3;
     kz_live_reset();
@@ -288,8 +325,7 @@ int kz_live_draw(SceGxmContext *ctx, const void **pixels, uint32_t *number) {
     Slot *s = &S.slot[got];
     *number = s->number;
     if (!s->ours) return ++S.others < 4u ? 0 : 2; /* a frame may be drawn elsewhere first; a movie has none for long */
-    S.others = 0;
-    const KzMemory m = { S.m.ram, S.m.ram_bytes, S.m.vram, NULL, 0, NULL, 0, 1 };
+    const KzMemory m = { S.m.ram, S.m.ram_bytes, S.m.vram, NULL, 0, NULL, 0, 1, S.gather, GATHER };
     ++S.pictures;
     const SceGxmNotification v = { &S.m.notify[0], S.pictures }, f = { &S.m.notify[1], S.pictures };
     const uint32_t to = S.shown ^ 1u;
@@ -299,11 +335,19 @@ int kz_live_draw(SceGxmContext *ctx, const void **pixels, uint32_t *number) {
     s->issued = S.pictures;
     const int rc = kz_render_scene(&t, &m, &s->out, &s->stats, &c);
     S.n.us_issue = now() - a; S.n.us_age = now() - s->at;
+    S.n.no_vertices = c.no_vertices; S.n.no_texture = c.no_texture; S.n.no_corners = c.no_corners; S.n.gathered = c.gathered; memcpy(S.n.tex, c.tex, sizeof c.tex);
     S.n.draws = c.draws; S.n.skipped = c.skipped; S.n.missing |= c.missing; S.n.uniforms = c.uniform_bytes;
     /* As the display's own scenes expect it. */
     sceGxmSetFrontStencilFunc(ctx, SCE_GXM_STENCIL_FUNC_ALWAYS, SCE_GXM_STENCIL_OP_KEEP, SCE_GXM_STENCIL_OP_KEEP, SCE_GXM_STENCIL_OP_KEEP, 0xffu, 0xffu);
-    if (rc) { sceGxmFinish(ctx); S.m.notify[1] = S.pictures; ++S.n.failed; S.n.last_error = (uint32_t)rc; return -2; }
-    ++S.n.drawn;
+    if (rc) {
+        sceGxmFinish(ctx); S.m.notify[1] = S.pictures;
+        if (rc == -33) { kz_render_forget(); ++S.n.forgot; return ++S.crowded < 3u ? 0 : 2; } /* no room for another texture: the next picture starts with none */
+        ++S.n.failed; S.n.last_error = (uint32_t)rc;
+        return -2;
+    }
+    if (!c.draws) return ++S.others < 4u ? 0 : 2; /* nothing of it could be drawn: no picture of ours */
+    S.others = 0;
+    ++S.n.drawn; S.crowded = 0;
     S.shown = to;
     *pixels = S.color[to];
     return 1;

@@ -30,6 +30,7 @@ struct LiveMemory {
     slots: *mut u8,
     cached: *mut u8,
     notify: *mut u32,
+    vram_ready: unsafe extern "C" fn(address: u32) -> i32,
 }
 
 /// `KzLiveNumbers`.
@@ -58,6 +59,19 @@ struct Numbers {
     us_cull: u32,
     us_issue: u32,
     us_age: u32,
+    kept: u32,
+    sources: u32,
+    lost: u32,
+    full: u32,
+    saves: u32,
+    restores: u32,
+    unsaved: u32,
+    no_vertices: u32,
+    no_texture: u32,
+    no_corners: u32,
+    gathered: u32,
+    forgot: u32,
+    tex: [u32; 4],
     alive: u32,
 }
 
@@ -66,7 +80,9 @@ extern "C" {
     fn kz_live_open(memory: *const LiveMemory) -> i32;
     fn kz_live_reset();
     fn kz_live_state(words: *const u32);
-    fn kz_live_enqueue(address: u32, stall: u32, id: i32, head: i32);
+    fn kz_live_enqueue(address: u32, stall: u32, id: i32, head: i32, context: u32);
+    fn kz_live_save(context: u32);
+    fn kz_live_restore(context: u32);
     fn kz_live_stall(id: i32, stall: u32);
     fn kz_live_called(address: u32, words: *const u32);
     fn kz_live_flip(address: u32);
@@ -83,13 +99,15 @@ const CAPTURE_POLL_US: u32 = 1000;
 const CAPTURE_IDLE_US: u32 = 200 * 1000;
 const CAPTURE_PRIORITY: i32 = 0x70;
 const DRAW_PRIORITY: i32 = 0xA0;
-/// Errors in a row after which the PSP's picture stays for this session.
+/// Errors in a row after which the PSP's picture is shown for a while.
 const MOST_ERRORS: u32 = 10;
 
 /// The memory is there and the threads run.
 static OPEN: AtomicBool = AtomicBool::new(false);
-/// Drawing gave up (0: no). Kept: a renderer that fails so often doesn't recover.
+/// Drawing pauses after `MOST_ERRORS`, for `PAUSE_US`: another scene may do better.
 static GAVE_UP: AtomicBool = AtomicBool::new(false);
+static PAUSES: AtomicU32 = AtomicU32::new(0);
+const PAUSE_US: u64 = 5_000_000;
 static SESSION: AtomicU32 = AtomicU32::new(0);
 static SHOWN: AtomicU32 = AtomicU32::new(0);
 
@@ -179,6 +197,7 @@ unsafe fn open_memory() -> bool {
         slots: b.base,
         cached: c.base,
         notify: gxm::sceGxmGetNotificationRegion().add(NOTIFICATION_SLOT),
+        vram_ready,
     };
     let there = mapped && !memory.surfaces.is_null() && !memory.slots.is_null() && !memory.cached.is_null();
     let after = free_memory();
@@ -247,6 +266,13 @@ impl RingSource for SharedRing {
     }
 }
 
+/// Whether the PSP plugin's copy holds the KiB at `address`; asks for it if
+/// not. Called by `kz_live_enqueue` and the like, so on the capture thread,
+/// which holds no reference to `VRAM` meanwhile.
+unsafe extern "C" fn vram_ready(address: u32) -> i32 {
+    VRAM.get().block_ready(address) as i32
+}
+
 /// Asks the PSP plugin for the parts of video memory the frames read (as
 /// `ge_gxm::publish_vram_requests`).
 unsafe fn request_vram(vram: &mut VramRequests) {
@@ -287,11 +313,11 @@ static READER: SingleThreaded<RingReader> = SingleThreaded::new(RingReader::new(
 
 unsafe extern "C" fn capture_thread(_args: u32, _argp: *mut c_void) -> i32 {
     user_log::line(format_args!("OK: KZODG ready, waiting for the PSP side (nativeres.prx) to start with a game"));
-    let (vram, reader) = (VRAM.get(), READER.get());
+    let reader = READER.get();
     let ring = SharedRing(sys::psp_to_vita(event_ring::RING_ADDRESS) as *const Ring);
     let mut session = 0;
     let mut capturing = false;
-    let mut bad_lists = 0;
+    let (mut bad_lists, mut unsaved) = (0, 0);
     let mut tried = false;
     loop {
         let header = ring.header();
@@ -317,7 +343,7 @@ unsafe extern "C" fn capture_thread(_args: u32, _argp: *mut c_void) -> i32 {
             user_log::line(format_args!("OK: PSP side running, game {}", core::str::from_utf8(&title[..length]).unwrap_or("?")));
             reader.restart();
             kz_live_reset();
-            vram.reset();
+            VRAM.get().reset();
             ring.request_ge_state();
             SESSION.fetch_add(1, Ordering::Release);
             capturing = true;
@@ -340,8 +366,10 @@ unsafe extern "C" fn capture_thread(_args: u32, _argp: *mut c_void) -> i32 {
             let args = event.args;
             EVENTS[(event.event_type & 15) as usize].fetch_add(1, Ordering::Relaxed);
             match event.event_type {
-                event_ring::EVENT_LIST_ENQUEUE => kz_live_enqueue(args[0], args[1], args[2] as i32, 0),
-                event_ring::EVENT_LIST_ENQUEUE_HEAD => kz_live_enqueue(args[0], args[1], args[2] as i32, 1),
+                event_ring::EVENT_LIST_ENQUEUE => kz_live_enqueue(args[0], args[1], args[2] as i32, 0, args[3]),
+                event_ring::EVENT_LIST_ENQUEUE_HEAD => kz_live_enqueue(args[0], args[1], args[2] as i32, 1, args[3]),
+                event_ring::EVENT_GE_SAVE_CONTEXT if args[1] as i32 >= 0 => kz_live_save(args[0]),
+                event_ring::EVENT_GE_RESTORE_CONTEXT if args[1] as i32 >= 0 => kz_live_restore(args[0]),
                 event_ring::EVENT_STALL_UPDATE => kz_live_stall(args[0] as i32, args[1]),
                 event_ring::EVENT_CALLED_LIST => kz_live_called(args[0], args[1..].as_ptr()),
                 event_ring::EVENT_GE_STATE if args[2] == 0 && args[0] != 0 => {
@@ -355,7 +383,7 @@ unsafe extern "C" fn capture_thread(_args: u32, _argp: *mut c_void) -> i32 {
                 }
                 event_ring::EVENT_FRAMEBUFFER_FLIP => {
                     kz_live_flip(args[0]);
-                    request_vram(vram);
+                    request_vram(VRAM.get());
                 }
                 _ => {}
             }
@@ -364,9 +392,9 @@ unsafe extern "C" fn capture_thread(_args: u32, _argp: *mut c_void) -> i32 {
         }
         let mut numbers = Numbers::default();
         kz_live_numbers(&mut numbers);
-        if lost || numbers.bad_lists != bad_lists {
+        if lost || numbers.bad_lists != bad_lists || numbers.unsaved != unsaved {
             // What the GE did meanwhile is unknown: its state is asked for again.
-            bad_lists = numbers.bad_lists;
+            (bad_lists, unsaved) = (numbers.bad_lists, numbers.unsaved);
             if lost {
                 kz_live_reset();
             }
@@ -432,7 +460,7 @@ unsafe extern "C" fn report_thread(_args: u32, _argp: *mut c_void) -> i32 {
             }
             {
                 append(format_args!(
-                    "t={} ms={} frames={} drawn={} shown={} dropped={} none={} full={} failed={} err={:08x} badlists={} words={} groups={} draws={} skipped={} missing={:04x} idx={} pool={} corn={} unif={} us_walk={} us_group={} us_cull={} us_issue={} us_age={} at={} gaveup={}",
+                    "t={} ms={} frames={} drawn={} shown={} dropped={} none={} full={} failed={} err={:08x} badlists={} words={} groups={} draws={} skipped={} missing={:04x} idx={} pool={} corn={} unif={} us_walk={} us_group={} us_cull={} us_issue={} us_age={} at={} pauses={}",
                     now / 1000,
                     if last_us == 0 { 0 } else { (now - last_us) / 1000 },
                     n.frames.wrapping_sub(before.frames),
@@ -443,7 +471,12 @@ unsafe extern "C" fn report_thread(_args: u32, _argp: *mut c_void) -> i32 {
                     n.overflowed, n.failed, n.last_error, n.bad_lists,
                     n.words, n.groups, n.draws, n.skipped, n.missing, n.indices, n.pool, n.corners, n.uniforms,
                     n.us_walk, n.us_group, n.us_cull, n.us_issue, n.us_age, n.alive,
-                    GAVE_UP.load(Ordering::Relaxed) as u32
+                    PAUSES.load(Ordering::Relaxed)
+                ));
+                append(format_args!(
+                    "  why no_vertices={} no_texture={} no_corners={} | kept={} sources={} lost={} full={} | saves={} restores={} unsaved={} | gathered={} forgot={} tex={:08x} size={:04x} format={:06x} bytes={}",
+                    n.no_vertices, n.no_texture, n.no_corners, n.kept, n.sources, n.lost, n.full, n.saves, n.restores, n.unsaved,
+                    n.gathered, n.forgot, n.tex[0], n.tex[1], n.tex[2], n.tex[3]
                 ));
                 lines += 1;
             }
@@ -510,8 +543,9 @@ struct Display {
     state: u32,
     session: u32,
     errors: u32,
+    paused_at: u64,
 }
-static DISPLAY: SingleThreaded<Display> = SingleThreaded::new(Display { state: 0, session: 0, errors: 0 });
+static DISPLAY: SingleThreaded<Display> = SingleThreaded::new(Display { state: 0, session: 0, errors: 0, paused_at: 0 });
 
 unsafe fn call(patcher: *mut gxm::ShaderPatcher) -> i32 {
     let drawing = DRAWING.get();
@@ -557,6 +591,10 @@ pub(crate) fn render() -> bool {
         display.session = session;
         targets::clear_ge_shown();
     }
+    if GAVE_UP.load(Ordering::Relaxed) && sys::now_us() - display.paused_at > PAUSE_US {
+        display.errors = 0;
+        GAVE_UP.store(false, Ordering::Relaxed);
+    }
     if options::renderer_enabled() == 0 || !OPEN.load(Ordering::Acquire) || GAVE_UP.load(Ordering::Relaxed) {
         targets::clear_ge_shown();
         return false;
@@ -588,7 +626,10 @@ pub(crate) fn render() -> bool {
             display.errors += 1;
             if display.errors == MOST_ERRORS {
                 GAVE_UP.store(true, Ordering::Relaxed);
-                user_log::line(format_args!("ERROR: KZODG gave up after {} errors in a row, rc {:08x}", MOST_ERRORS, rc));
+                display.paused_at = sys::now_us();
+                if PAUSES.fetch_add(1, Ordering::Relaxed) == 0 {
+                    user_log::line(format_args!("ERROR: KZODG pauses for 5 s after {} errors in a row, rc {:08x} (kzodg.txt counts the next ones)", MOST_ERRORS, rc));
+                }
                 targets::clear_ge_shown();
                 return false;
             }

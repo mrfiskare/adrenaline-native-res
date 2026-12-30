@@ -13,12 +13,15 @@ typedef struct {
     uint8_t *surfaces, *slots;          /* mapped for the GPU, kz_live_bytes() each */
     uint8_t *cached;                    /* for the CPU alone */
     volatile uint32_t *notify;          /* two notification words */
+    int (*vram_ready)(uint32_t address); /* "list": whether that copy holds the KiB at `address`; asks for it if not. NULL: it always does */
 } KzLiveMemory;
 typedef struct {
     uint32_t frames, dropped, no_picture, overflowed, drawn, failed, last_error, bad_lists; /* since the start */
     uint32_t words, groups, draws, skipped, missing, indices, pool, corners, uniforms;    /* of the last one */
     uint32_t us_walk, us_group, us_cull, us_issue;
     uint32_t us_age;                    /* from the game's flip until the picture was given to the GPU */
+    uint32_t kept, sources, lost, full, saves, restores, unsaved; /* of the last one: bytes taken, runs drawn from a copy's source, reads of nothing, runs without room; since the start: contexts */
+    uint32_t no_vertices, no_texture, no_corners, gathered, forgot, tex[4]; /* `forgot`: how often the store for textures was emptied; why draws were left out; textures put together from several copies, and the last one: address, size, format and width, bytes */
     uint32_t alive;                     /* 100 * the drawing's place + the group */
 } KzLiveNumbers;
 
@@ -28,7 +31,9 @@ int kz_live_open(const KzLiveMemory *m);           /* starts the two threads */
 /* "list" */
 void kz_live_reset(void);                          /* another game, or a state was loaded */
 void kz_live_state(const uint32_t *words);         /* what the GE itself holds: core's event_ring.rs, GE_STATE_* */
-void kz_live_enqueue(uint32_t address, uint32_t stall, int32_t id, int head);
+void kz_live_enqueue(uint32_t address, uint32_t stall, int32_t id, int head, uint32_t context);
+void kz_live_save(uint32_t context);               /* sceGeSaveContext and sceGeRestoreContext */
+void kz_live_restore(uint32_t context);
 void kz_live_stall(int32_t id, uint32_t stall);
 void kz_live_called(uint32_t address, const uint32_t words[3]);
 void kz_live_flip(uint32_t address);               /* the frame that is shown now is complete */

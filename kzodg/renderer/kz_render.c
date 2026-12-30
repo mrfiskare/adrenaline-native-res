@@ -45,7 +45,7 @@ static struct {
 
 /* ---- memory ---- */
 
-typedef struct { const KzMemory *mem; const KzOut *out; const KzStats *stats; uint32_t write, transfer, waiting; KzCounts *counts; } Events;
+typedef struct { const KzMemory *mem; const KzOut *out; const KzStats *stats; uint32_t write, transfer, waiting, gathered; KzCounts *counts; } Events;
 
 static const uint8_t *guest(const KzMemory *m, uint32_t address, uint32_t *left) {
     address &= 0x3fffffffu;
@@ -83,6 +83,35 @@ static void events_until(Events *e, uint32_t at) {
     }
     while (e->transfer < e->stats->transfers && e->out->transfers[e->transfer].at < at) ++e->transfer;
 }
+/* With a running game nothing is written to video memory: what several copies, or one in
+ * rows, have brought by now is put together beside it, on top of what was there. */
+static const uint8_t *gather(Events *e, uint32_t a, uint32_t bytes, uint32_t *left) {
+    const uint32_t at = (e->gathered + 63u) & ~63u;
+    if (bytes > KZ_VRAM - a) bytes = KZ_VRAM - a;
+    *left = KZ_VRAM - a;
+    if (at + bytes > e->mem->gather_bytes) return e->mem->vram + a;
+    uint8_t *const all = e->mem->gather + at;
+    e->gathered = at + bytes;
+    kz_fetch(all, e->mem->vram + a, bytes);
+    for (uint32_t i = 0; i < e->transfer; ++i) {
+        const KzTransfer *t = &e->out->transfers[i];
+        const uint32_t to = t->to & (KZ_VRAM - 1u);
+        if ((t->to & 0x0f800000u) != 0x04000000u || a >= to + t->to_pitch * (t->rows - 1u) + t->row || to >= a + bytes) continue;
+        const int whole = t->row == t->to_pitch && t->row == t->from_pitch;
+        const uint32_t rows = whole ? 1u : t->rows, row = whole ? t->row * t->rows : t->row;
+        for (uint32_t y = 0; y < rows; ++y) {
+            const uint32_t begin = to + y * t->to_pitch, low = begin > a ? begin : a, high = begin + row < a + bytes ? begin + row : a + bytes;
+            if (low >= high) continue;
+            uint32_t there;
+            const uint8_t *from = guest(e->mem, t->from + y * t->from_pitch + (low - begin), &there);
+            if (from && there >= high - low) kz_fetch(all + (low - a), from, high - low);
+        }
+    }
+    ++R.change; /* the same place may hold something else for the next draw */
+    ++e->counts->gathered;
+    *left = bytes;
+    return all;
+}
 /* Where the `bytes` at a guest address really come from: what a transfer has
  * just brought from RAM in one piece is read there, and never copied. */
 static const uint8_t *source(Events *e, uint32_t address, uint32_t bytes, uint32_t *left, uint32_t *origin) {
@@ -98,7 +127,18 @@ static const uint8_t *source(Events *e, uint32_t address, uint32_t bytes, uint32
                 *origin = (t->from & 0x3fffffffu) + (a - to);
                 return guest(e->mem, *origin, left);
             }
-            if (e->mem->live) break;
+            if (e->mem->live) {
+                /* A texture is often larger than what the game fills and draws of it. */
+                if (whole && a >= to && (to + size - a) * 2u >= bytes && (t->from & 0x3f800000u) != 0x04000000u) {
+                    const uint8_t *from;
+                    *origin = (t->from & 0x3fffffffu) + (a - to);
+                    from = guest(e->mem, *origin, left);
+                    if (*left > to + size - a) *left = to + size - a;
+                    return from;
+                }
+                *origin = address;
+                return gather(e, a, bytes, left);
+            }
             const uint64_t before = sceKernelGetProcessTimeWide();
             settle(e, e->transfer);
             e->counts->us_replay += (uint32_t)(sceKernelGetProcessTimeWide() - before);
@@ -181,6 +221,8 @@ static int texture_made(Events *e, const uint32_t *r, int check, SceGxmTexture *
     };
     KzCounts *c = e->counts;
     ++c->looked_up;
+    e->gathered = 0;
+    const uint32_t gathered = c->gathered;
     KzTexLevel level[LEVELS];
     const uint8_t *from[LEVELS];
     uint32_t have[LEVELS], origin[LEVELS], n = 1u, filter = r[0xc6];
@@ -195,6 +237,10 @@ static int texture_made(Events *e, const uint32_t *r, int check, SceGxmTexture *
         if (i && (t->w != (level[i - 1].w > 1u ? level[i - 1].w / 2u : 1u) || t->h != (level[i - 1].h > 1u ? level[i - 1].h / 2u : 1u))) { n = i; break; }
         from[i] = source(e, (r[0xa0 + i] & 0xfffff0u) | (r[0xa8 + i] & 0x0f0000u) << 8, kz_tex_source_bytes(t), &have[i], &origin[i]);
         if (!from[i]) { if (!i) return -1; n = i; break; }
+    }
+    if (c->gathered != gathered) {
+        c->tex[0] = (r[0xa0] & 0xfffff0u) | (r[0xa8] & 0x0f0000u) << 8; c->tex[1] = r[0xb8] & 0xffffu;
+        c->tex[2] = format << 16 | (r[0xa8] & 0x7ffu); c->tex[3] = kz_tex_source_bytes(&level[0]);
     }
     const uint32_t indexed = format >= 4u && format <= 7u, wide = kz_tex_out_bytes(format) << WIDE(format);
     const uint32_t sets = format == 4u && (r[0xc2] >> 8 & 1u) ? n : 1u;
@@ -643,7 +689,7 @@ int kz_render_scene(const KzTarget *to, const KzMemory *mem, const KzOut *out, c
     SceGxmContext *ctx = to->ctx;
     static KzPixel p; /* the drawing thread's alone */
     static KzVertex v;
-    Events e = { mem, out, stats, 0, 0, 0, c };
+    Events e = { mem, out, stats, 0, 0, 0, 0, c };
     memset(c, 0, sizeof *c);
     memset(&p, 0, sizeof p);
     memset(&v, 0, sizeof v);
@@ -762,8 +808,9 @@ int kz_render_scene(const KzTarget *to, const KzMemory *mem, const KzOut *out, c
             events_until(&e, g->at);
             c->us_replay += (uint32_t)(sceKernelGetProcessTimeWide() - a);
         } else events_until(&e, g->at);
-        const uint8_t *base = g->kind != KZ_TRIANGLES ? out->corner + g->base : mem->ram + (g->base - KZ_RAM_BASE);
-        if (g->kind == KZ_TRIANGLES && (g->base < KZ_RAM_BASE || g->base - KZ_RAM_BASE >= mem->ram_bytes)) { ++c->skipped; continue; }
+        uint32_t left = 0;
+        const uint8_t *base = g->kind != KZ_TRIANGLES ? out->corner + g->base : kz_there(out, mem->ram, mem->ram_bytes, KZ_RAM_BASE, g->base, &left);
+        if (!base) { ++c->skipped; ++c->no_vertices; continue; }
 
         const uint64_t began = to->timed ? sceKernelGetProcessTimeWide() : 0;
         const int some = g->near_end && (g->near || g->near_end < g->count || g->clear[1]);
@@ -884,7 +931,7 @@ int kz_render_scene(const KzTarget *to, const KzMemory *mem, const KzOut *out, c
             }
             if ((own != 0u) != was_own) todo |= KZ_VERTEX;
             was_own = own != 0u;
-            if (bad == -1 || bad == -8) { ++c->skipped; todo |= KZ_PIXEL | KZ_TEXTURE; continue; } /* outside what was recorded */
+            if (bad == -1 || bad == -8) { ++c->skipped; ++c->no_texture; todo |= KZ_PIXEL | KZ_TEXTURE; continue; } /* outside what was recorded */
             if (bad) KZ_FAIL(-30 + bad);
             sceGxmSetFragmentTexture(ctx, 0, &t);
             todo &= ~(uint32_t)KZ_TEXTURE;
@@ -923,7 +970,7 @@ int kz_render_scene(const KzTarget *to, const KzMemory *mem, const KzOut *out, c
         if (g->kind == KZ_LINES || (g->kind == KZ_SPRITES && !(vtype >> 23 & 1u))) {
             used = (used + 15u) & ~15u;
             const uint32_t bytes = kz_corners(g->kind, (const float (*)[4])v.draw, g->vtype, g->size, base, g->count / 6u, to->uniforms + used, used < to->uniform_bytes ? to->uniform_bytes - used : 0u, &vtype, &step, &screen);
-            if (!bytes) { ++c->skipped; todo |= KZ_VERTEX; continue; }
+            if (!bytes) { ++c->skipped; ++c->no_corners; todo |= KZ_VERTEX; continue; }
             base = to->uniforms + used;
             used = (used + bytes + 15u) & ~15u;
             /* Their positions are floats now, and through mode's needs no turn of the depth any more. */

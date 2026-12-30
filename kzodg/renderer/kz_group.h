@@ -24,6 +24,7 @@ enum { KZ_WORLD = 1, KZ_VIEW = 2, KZ_PROJ = 4, KZ_TGEN = 8, KZ_BONE = 16, KZ_STA
     KZ_PIXEL = 64, KZ_TEXTURE = 128, KZ_VERTEX = 256, KZ_LIGHT = 512 /* KZ_STATE's parts, by who reads them */ };
 enum { KZ_ASKS_VRAM = 1 /* a texture in video memory */, KZ_ASKS_ALPHA = 2 /* blending by the stored alpha */ };
 enum { KZ_CLEAR = 4 };
+enum { KZ_OWN_BASE = 0x0c000000 /* no PSP has memory there: KzOut.kept */ };
 enum { KZ_TRIANGLES = 0, KZ_SPRITES, KZ_LINES /* and points */, KZ_OWN /* triangles whose vertices had to be made */ };
 enum {
     KZ_POOL_STATE = 0xf4, /* registers up to 0xf3 are kept with a group */
@@ -76,6 +77,7 @@ typedef struct {
     uint32_t *pool;   uint32_t pool_cap;
     uint8_t *corner;  uint32_t corner_cap; /* the vertices of sprites, lines and KZ_OWN */
     uint32_t *done; /* or NULL. For another core that goes on with the groups meanwhile: how many are finished, and KZ_ALL_DONE once it is all */
+    const uint8_t *kept; uint32_t kept_bytes; /* vertices and indices taken before the game wrote others there (kz_keep.h), at KZ_OWN_BASE */
 } KzOut;
 #define KZ_ALL_DONE 0x80000000u
 
@@ -243,6 +245,17 @@ static inline const uint8_t *kz_near_copy(uint8_t *room, uint32_t room_bytes, co
     return room + lead;
 }
 
+/* Vertices and indices from guest address `a` on, and how much memory is left there. */
+static inline const uint8_t *kz_there(const KzOut *out, const uint8_t *ram, uint32_t ram_bytes, uint32_t ram_base, uint32_t a, uint32_t *left) {
+    const uint8_t *from = ram;
+    uint32_t off = a - ram_base, bytes = ram_bytes;
+    if (a >= KZ_OWN_BASE) { from = out->kept; off = a - KZ_OWN_BASE; bytes = out->kept_bytes; }
+    else if (a < ram_base) return NULL;
+    if (off >= bytes) return NULL;
+    *left = bytes - off;
+    return from + off;
+}
+
 static inline void kz_group(const uint32_t *list, uint32_t words, const uint8_t *mem, uint32_t mem_len,
                              uint32_t ram_base, uint32_t target, int small_step,
                              KzWork *work, const KzOut *out, KzStats *stats) {
@@ -341,9 +354,11 @@ static inline void kz_group(const uint32_t *list, uint32_t words, const uint8_t 
         const uint8_t *ip = NULL;
         uint32_t most = cnt - 1u;
         if (it) {
-            const uint32_t bytes = cnt * (it == 1u ? 1u : 2u), off = iaddr - ram_base;
-            if (it == 3u || iaddr < ram_base || off > mem_len || bytes > mem_len - off || (it == 2u && (off & 1u))) { stats->bad_index++; continue; }
-            ip = kz_near_copy(work->index, sizeof work->index, mem + off, bytes);
+            const uint32_t bytes = cnt * (it == 1u ? 1u : 2u);
+            uint32_t left = 0;
+            const uint8_t *const from = it == 3u ? NULL : kz_there(out, mem, mem_len, ram_base, iaddr, &left);
+            if (!from || bytes > left || (it == 2u && (iaddr & 1u))) { stats->bad_index++; continue; }
+            ip = kz_near_copy(work->index, sizeof work->index, from, bytes);
             most = 0;
             if (it == 1u) { for (uint32_t k = 0; k < cnt; ++k) if (ip[k] > most) most = ip[k]; }
             else { const uint16_t *p = (const uint16_t *)(const void *)ip; for (uint32_t k = 0; k < cnt; ++k) if (p[k] > most) most = p[k]; }
@@ -356,9 +371,10 @@ static inline void kz_group(const uint32_t *list, uint32_t words, const uint8_t 
         uint32_t flat = 0;
         if (type >= 3u && type <= 5u && !(st->regs[0x50] & 1u) && ((vt >> 2 & 7u) || ((vt >> 5 & 3u) && (st->regs[0x17] & 1u) && !(vt >> 23 & 1u)))) flat = 1;
         if (mixed || flat || type < 3u || type == 6u || curve) {
-            const uint32_t off = vaddr - ram_base;
-            if (vaddr < ram_base || off > mem_len || (most + 1u) * given > mem_len - off) { stats->bad_index++; continue; }
-            vertices = (most + 1u) >> 3 <= cnt ? kz_near_copy(work->vertices, sizeof work->vertices, mem + off, (most + 1u) * given) : mem + off;
+            uint32_t left = 0;
+            const uint8_t *const from = kz_there(out, mem, mem_len, ram_base, vaddr, &left);
+            if (!from || (most + 1u) * given > left) { stats->bad_index++; continue; }
+            vertices = (most + 1u) >> 3 <= cnt ? kz_near_copy(work->vertices, sizeof work->vertices, from, (most + 1u) * given) : from;
         }
 #define KZ_INDEX(k) (it == 0u ? (k) : it == 1u ? (uint32_t)ip[k] : (uint32_t)((const uint16_t *)(const void *)ip)[k])
         KzFormat f = { 0 };
@@ -493,7 +509,7 @@ static inline void kz_group(const uint32_t *list, uint32_t words, const uint8_t 
                 /* From the start of a window of its own size in memory, not from its first vertex:
                  * most neighbours then share a stream, and a stream is most of what a draw costs. */
                 const uint32_t k = vaddr >> kz_shift(step) & (KZ_WINDOW - 1u), back = k << kz_shift(step);
-                if (vaddr - ram_base >= back && k + most * times <= 65535u) { start = k; n->base = vaddr - back; }
+                if (vaddr - (vaddr >= KZ_OWN_BASE ? (uint32_t)KZ_OWN_BASE : ram_base) >= back && k + most * times <= 65535u) { start = k; n->base = vaddr - back; }
             }
         }
 

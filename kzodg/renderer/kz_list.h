@@ -6,7 +6,7 @@
 #ifndef KZODG_LIST_H
 #define KZODG_LIST_H
 
-#include "kz_group.h"
+#include "kz_keep.h"
 
 enum { KZ_CALLS = 32, KZ_LOOK = 64 /* words read at once */ };
 typedef enum { KZ_STALLED = 0, KZ_FINISHED, KZ_PAUSED, KZ_BAD_ADDRESS, KZ_NO_ROOM, KZ_TOO_LONG } KzWalk;
@@ -16,7 +16,8 @@ typedef struct {
     uint32_t offset;
     uint32_t depth, plain_depth; /* plain_depth: calls since the last signal call; the GE nests only two */
     struct { uint32_t pc, offset, base, plain_depth; uint8_t signal; } from[KZ_CALLS];
-    uint8_t pausing, paused;
+    uint8_t pausing, paused, saved;
+    uint32_t context;            /* where the GE keeps its state while this list runs; 0: nowhere */
 } KzList;
 
 /* What the GE holds when a list goes on from the one before. A flat list starts with it,
@@ -35,6 +36,10 @@ typedef struct {                 /* belongs to the GE, not to one list */
     uint32_t base;
     uint32_t told;               /* the BASE that is in the flat list; ~0: none */
     uint32_t *out, words, room;
+    KzKeep *keep;                /* or NULL: a recording, whose memory stays as it is */
+    uint32_t vaddr, iaddr;       /* with `keep`: the GE's, */
+    uint32_t told_v, told_i;     /* and where who reads the flat list has them; ~0: nowhere */
+    uint32_t vtype, size, it;    /* the last draw's format */
 } KzFlat;
 
 static inline void kz_list_start(KzList *l, uint32_t address, uint32_t stall) {
@@ -43,7 +48,7 @@ static inline void kz_list_start(KzList *l, uint32_t address, uint32_t stall) {
 }
 /* A new flat list. The GE's BASE goes on. */
 static inline void kz_flat_start(KzFlat *f, uint32_t *out, uint32_t room) {
-    f->out = out; f->room = room; f->words = 0; f->told = ~0u;
+    f->out = out; f->room = room; f->words = 0; f->told = f->told_v = f->told_i = ~0u;
     if (room) out[f->words++] = 0x13000000u;
 }
 
@@ -62,7 +67,7 @@ static inline void kz_ge_matrix(KzGe *g, uint32_t op, uint32_t word) {
 }
 /* Whether a register's command may simply be given again. */
 static inline int kz_ge_plain(uint32_t op) {
-    return op > 0x14u && op != 0x2au && op != 0x2bu && (op < 0x3au || op > 0x41u) && op != 0xc4u && op != 0xcbu && op != 0xccu && op != 0xeau && op < 0xf0u;
+    return (op == 0x12u || op > 0x14u) && op != 0x2au && op != 0x2bu && (op < 0x3au || op > 0x41u) && op != 0xc4u && op != 0xcbu && op != 0xccu && op != 0xeau && op < 0xf0u;
 }
 enum { KZ_GE_WORDS = 256 + 160 };
 /* The commands that bring the GE to `g`. */
@@ -95,10 +100,58 @@ static inline void kz_ge_from(KzGe *g, KzFlat *f, const uint32_t *w) {
     for (uint32_t i = 0; i < 12u; ++i) g->tgen[i] = *m++ & 0xffffffu;
 }
 
+/* An address a list goes to: there and readable. */
+static inline const uint8_t *kz_list_at(KzFlat *f, uint32_t at, uint32_t *bytes, const uint8_t *ram, uint32_t ram_base, uint32_t ram_bytes) {
+    if (f->keep) { const KzMoved *m; return (at & 3u) ? NULL : kz_keep_view(f->keep, ram, ram_base, ram_bytes, at, bytes, &m); }
+    const uint8_t *const p = (const uint8_t *)kz_list_words(at, 1, ram, ram_base, ram_bytes);
+    if (p && ram_bytes - (at - ram_base) < *bytes) *bytes = ram_bytes - (at - ram_base);
+    return p;
+}
+static inline int kz_list_there(KzFlat *f, uint32_t at, const uint8_t *ram, uint32_t ram_base, uint32_t ram_bytes) {
+    uint32_t bytes = 4;
+    return kz_list_at(f, at, &bytes, ram, ram_base, ram_bytes) != NULL;
+}
+/* A draw of a running game: takes what won't stay, and says where its vertices are now. */
+static inline uint32_t kz_flat_draw(KzFlat *f, uint32_t *out, uint32_t n, uint32_t word, const uint32_t *regs, const uint8_t *ram, uint32_t ram_base, uint32_t ram_bytes) {
+    const uint32_t vt = regs[0x12] & 0xffffffu, op = word >> 24, cnt = op == 4u ? word & 0xffffu : (word & 255u) * (word >> 8 & 255u);
+    if (vt != f->vtype || !f->size) { f->it = 0; f->size = kzodg_cpu_vtype_size(vt, &f->it); f->vtype = vt; }
+    const uint32_t it = f->it, wide = it == 1u ? 1u : 2u;
+    uint32_t v = f->vaddr, i = f->iaddr, most = cnt;
+    if (cnt && f->size) {
+        if (it == 1u || it == 2u) {
+            i = kz_keep_run(f->keep, i, cnt * wide, 0, ram, ram_base, ram_bytes);
+            const KzOut kept = { .kept = f->keep->room, .kept_bytes = f->keep->bytes };
+            uint32_t left = 0;
+            const uint8_t *p = kz_there(&kept, ram, ram_bytes, ram_base, i, &left);
+            most = 0;
+            if (p && left >= cnt * wide && !(it == 2u && (i & 1u))) {
+                p = kz_near_copy(f->keep->index, sizeof f->keep->index, p, cnt * wide);
+                if (it == 1u) { for (uint32_t k = 0; k < cnt; ++k) if (p[k] >= most) most = p[k] + 1u; }
+                else { const uint16_t *q = (const uint16_t *)(const void *)p; for (uint32_t k = 0; k < cnt; ++k) if (q[k] >= most) most = q[k] + 1u; }
+            }
+        }
+        const uint32_t bytes = most * f->size;
+        v = kz_keep_run(f->keep, v, bytes, (vt >> 7 & 3u) == 3u && !(vt >> 5 & 3u) && !(vt >> 9 & 3u) && bytes <= KZ_WORKED_OUT, ram, ram_base, ram_bytes);
+    }
+    if (v != f->told_v) {
+        if (v >> 24 != f->told) { f->told = v >> 24; out[n++] = 0x10000000u | f->told << 16; }
+        out[n++] = 0x01000000u | (v & 0xffffffu);
+    }
+    if (it && i != f->told_i) {
+        if (i >> 24 != f->told) { f->told = i >> 24; out[n++] = 0x10000000u | f->told << 16; }
+        out[n++] = 0x02000000u | (i & 0xffffffu);
+    }
+    f->told_v = v;
+    if (it) { f->told_i = i + cnt * wide; f->iaddr += cnt * wide; }
+    else { f->told_v = v + cnt * f->size; f->vaddr += cnt * f->size; }
+    out[n++] = word;
+    return n;
+}
+
 /* Until the list stalls or ends. It can go on later, with another stall. */
 static inline KzWalk kz_walk(KzList *l, KzFlat *f, const uint8_t *ram, uint32_t ram_base, uint32_t ram_bytes, uint32_t most) {
-    enum { KEEP = 0, SPECIAL = 1, MATRIX = 2 };
-    static const uint8_t kinds[256] = { [0x01] = SPECIAL, [0x02] = SPECIAL, [0x07] = SPECIAL, [0x08] = SPECIAL, [0x09] = SPECIAL, [0x0a] = SPECIAL, [0x0b] = SPECIAL,
+    enum { KEEP = 0, SPECIAL = 1, MATRIX = 2, DRAW = 3, COPY = 4 };
+    static const uint8_t kinds[256] = { [0x04] = DRAW, [0x05] = DRAW, [0x06] = DRAW, [0xea] = COPY, [0x01] = SPECIAL, [0x02] = SPECIAL, [0x07] = SPECIAL, [0x08] = SPECIAL, [0x09] = SPECIAL, [0x0a] = SPECIAL, [0x0b] = SPECIAL,
         [0x0c] = SPECIAL, [0x0e] = SPECIAL, [0x0f] = SPECIAL, [0x10] = SPECIAL, [0x13] = SPECIAL, [0x14] = SPECIAL,
         [0x2a] = MATRIX, [0x2b] = MATRIX, [0x3a] = MATRIX, [0x3b] = MATRIX, [0x3c] = MATRIX, [0x3d] = MATRIX, [0x3e] = MATRIX, [0x3f] = MATRIX, [0x40] = MATRIX, [0x41] = MATRIX, [0xc4] = MATRIX };
     static KzGe nobody;
@@ -111,12 +164,19 @@ static inline KzWalk kz_walk(KzList *l, KzFlat *f, const uint8_t *ram, uint32_t 
         if (l->pc == l->stall) KZ_WALK_END(KZ_STALLED);
         uint32_t count = KZ_LOOK;
         if (l->stall > l->pc && (l->stall - l->pc) / 4u < count) count = (l->stall - l->pc) / 4u;
-        const uint32_t *from = kz_list_words(l->pc, 1, ram, ram_base, ram_bytes);
-        if (!from || !count) KZ_WALK_END(KZ_BAD_ADDRESS);
-        const uint32_t left = (ram_bytes - (l->pc - ram_base)) / 4u;
-        if (left < count) count = left;
-        if (n + 2u * count > f->room) KZ_WALK_END(KZ_NO_ROOM); /* an address may need a BASE before it */
-        const uint32_t *w = (const uint32_t *)(const void *)kz_near_copy((uint8_t *)near, sizeof near, (const uint8_t *)from, count * 4u);
+        uint32_t bytes = count * 4u;
+        const uint8_t *from = count ? kz_list_at(f, l->pc, &bytes, ram, ram_base, ram_bytes) : NULL;
+        if (!from && f->keep && l->depth && count) { /* the rest of a sublist is nowhere: go on after it */
+            ++f->keep->lost;
+            --l->depth;
+            l->pc = l->from[l->depth].pc; l->offset = l->from[l->depth].offset; l->plain_depth = l->from[l->depth].plain_depth;
+            if (l->from[l->depth].signal) f->base = l->from[l->depth].base;
+            continue;
+        }
+        if (!from || bytes < 4u) KZ_WALK_END(KZ_BAD_ADDRESS);
+        count = bytes / 4u;
+        if (n + 5u * count > f->room) KZ_WALK_END(KZ_NO_ROOM); /* an address may need a BASE before it */
+        const uint32_t *w = (const uint32_t *)(const void *)kz_near_copy((uint8_t *)near, sizeof near, from, count * 4u);
         for (uint32_t k = 0; k < f->calleds; ++k) if (f->called[k].address == l->pc) {
             w = memcpy(near, f->called[k].words, 12);
             if (count > 3u) count = 3u;
@@ -126,10 +186,23 @@ static inline KzWalk kz_walk(KzList *l, KzFlat *f, const uint8_t *ram, uint32_t 
             const uint32_t word = w[i], op = word >> 24, val = word & 0xffffffu, pc = l->pc + i * 4u;
             if (kinds[op] == KEEP) { ge->regs[op] = out[n++] = word; continue; }
             if (kinds[op] == MATRIX) { out[n++] = word; kz_ge_matrix(ge, op, word); continue; }
+            if (kinds[op] == DRAW) {
+                if (f->keep) n = kz_flat_draw(f, out, n, word, ge->regs, ram, ram_base, ram_bytes);
+                else ge->regs[op] = out[n++] = word;
+                continue;
+            }
+            if (kinds[op] == COPY) {
+                ge->regs[op] = out[n++] = word;
+                if (!f->keep) continue;
+                kz_keep_transfer(f->keep, ge->regs, word, ram, ram_base, ram_bytes);
+                count = i + 1u; next = pc + 4u; /* what comes next may be what was copied */
+                break;
+            }
             uint32_t to = 0;
             switch (op) {
             case 0x01: case 0x02: {
                 const uint32_t at = ((f->base | val) + l->offset) & 0x0fffffffu, high = at >> 24;
+                if (f->keep) { if (op == 1u) f->vaddr = at; else f->iaddr = at; continue; } /* said with the draw */
                 if (high != f->told) { out[n++] = 0x10000000u | high << 16; f->told = high; }
                 out[n++] = op << 24 | (at & 0xffffffu);
                 continue;
@@ -137,10 +210,12 @@ static inline KzWalk kz_walk(KzList *l, KzFlat *f, const uint8_t *ram, uint32_t 
             case 0x10: f->base = (val & 0x0f0000u) << 8; continue;
             case 0x13: l->offset = val << 8; continue;
             case 0x14: l->offset = pc; continue;
-            case 0x08: to = ((f->base | (val & 0xfffffcu)) + l->offset) & 0x0fffffffu; next = to; break;
+            case 0x08: to = ((f->base | (val & 0xfffffcu)) + l->offset) & 0x0fffffffu; next = to;
+                if (f->keep && l->depth <= 1u) kz_keep_jump(f->keep, pc, to);
+                break;
             case 0x0a:
                 to = ((f->base | (val & 0xfffffcu)) + l->offset) & 0x0fffffffu;
-                if (l->plain_depth >= 2u || l->depth == KZ_CALLS || !kz_list_words(to, 1, ram, ram_base, ram_bytes)) continue;
+                if (l->plain_depth >= 2u || l->depth == KZ_CALLS || !kz_list_there(f, to, ram, ram_base, ram_bytes)) continue;
                 l->from[l->depth].pc = pc + 4u; l->from[l->depth].offset = l->offset; l->from[l->depth].plain_depth = l->plain_depth; l->from[l->depth].signal = 0;
                 ++l->depth; ++l->plain_depth;
                 next = to;
@@ -153,8 +228,9 @@ static inline KzWalk kz_walk(KzList *l, KzFlat *f, const uint8_t *ram, uint32_t 
                 if (l->from[l->depth].signal) f->base = l->from[l->depth].base;
                 break;
             case 0x0c: {
-                const uint32_t *p = kz_list_words(pc - 4u, 1, ram, ram_base, ram_bytes);
-                const uint32_t before = i ? w[i - 1u] : p ? *p : 0u;
+                uint32_t one = 4, before = i ? w[i - 1u] : 0u;
+                const uint8_t *p = i ? NULL : kz_list_at(f, pc - 4u, &one, ram, ram_base, ram_bytes);
+                if (p) memcpy(&before, p, 4);
                 if (before >> 24 == 0x0fu) {
                     l->pc = pc + 4u;
                     if (l->pausing) { l->pausing = 0; l->paused = 1; KZ_WALK_END(KZ_PAUSED); }
@@ -166,7 +242,7 @@ static inline KzWalk kz_walk(KzList *l, KzFlat *f, const uint8_t *ram, uint32_t 
                 if (what == 0x12u) goto back;
                 if (what < 0x10u || what > 0x16u) continue;
                 to = (what <= 0x11u ? target : what <= 0x14u ? pc - 4u + target : ((f->base | target) + l->offset)) & 0x0fffffffu;
-                if (!kz_list_words(to, 1, ram, ram_base, ram_bytes)) continue;
+                if (!kz_list_there(f, to, ram, ram_base, ram_bytes)) continue;
                 if (what == 0x11u || what == 0x14u || what == 0x16u) {
                     if (l->depth == KZ_CALLS) continue;
                     l->from[l->depth].pc = pc + 4u; l->from[l->depth].offset = l->offset; l->from[l->depth].plain_depth = l->plain_depth;

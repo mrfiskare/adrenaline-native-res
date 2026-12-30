@@ -153,7 +153,7 @@ static int looking(SceSize bytes, void *data) {
     }
 }
 static int issue(Slot *s, unsigned color, int check, int timed, KzCounts *c) {
-    const KzMemory m = { S.ram.ptr, S.h.memory, S.vram, S.writes, S.h.writes, S.blobs, S.h.blobs, 0 };
+    const KzMemory m = { S.ram.ptr, S.h.memory, S.vram, S.writes, S.h.writes, S.blobs, S.h.blobs, 0, NULL, 0 };
     ++S.pictures;
     const SceGxmNotification v = { .address = S.nv, .value = S.pictures }, f = { .address = S.nf, .value = S.pictures };
     const KzTarget t = { g_gpu.ctx, S.rt, &S.surface[color], &S.surface[2], S.color[color].ptr, S.color[2].ptr, &S.ds, s->uniforms.ptr, UNIFORMS, check, timed, S.fill, 0, &v, &f };
@@ -225,7 +225,7 @@ static int open_all(void) {
         if ((rc = probe_alloc_block("kz-index", INDICES * 2u, PROBE_MEM_MAIN_RW, &s->index, NULL)) != 0) return rc;
         if ((rc = probe_alloc_block("kz-corner", CORNERS, PROBE_MEM_MAIN_RW, &s->corner, NULL)) != 0) return rc;
         if ((rc = probe_alloc_block("kz-uniform", UNIFORMS, PROBE_MEM_MAIN_RW, &s->uniforms, NULL)) != 0) return rc;
-        s->out = (KzOut){ s->transfers, TRANSFERS, s->groups, GROUPS, s->index.ptr, INDICES, s->pool, POOL, s->corner.ptr, CORNERS, NULL };
+        s->out = (KzOut){ s->transfers, TRANSFERS, s->groups, GROUPS, s->index.ptr, INDICES, s->pool, POOL, s->corner.ptr, CORNERS, NULL, NULL, 0 };
     }
     if ((rc = probe_alloc_block("kz-texels", TEXELS, PROBE_MEM_MAIN_RW, &S.texels, NULL)) != 0) return rc;
     if ((rc = probe_alloc_block("kz-depth", KZ_PITCH * KZ_H * 4u, PROBE_MEM_MAIN_RW, &S.depth, NULL)) != 0) return rc;

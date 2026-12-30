@@ -15,7 +15,7 @@ static uint32_t pool[1u << 22];
 static uint8_t corner[1u << 20];
 static KzWork work;
 static KzTransfer transfers[4096];
-static const KzOut out = { transfers, 4096, groups, 16384, indices, 1u << 20, pool, 1u << 22, corner, sizeof corner, NULL };
+static const KzOut out = { transfers, 4096, groups, 16384, indices, 1u << 20, pool, 1u << 22, corner, sizeof corner, NULL, NULL, 0 };
 
 static uint32_t rnd(void) { static uint32_t s = 1; s ^= s << 13; s ^= s >> 17; s ^= s << 5; return s; }
 
@@ -481,8 +481,79 @@ static void lists(void) {
     printf("lists: %u words compared, finished %u, paused %u, out of memory %u, endless %u\n", all, ends[KZ_FINISHED], ends[KZ_PAUSED], ends[KZ_BAD_ADDRESS], ends[KZ_TOO_LONG]);
 }
 
+/* A game that brings each model's list and vertices into one place in video memory and calls
+ * them there, writes other vertices into its list, and all of it anew once it is done. */
+static int k_asked;
+static int k_ready(uint32_t address) { (void)address; ++k_asked; return 0; }
+static void keeps(void) {
+    enum { MODELS = 40, SIZE = 24, VERTS = 9, BYTES = 4u * 1024u * 1024u, ROOM = 512 * 1024, PLACE = 0x04161800 };
+    static uint8_t ram[BYTES] __attribute__((aligned(16))), room[ROOM] __attribute__((aligned(16))), vram[2u * 1024u * 1024u];
+    static KzKeep keep; static KzWork w; static uint32_t flat[60000];
+    static KzGe ge;
+    uint32_t taken = 0, sources = 0;
+    memset(&keep, 0, sizeof keep); keep.vram = vram; keep.vram_ready = k_ready;
+    KzFlat f = { .ge = &ge };
+    for (uint32_t frame = 0; frame < 6u; ++frame) {
+        uint32_t *l = (uint32_t *)(void *)ram, n = 0;
+        float want[2 * MODELS];
+        l[n++] = 0x9c000000u; l[n++] = 0x9d040200u; /* draws to 0x04000000 */
+        l[n++] = 0x12000180u | 0x1cu | 0x60u; /* 8888, float normals and positions: 28 bytes, a model's */
+        l[n++] = 0x10080000u;
+        for (uint32_t m = 0; m < MODELS; ++m) {
+            /* In RAM from 1 MiB on: a list (4 words), then its vertices. The last model is another each frame. */
+            const uint32_t at = 0x100000u + m * 0x1000u, bytes = 16u + 28u * VERTS + 4u;
+            uint32_t *q = (uint32_t *)(void *)(ram + at);
+            q[0] = 0x10040000u; q[1] = 0x01000000u | ((PLACE + 16u) & 0xffffffu); q[2] = 0x04030000u | VERTS; q[3] = 0x0b000000u;
+            want[2u * m] = (float)(m + 1u) + (m == MODELS - 1u ? 1000.0f * (float)(frame + 1u) : 0.0f);
+            for (uint32_t v = 0; v < VERTS; ++v) { memset(ram + at + 16u + 28u * v, 0, 28u); memcpy(ram + at + 16u + 28u * v + 16u, &want[2u * m], 4); }
+            l[n++] = 0xb2000000u | ((0x08000000u + at) & 0xfffff0u); l[n++] = 0xb3080000u | bytes / 4u;
+            l[n++] = 0xb4000000u | (PLACE & 0xfffff0u); l[n++] = 0xb5040000u | bytes / 4u;
+            l[n++] = 0xeb000000u; l[n++] = 0xec000000u; l[n++] = 0xee000000u | (bytes / 4u - 1u); l[n++] = 0xea000001u;
+            l[n++] = 0x10040000u; l[n++] = 0x0a000000u | (PLACE & 0xffffffu); l[n++] = 0x10080000u;
+            /* And vertices in the list itself, jumped over. */
+            const uint32_t over = n + 1u + 7u * 3u;
+            l[n++] = 0x08000000u | over * 4u;
+            want[2u * m + 1u] = -(float)(m + 1u) - 0.5f * (float)frame;
+            for (uint32_t v = 0; v < 3u; ++v, n += 7u) { memset(l + n, 0, 28); memcpy(l + n + 4u, &want[2u * m + 1u], 4); }
+            l[n++] = 0x01000000u | (over - 21u) * 4u; l[n++] = 0x04030003u;
+        }
+        l[n++] = 0x0f000000u; l[n++] = 0x0c000000u;
+        KzList list;
+        f.keep = &keep;
+        kz_keep_frame(&keep, room, ROOM);
+        kz_flat_start(&f, flat, 60000);
+        kz_list_start(&list, 0x08000000u, 0);
+        assert(kz_walk(&list, &f, ram, 0x08000000u, BYTES, 100000u) == KZ_FINISHED && !keep.lost && !keep.full);
+        memset(ram, 0xee, n * 4u); /* the next frame's list */
+        memset(ram + 0x100000u + (MODELS - 1u) * 0x1000u, 0xee, 0x1000u);
+        KzOut o = out; KzStats st;
+        o.kept = room; o.kept_bytes = ROOM;
+        kz_group(flat, f.words, ram, BYTES, 0x08000000u, 0, 1, &w, &o, &st);
+        assert(st.prims == 2u * MODELS && !st.bad_index && !st.overflow);
+        uint32_t seen = 0;
+        for (uint32_t i = 0; i < st.groups; ++i) for (uint32_t k = 0; k < groups[i].count; ++k) {
+            uint32_t left; float x;
+            const uint8_t *p = kz_there(&o, ram, BYTES, 0x08000000u, groups[i].base, &left);
+            memcpy(&x, p + (uint32_t)indices[groups[i].first + k] * groups[i].step + 16u, 4);
+            const uint32_t which = seen < MODELS * 12u ? seen / 12u * 2u + (seen % 12u >= 9u) : 0u;
+            assert(x == want[which]);
+            ++seen;
+        }
+        assert(seen == MODELS * 12u);
+        if (frame) assert(keep.sources == MODELS - 1u); /* all but the one that changes stay where they are */
+        taken = keep.copied; sources = keep.sources;
+    }
+    /* A list in video memory that nothing brought there: asked for, and left out. */
+    uint32_t *l = (uint32_t *)(void *)ram;
+    l[0] = 0x10040000u; l[1] = 0x0a100000u; l[2] = 0x0f000000u; l[3] = 0x0c000000u;
+    KzList list;
+    kz_keep_frame(&keep, room, ROOM); kz_flat_start(&f, flat, 60000); kz_list_start(&list, 0x08000000u, 0);
+    assert(kz_walk(&list, &f, ram, 0x08000000u, BYTES, 1000u) == KZ_FINISHED && k_asked == 1);
+    printf("keeps: %u bytes taken, %u of %u models drawn from where they are\n", taken, sources, (unsigned)MODELS);
+}
+
 int main(int n, char **a) {
-    textures(); fast(); sprites(); blends(); places(); parts(); steps(); curves(); lists();
+    textures(); fast(); sprites(); blends(); places(); parts(); steps(); curves(); lists(); keeps();
     for (int i = 1; i < n; ++i) recording(a[i]);
     puts("kzodg renderer host tests pass");
     return 0;

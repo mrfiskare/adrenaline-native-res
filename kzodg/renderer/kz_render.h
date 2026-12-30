@@ -17,6 +17,7 @@ typedef struct {
     const KzWrite *writes; uint32_t write_count;
     const uint8_t *blobs; uint32_t blob_bytes;
     int live;                     /* the PSP draws along: its video memory is only read, and holds the frame's end */
+    uint8_t *gather; uint32_t gather_bytes; /* with `live`: for the CPU, a texture and what else one draw reads */
 } KzMemory;
 
 typedef struct {
@@ -25,6 +26,8 @@ typedef struct {
     uint32_t us_texture, us_vertex, us_pixel, us_draw, us_replay; /* replay: copies the PSP's own chip makes in a game */         /* only with KzTarget.timed */
     uint32_t own_pictures;                  /* scenes more, for a picture that is its own texture */
     uint32_t missing, skipped;              /* KZ_MISS_*, groups not drawn */
+    uint32_t no_vertices, no_texture, no_corners; /* why */
+    uint32_t gathered, tex[4];              /* what was put together from several copies, and the last such: address, size, format and width, bytes */
 } KzCounts;
 
 typedef struct {

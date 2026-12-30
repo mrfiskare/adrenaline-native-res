@@ -20,7 +20,7 @@ static int live(const char *tag, uint32_t picture) {
     if ((rc = probe_alloc_block("live-surfaces", bytes[0], PROBE_MEM_MAIN_RW, &surfaces, NULL)) != 0) return rc;
     if ((rc = probe_alloc_block("live-slots", bytes[1], PROBE_MEM_MAIN_RW, &slots, NULL)) != 0) return rc;
     probe_log("LIVE tag=%s surfaces=%u slots=%u cached=%u\n", tag, (unsigned)bytes[0], (unsigned)bytes[1], (unsigned)bytes[2]);
-    const KzLiveMemory m = { S.ram.ptr, S.h.memory, S.vram, surfaces.ptr, slots.ptr, cached, sceGxmGetNotificationRegion() + 20 };
+    const KzLiveMemory m = { S.ram.ptr, S.h.memory, S.vram, surfaces.ptr, slots.ptr, cached, sceGxmGetNotificationRegion() + 20, NULL };
     if ((rc = kz_live_open(&m)) != 0) return rc;
     if ((rc = kz_live_draw_open(g_gpu.patch)) != 0) return rc;
     const uint32_t end = KZ_RAM_BASE + S.h.words * 4u;
@@ -29,7 +29,9 @@ static int live(const char *tag, uint32_t picture) {
     for (uint32_t f = 0; f < FRAMES; ++f) {
         /* Frame 3 comes with the GE's state lost, as after a full event ring. */
         if (f == 3u) kz_live_reset();
-        kz_live_enqueue(KZ_RAM_BASE | 0x40000000u, KZ_RAM_BASE + 4u * (1u + f), (int32_t)f, 0);
+        /* Before frame 4 something else (Sony's dialogs) uses the GE and puts back what was there. */
+        if (f == 4u) { static uint32_t none[1024]; kz_live_save(0x48000000u); kz_live_state(none); kz_live_restore(0x08000000u); }
+        kz_live_enqueue(KZ_RAM_BASE | 0x40000000u, KZ_RAM_BASE + 4u * (1u + f), (int32_t)f, 0, 0);
         for (uint32_t k = 1; k <= 7u; ++k) kz_live_stall((int32_t)f, KZ_RAM_BASE + (S.h.words * k / 8u) * 4u);
         kz_live_stall((int32_t)f, f & 1u ? 0u : end);
         if (!(f & 1u)) kz_live_stall((int32_t)f, 0u);
@@ -41,8 +43,9 @@ static int live(const char *tag, uint32_t picture) {
         }
         KzLiveNumbers n;
         kz_live_numbers(&n);
-        probe_log("LIVE_FRAME tag=%s frame=%u rc=%d number=%u bad_lists=%u dropped=%u overflowed=%u words=%u groups=%u draws=%u skipped=%u missing=%04x indices=%u pool=%u corners=%u uniforms=%u\n", tag, (unsigned)f, rc, (unsigned)number,
-            (unsigned)n.bad_lists, (unsigned)n.dropped, (unsigned)n.overflowed, (unsigned)n.words, (unsigned)n.groups, (unsigned)n.draws, (unsigned)n.skipped, (unsigned)n.missing, (unsigned)n.indices, (unsigned)n.pool, (unsigned)n.corners, (unsigned)n.uniforms);
+        probe_log("LIVE_FRAME tag=%s frame=%u rc=%d number=%u bad_lists=%u dropped=%u overflowed=%u words=%u groups=%u draws=%u skipped=%u missing=%04x indices=%u pool=%u corners=%u uniforms=%u kept=%u sources=%u lost=%u full=%u gathered=%u us_walk=%u\n", tag, (unsigned)f, rc, (unsigned)number,
+            (unsigned)n.bad_lists, (unsigned)n.dropped, (unsigned)n.overflowed, (unsigned)n.words, (unsigned)n.groups, (unsigned)n.draws, (unsigned)n.skipped, (unsigned)n.missing, (unsigned)n.indices, (unsigned)n.pool, (unsigned)n.corners, (unsigned)n.uniforms,
+            (unsigned)n.kept, (unsigned)n.sources, (unsigned)n.lost, (unsigned)n.full, (unsigned)n.gathered, (unsigned)n.us_walk);
         if (rc != 1) return n.overflowed ? 1 : -21;
         if (probe_wait_notify(m.notify + 1, f + 1u, PATIENCE) < 0) give_up("live picture");
         ++shown;

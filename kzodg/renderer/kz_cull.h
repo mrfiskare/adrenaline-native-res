@@ -365,9 +365,9 @@ static inline void kz_cull_part_of(const KzOut *out, uint32_t from, uint32_t to,
     for (uint32_t i = from; i < to; ++i) {
         KzGroup *g = &out->groups[i];
         if (!g->count || (g->vtype >> 23 & 1u)) continue;
-        if (g->kind == KZ_TRIANGLES && (g->base < ram_base || g->base - ram_base >= ram_bytes)) continue;
-        const uint8_t *base = g->kind == KZ_TRIANGLES ? ram + (g->base - ram_base) : out->corner + g->base;
-        const uint32_t room = g->kind == KZ_TRIANGLES ? ram_bytes - (g->base - ram_base) : out->corner_cap - g->base;
+        uint32_t room = out->corner_cap - g->base;
+        const uint8_t *base = g->kind == KZ_TRIANGLES ? kz_there(out, ram, ram_bytes, ram_base, g->base, &room) : out->corner + g->base;
+        if (!base) continue;
         const uint32_t *r = out->pool + g->state;
         const int clips = (int)(r[0x1c] & 1u);
         uint16_t *index = out->index + g->first;
@@ -434,7 +434,7 @@ static inline void kz_cull_part_of(const KzOut *out, uint32_t from, uint32_t to,
             const uint32_t used = meshes->used;
             const float add = v.bones ? 0.03001f : 1e-5f;
             KzMesh made = { 0 }, *mesh = &made; /* triangles made for this picture alone are not kept */
-            if (g->kind == KZ_TRIANGLES) mesh = kz_mesh(meshes, g, &v, base, room, index, c);
+            if (g->kind == KZ_TRIANGLES && g->base < KZ_OWN_BASE) mesh = kz_mesh(meshes, g, &v, base, room, index, c);
             else if (kz_mesh_read(meshes, &made, g, &v, base, room, index) && meshes->used >= used) meshes->used = made.parts;
             int fits = 0;
             if (mesh->usable && (fits = kz_box_fits(&mesh->box, side, bones, add, clips)) != 0) {
