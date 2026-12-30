@@ -12,7 +12,8 @@
 // LIGHTS 0 none, 1 directional, 2 any
 // BONES  1 (or none), 4, 8
 // NARROW 1: a color of 16 bits, 0: of 32 bits or none
-// TEXGEN 1: the texture matrix
+// TEXGEN 1: the texture matrix, or a direction of light for shade mapping
+// CLIP   1: a scissor that GXM's tiles of 32 pixels can't make
 //
 // Three buffers, so that a draw only brings what it changes (kz_state.h fills
 // them, in the same places).
@@ -48,6 +49,12 @@ uniform float4 uDraw[KZ_DRAW_VECTORS] : BUFFER[0];
 #define uTexgenQ uDraw[16]
 // Position, coordinates or normal; w: the normal at length 1.
 #define uTexgenFrom uDraw[17]
+// The PSP keeps what lies beyond the end of its depth range, at the end's
+// depth: which z / w those ends are (x: uNarrowOver.w, y: uNarrowStep.w).
+#define uDepthFrom uDraw[11].w
+#define uDepthTo uDraw[12].w
+// The scissor's edges: -left, right, top, -bottom, in GXM's -1..1.
+#define uScissor uDraw[18]
 
 uniform float4 uBones[3*BONES] : BUFFER[1];
 #if LIGHTS
@@ -113,7 +120,14 @@ void main(
 	out float3 vTexcoord : TEXCOORD0,
 	out float4 vColor : TEXCOORD1,
 	out float2 vFog : TEXCOORD2,
-	out float3 vAdd : TEXCOORD4)
+	out float3 vAdd : TEXCOORD4
+#if CLIP
+	, out float vClip0 : CLP0
+	, out float vClip1 : CLP1
+	, out float vClip2 : CLP2
+	, out float vClip3 : CLP3
+#endif
+	)
 {
 	float3 model = aPosition * uPositionScale;
 	model.z += model.z < 0.0f ? uDepthTurn : 0.0f;
@@ -135,6 +149,16 @@ void main(
 #endif
 	float4 v = float4(dot(bone0, raw), dot(bone1, raw), dot(bone2, raw), 1.0f);
 	vPosition = float4(dot(uClipX, v), dot(uClipY, v), dot(uClipZ, v), dot(uClipW, v));
+	// Before the near plane (z < -w) nothing is kept: GXM cuts there.
+	float within = min(max(vPosition.z, uDepthFrom * vPosition.w), uDepthTo * vPosition.w);
+	vPosition.z = vPosition.z >= -vPosition.w && vPosition.w > 0.0f ? within : vPosition.z;
+#if CLIP
+	float4 inside = float4(vPosition.x, -vPosition.x, -vPosition.y, vPosition.y) + vPosition.w * uScissor;
+	vClip0 = inside.x;
+	vClip1 = inside.y;
+	vClip2 = inside.z;
+	vClip3 = inside.w;
+#endif
 #if LIGHTS || TEXGEN
 	float3 normal = float3(dot(bone0.xyz, aNormal), dot(bone1.xyz, aNormal), dot(bone2.xyz, aNormal));
 #endif
@@ -182,8 +206,8 @@ void main(
 		float over = rsqrt(far2);
 		away *= over;
 		float fall = saturate(1.0f / max(dot(uFall(i).xyz, float3(1.0f, far2 * over, far2)), 1.0e-6f));
-		float inside = dot(uSpot(i).xyz, away);
-		float spot = inside >= uSpot(i).w ? saturate(Power(inside, uLightAmbient(i).w)) : 0.0f;
+		float facing = dot(uSpot(i).xyz, away);
+		float spot = facing >= uSpot(i).w ? saturate(Power(facing, uLightAmbient(i).w)) : 0.0f;
 		fall *= lerp(1.0f, spot, uIsSpot[i]);
 		float faces = dot(away, n);
 		float amount = lerp(saturate(faces), saturate(Power(faces, uExponent)), uPowered[i]);

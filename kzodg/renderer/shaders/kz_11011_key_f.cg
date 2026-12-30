@@ -1,0 +1,8 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+#define FUNC 1
+#define TCC 1
+#define FOG 0
+#define TEST 1
+#define FIX 1
+#define KEY 1
+#include "kz_fragment.cg"
