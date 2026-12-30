@@ -7,7 +7,7 @@
 #include <psp2/kernel/processmgr.h>
 #include <stdlib.h>
 
-enum { FRAGMENTS = 256, VERTICES = 128, TEXTURES = 1024, PALETTES = 1024, LEVELS = 8, MEMO = 512, MEMO_WORDS = 2 + 7 + 3 * LEVELS,
+enum { FRAGMENTS = 256, VERTICES = 128, TEXTURES = 1024, PALETTES = 1024, LEVELS = 8, OWN_SCENES = 6 /* main.c's target allows 8 in a frame */, MEMO = 512, MEMO_WORDS = 2 + 7 + 3 * LEVELS,
     STAGE = 1536 * 1024 /* the largest texture there is, 512x512 in 32 bits, with its levels */ };
 
 typedef struct { uint32_t key; SceGxmFragmentProgram *fp; uint8_t uniforms; } Fragment;
@@ -474,6 +474,23 @@ static int fill(const KzTarget *to, uint32_t color, const uint32_t *pixels, uint
     return sceGxmDraw(to->ctx, SCE_GXM_PRIMITIVE_TRIANGLES, SCE_GXM_INDEX_FORMAT_U16, index, 6);
 }
 
+/* Does this draw have to see what others have drawn since the last scene began?
+ * `dirty`: the colors they wrote, 1 red, 2 green, 4 blue; `made`: scenes begun. */
+static int new_scene(const uint32_t *r, uint32_t own, uint32_t *dirty, uint32_t made) {
+    const uint32_t mask = (r[0xd3] & 1u) ? (r[0xd3] & 0x100u ? 0u : 0xffffffu) : r[0xe8] & 0xffffffu;
+    const uint32_t writes = ((mask & 255u) != 255u ? 1u : 0u) | ((mask >> 8 & 255u) != 255u ? 2u : 0u) | (mask >> 16 != 255u ? 4u : 0u);
+    uint32_t reads = own ? writes : 0u;
+    if (own == 2u) {
+        float look[4];
+        kz_own_picture(r, look);
+        reads = look[0] > 0.0f ? 1u : look[1] > 0.0f ? 2u : 4u;
+    }
+    const int begins = (*dirty & reads) != 0u && made < OWN_SCENES;
+    if (begins) *dirty = 0u;
+    *dirty |= writes;
+    return begins;
+}
+
 /* Some games draw larger than the screen and shrink the result into place with
  * one last copy out of the picture itself, in one piece or more. Ours is larger
  * already: the picture is drawn over that whole size instead, and the copy left out.
@@ -493,7 +510,7 @@ static uint32_t shrinking_copy(const KzOut *out, const KzStats *stats, uint32_t 
             || !replaces || !as_is || (r[0x24] & 1u) || (r[0xc0] & 3u)) break;
         const int through = g->vtype >> 23 & 1u, tt = g->vtype & 3u;
         if (!tt || (g->vtype >> 9 & 3u)) break;
-        KzCullView view;
+        KzCullView view = { 0 };
         if (!through) kz_cull_view(r, out->pool + g->matrices, NULL, g->vtype, &view);
         KzFormat f;
         kz_format(g->vtype, &f);
@@ -531,6 +548,21 @@ static uint32_t shrinking_copy(const KzOut *out, const KzStats *stats, uint32_t 
     return end - at;
 }
 
+/* Most of 64 places in the PSP's depth buffer. */
+static uint32_t held_depth(const KzMemory *mem, const uint32_t *r) {
+    const uint32_t at = r[0x9e] & 0x1ffff0u, pitch = r[0x9f] & 0x7fcu;
+    uint16_t seen[64];
+    uint32_t best = 0, most = 0;
+    if (!mem->vram || !pitch || at + pitch * 2u * 272u > KZ_VRAM) return 0;
+    for (uint32_t i = 0; i < 64u; ++i) {
+        memcpy(&seen[i], mem->vram + at + ((17u + 34u * (i >> 3)) * pitch + 30u + 60u * (i & 7u)) * 2u, 2);
+        uint32_t n = 0;
+        for (uint32_t k = 0; k < i; ++k) n += seen[k] == seen[i];
+        if (n > most) { most = n; best = i; }
+    }
+    return seen[best];
+}
+
 int kz_render_scene(const KzTarget *to, const KzMemory *mem, const KzOut *out, const KzStats *stats, KzCounts *c) {
     static const SceGxmDepthFunc depth[8] = {
         SCE_GXM_DEPTH_FUNC_NEVER, SCE_GXM_DEPTH_FUNC_ALWAYS, SCE_GXM_DEPTH_FUNC_EQUAL, SCE_GXM_DEPTH_FUNC_NOT_EQUAL,
@@ -561,7 +593,8 @@ int kz_render_scene(const KzTarget *to, const KzMemory *mem, const KzOut *out, c
         break;
     }
     float half[2] = { 240.0f, 136.0f };
-    int keep_depth = 0, target = 0, fresh = 1;
+    int keep_depth = 0, target = 0;
+    uint32_t dirty = 7u, made = 0;
     if (to->other) {
         for (uint32_t i = 0; i < stats->groups; ++i) {
             const uint32_t *r = out->pool + out->groups[i].state;
@@ -571,23 +604,27 @@ int kz_render_scene(const KzTarget *to, const KzMemory *mem, const KzOut *out, c
                 const uint32_t n = shrinking_copy(out, stats, i, half);
                 if (n) { shrunk = i; shrunk_end = i + n; continue; }
             }
-            const int own = kz_own_picture(r, NULL) != 0;
-            if (!own) fresh = 1;
-            else if (fresh) { ++cuts; fresh = 0; }
+            const uint32_t own = kz_own_picture(r, NULL);
+            cuts += (uint32_t)new_scene(r, own, &dirty, cuts);
             if (cuts && !(r[0xd3] & 1u) && ((r[0x24] & 1u) || ((r[0x23] & 1u) && (r[0xde] & 7u) != 1u))) keep_depth = 1;
         }
-        fresh = 1;
+        dirty = 7u;
         target = cuts & 1u;
         c->own_pictures = cuts;
     }
     const SceGxmColorSurface *const surface[2] = { to->color, to->other };
     const uint32_t *const pixels[2] = { to->pixels, to->other_pixels };
     SceGxmDepthStencilSurface deep = *to->depth;
-    /* What a game cleared before this list: the far end, by the first test that asks. */
+    /* The depth this picture starts from: what most of the PSP's own depth buffer holds. */
     for (uint32_t i = 0; i < stats->groups; ++i) {
         const uint32_t *r = out->pool + out->groups[i].state;
-        if (!out->groups[i].count || (r[0xd3] & 1u) || !(r[0x23] & 1u) || (r[0xde] & 7u) < 4u) continue;
-        sceGxmDepthStencilSurfaceSetBackgroundDepth(&deep, (r[0xde] & 7u) < 6u ? 1.0f : 0.0f);
+        if (!out->groups[i].count || (r[0xd3] & 1u) || !(r[0x23] & 1u) || (r[0xde] & 7u) < 2u) continue;
+        float d = (float)held_depth(mem, r) / 65535.0f;
+        /* Nothing recorded and nothing cleaned by this list: it was cleaned before, to the far end. */
+        int cleans = d > 0.0f;
+        for (uint32_t k = 0; k < stats->groups && !cleans; ++k) cleans = out->groups[k].count && (out->pool[out->groups[k].state + 0xd3u] & 0x401u) == 0x401u;
+        if (!cleans) d = (r[0xde] & 7u) == 4u || (r[0xde] & 7u) == 5u ? 1.0f : 0.0f;
+        sceGxmDepthStencilSurfaceSetBackgroundDepth(&deep, 0.5f * d + (turned ? 0.5f : 0.0f));
         break;
     }
     if (keep_depth) sceGxmDepthStencilSurfaceSetForceStoreMode(&deep, SCE_GXM_DEPTH_STENCIL_FORCE_STORE_ENABLED);
@@ -616,14 +653,14 @@ int kz_render_scene(const KzTarget *to, const KzMemory *mem, const KzOut *out, c
         if (g->kind != held_kind || g->vtype != held_vtype) todo |= KZ_PIXEL | KZ_VERTEX;
         const uint32_t *r = out->pool + g->state;
         if (shrunk != ~0u && i >= shrunk && i < shrunk_end) { half[0] = 240.0f; half[1] = 136.0f; todo = ~0u; held_scissor[0] = ~0u; continue; }
-        const int own = cuts && kz_own_picture(r, NULL) != 0;
-        if (!own) fresh = 1;
-        else if (fresh) {
+        const uint32_t own = cuts ? kz_own_picture(r, NULL) : 0u;
+        if (cuts && new_scene(r, own, &dirty, made)) {
+            ++made;
             if ((rc = sceGxmEndScene(ctx, NULL, NULL)) != 0) return rc;
 #ifdef FOR_VITA3K_BUILD /* it reads textures from memory while the GPU still draws them */
             sceGxmFinish(ctx);
 #endif
-            fresh = 0; target ^= 1;
+            target ^= 1;
             if (keep_depth) sceGxmDepthStencilSurfaceSetForceLoadMode(&deep, SCE_GXM_DEPTH_STENCIL_FORCE_LOAD_ENABLED);
             if ((rc = sceGxmBeginScene(ctx, 0, to->rt, NULL, NULL, NULL, surface[target], &deep)) != 0) return rc;
             used = (used + 15u) & ~15u;
@@ -705,8 +742,8 @@ int kz_render_scene(const KzTarget *to, const KzMemory *mem, const KzOut *out, c
                 if ((rc = sceGxmTextureInitLinear(&colors, data, SCE_GXM_TEXTURE_FORMAT_U8U8U8U8_ABGR, 256, 1, 0)) != 0) goto end;
                 sceGxmSetFragmentTexture(ctx, 1, &colors);
             }
-            if (own != was_own) todo |= KZ_VERTEX;
-            was_own = own;
+            if ((own != 0u) != was_own) todo |= KZ_VERTEX;
+            was_own = own != 0u;
             if (bad == -1 || bad == -8) { ++c->skipped; todo |= KZ_PIXEL | KZ_TEXTURE; continue; } /* outside what was recorded */
             if (bad) KZ_FAIL(-30 + bad);
             sceGxmSetFragmentTexture(ctx, 0, &t);

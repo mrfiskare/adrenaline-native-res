@@ -237,8 +237,37 @@ static void recording(const char *path) {
     free(mem);
 }
 
+/* Curves against the formulas written out, and seams between patches. */
+static void curves(void) {
+    static KzBasis b[KZ_CURVE_SIDE + 1];
+    assert(!kz_basis(b, 3, 4, 0, 0) && !kz_basis(b, 3, 4, 1, 0));
+    assert(kz_basis(b, 7, 5, 0, 0) == 11u && b[4].at == 0 && b[5].at == 3 && b[5].w[0] == 1.0f && b[10].w[3] == 1.0f);
+    for (uint32_t spline = 0; spline < 2u; ++spline) for (uint32_t open = 0; open < (spline ? 4u : 1u); ++open) for (uint32_t points = 4; points < 12u; points += spline ? 1u : 3u) {
+        const uint32_t n = kz_basis(b, points, 8, (int)spline, open), patches = spline ? points - 3u : (points - 1u) / 3u;
+        assert(n == patches * 8u + 1u);
+        for (uint32_t i = 0; i < n; ++i) {
+            float sum = 0.0f, slope = 0.0f;
+            for (int k = 0; k < 4; ++k) { sum += b[i].w[k]; slope += b[i].d[k]; assert(b[i].w[k] > -1e-6f); }
+            assert(fabsf(sum - 1.0f) < 1e-5f && fabsf(slope) < 1e-4f && b[i].at + 4u <= points);
+        }
+        if (spline && !open) { const float m[4] = { 1.0f / 6.0f, 4.0f / 6.0f, 1.0f / 6.0f, 0.0f }; for (int k = 0; k < 4; ++k) assert(fabsf(b[0].w[k] - m[k]) < 1e-5f); }
+        if (open & 1u) assert(fabsf(b[0].w[0] - 1.0f) < 1e-5f);
+        if (open & 2u) assert(fabsf(b[n - 1u].w[3] - 1.0f) < 1e-5f);
+        /* The slope is that of the weights: a line of control points at random heights. */
+        float height[16];
+        for (uint32_t i = 0; i < points; ++i) height[i] = (float)(rnd() % 100u);
+        for (uint32_t i = 1; i + 1u < n; ++i) {
+            if (!(i % 8u)) continue;
+            float at[3] = { 0 }, slope = 0.0f;
+            for (int j = 0; j < 3; ++j) for (int k = 0; k < 4; ++k) at[j] += b[i - 1u + (uint32_t)j].w[k] * height[b[i - 1u + (uint32_t)j].at + k];
+            for (int k = 0; k < 4; ++k) slope += b[i].d[k] * height[b[i].at + k];
+            if (b[i - 1u].at == b[i].at && b[i + 1u].at == b[i].at) assert(fabsf((at[2] - at[0]) * 4.0f - slope) < 25.0f);
+        }
+    }
+}
+
 int main(int n, char **a) {
-    textures(); fast(); sprites(); blends(); places(); parts();
+    textures(); fast(); sprites(); blends(); places(); parts(); curves();
     for (int i = 1; i < n; ++i) recording(a[i]);
     puts("kzodg renderer host tests pass");
     return 0;
