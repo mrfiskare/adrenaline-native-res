@@ -6,8 +6,8 @@
 #include <psp2/kernel/processmgr.h>
 #include <psp2/kernel/threadmgr.h>
 
-enum { CANVAS = KZ_CANVAS_W * KZ_CANVAS_H * 4, CANVAS_DEPTH = KZ_CANVAS_W * 288 * 4, GROUPS = 4096, POOL = 288 * 1024, GATHER = 1024 * 1024 + 4096, INDICES = 448 * 1024, CORNERS = 512 * 1024, UNIFORMS = 384 * 1024, TRANSFERS = 2048,
-       LIST = 160 * 1024 /* words */, TEXELS = 10 * 1024 * 1024 - KZ_CANVASES * CANVAS - CANVAS_DEPTH - 256 * 1024 /* the plans */, COLOR = KZ_PITCH * KZ_H * 4, STAGE = 1536 * 1024,
+enum { CANVAS = KZ_CANVAS_W * KZ_CANVAS_H * 4, CANVAS_DEPTH = KZ_CANVAS_W * 288 * 4, GROUPS = 4096, POOL = 288 * 1024, GATHER = 1024 * 1024 + 4096, INDICES = 448 * 1024, CORNERS = 512 * 1024, UNIFORMS = 576 * 1024, TRANSFERS = 2048,
+       LIST = 160 * 1024 /* words */, TEXELS = 10 * 1024 * 1024 - KZ_CANVASES * CANVAS - CANVAS_DEPTH - 256 * 1024 /* the plans */ - 768 * 1024 /* larger uniforms */, COLOR = KZ_PITCH * KZ_H * 4, STAGE = 1536 * 1024,
        LISTS = 3, SLOTS = 4, KEPT = 512 * 1024, CONTEXTS = 8, QUEUE = 32, CALLED = 16, BEHIND = 2 /* pictures the GPU may still have to do */, MOST = 400000 };
 
 typedef struct { uint32_t *words; uint8_t *kept; uint32_t count, target, number, bad, us, at; } Flat; /* `kept` goes on with the frame into its slot, whose old one comes back */
@@ -44,6 +44,7 @@ static struct {
     uint32_t spare[2];            /* slots drawn last, the older one first */
     SceGxmRenderTarget *rt; SceGxmColorSurface surface[3]; SceGxmDepthStencilSurface ds; KzCanvases canvases;
     uint8_t *color[3], *depth, *canvas, *texels, *stage, *gather;
+    uint32_t texel_bytes;
     uint32_t pictures, shown, opened, others, crowded; /* crowded: pictures in a row whose textures had no room; others: frames in a row that were not for us */
     KzLiveNumbers n;
 } S;
@@ -295,12 +296,16 @@ static int timing(SceSize bytes, void *data) {
     }
 }
 
+_Static_assert(!(TEXELS & 255) && !((CANVAS * KZ_CANVASES + CANVAS_DEPTH) & 255), "the depth after the textures");
 int kz_live_open(const KzLiveMemory *m) {
     memset(&S, 0, sizeof S);
     S.m = *m;
     uint8_t *p = m->surfaces;
     for (uint32_t i = 0; i < 3u; ++i, p += COLOR) S.color[i] = p;
-    S.depth = m->fast ? m->fast : p; S.canvas = p + COLOR; S.texels = S.canvas + KZ_CANVASES * CANVAS + CANVAS_DEPTH;
+    S.canvas = p; S.texels = S.canvas + KZ_CANVASES * CANVAS + CANVAS_DEPTH;
+    /* The depth's place is the textures' too if it isn't needed. */
+    S.depth = m->fast ? m->fast : S.texels + TEXELS;
+    S.texel_bytes = m->fast ? TEXELS + COLOR : TEXELS;
     p = m->slots;
     uint8_t *c = m->cached;
     for (uint32_t i = 0; i < LISTS; ++i, c += LIST * 4u) S.lists[i].words = (uint32_t *)(void *)c;
@@ -359,7 +364,7 @@ int kz_live_draw_open(SceGxmShaderPatcher *patcher) {
     if ((rc = kz_canvases_open(&S.canvases, S.canvas, S.canvas + KZ_CANVASES * CANVAS)) != 0) return rc;
     if ((rc = sceGxmDepthStencilSurfaceInit(&S.canvases.stencil, SCE_GXM_DEPTH_STENCIL_FORMAT_S8, SCE_GXM_DEPTH_STENCIL_SURFACE_TILED, KZ_PITCH, NULL, S.depth)) != 0) return rc;
     S.m.notify[0] = S.m.notify[1] = S.m.notify[2] = 0;
-    if ((rc = kz_render_open(patcher, S.texels, TEXELS)) != 0) return rc;
+    if ((rc = kz_render_open(patcher, S.texels, S.texel_bytes)) != 0) return rc;
     S.opened = 1;
     return 0;
 }
