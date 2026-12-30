@@ -10,6 +10,47 @@
 
 enum { FRAMES = 6 };
 
+int kz_live_again(SceGxmContext *ctx, uint32_t us[24], uint8_t is[24], uint32_t *scenes);
+/* One thing left out at a time: what does the GPU's time go into? Few pictures in Vita3K:
+ * it stops itself after about 180, as nothing is shown and no frame ever ends for it. */
+#ifdef FOR_VITA3K_BUILD
+enum { TRIES = 6 };
+#else
+enum { TRIES = 18 };
+#endif
+static int tries(const char *tag) {
+    static const struct { const char *name; uint32_t what; } way[] = {
+        { "as_it_is", 0 }, { "rows", KZ_TRY_ROWS }, { "small_textures", KZ_TRY_SMALL }, { "point", KZ_TRY_POINT }, { "no_texture", KZ_TRY_NO_TEXTURE }, { "no_fog", KZ_TRY_NO_FOG },
+        { "no_fog_no_texture", KZ_TRY_NO_FOG | KZ_TRY_NO_TEXTURE }, { "no_blended", KZ_TRY_NO_BLENDED }, { "no_opaque", KZ_TRY_NO_OPAQUE },
+        { "scenes_alone", KZ_TRY_NOTHING }, { "as_it_is_again", 0 },
+        { "vertices_alone", KZ_TRY_NO_PIXELS } };
+    for (unsigned w = 0; w < sizeof way / sizeof *way; ++w) {
+        static uint32_t us[24][TRIES - 2], all[TRIES - 2];
+        uint32_t n = 0, least, middle, most;
+        uint8_t is[24];
+        kz_try = way[w].what;
+        sceGxmFinish(g_gpu.ctx);
+        kz_render_forget();
+        for (unsigned k = 0; k < TRIES; ++k) {
+            uint32_t one[24] = { 0 };
+            const int rc = kz_live_again(g_gpu.ctx, one, is, &n);
+            if (rc) { probe_log("TRY tag=%s what=%s rc=%08x\n", tag, way[w].name, (unsigned)rc); n = 0; break; }
+            if (k < 2u) continue; /* textures are made */
+            all[k - 2u] = 0;
+            for (uint32_t i = 0; i < n; ++i) { us[i][k - 2u] = one[i]; all[k - 2u] += one[i]; }
+        }
+        if (!n) continue;
+        probe_stats_minmax_u32(all, TRIES - 2, &least, &middle, &most);
+        probe_log("TRY tag=%s what=%s all min_us=%u med_us=%u max_us=%u\n", tag, way[w].name, (unsigned)least, (unsigned)middle, (unsigned)most);
+        for (uint32_t i = 0; i < n; ++i) {
+            probe_stats_minmax_u32(us[i], TRIES - 2, &least, &middle, &most);
+            probe_log("TRY_SCENE tag=%s what=%s scene=%u is=%u min_us=%u med_us=%u max_us=%u\n", tag, way[w].name, (unsigned)i, (unsigned)is[i], (unsigned)least, (unsigned)middle, (unsigned)most);
+        }
+    }
+    kz_try = 0;
+    return 0;
+}
+
 static int live(const char *tag, uint32_t picture) {
     ProbeBlock surfaces = { 0 }, slots = { 0 };
     uint32_t bytes[3];
@@ -69,7 +110,13 @@ int main(void) {
     KzCounts c;
     probe_log_init();
     probe_log_thread();
+    probe_set_game_clocks();
     int rc = probe_gpu_init();
+    probe_log_clocks("live");
+#ifndef FOR_VITA3K_BUILD
+    const SceUID watch = sceKernelCreateThread("kz-watch", watching, sceKernelGetThreadCurrentPriority() - 1, 0x4000, 0, SCE_KERNEL_CPU_MASK_USER_2, NULL);
+    if (watch >= 0) sceKernelStartThread(watch, 0, NULL);
+#endif
     memset(&S, 0, sizeof S);
     if (!rc) rc = load("ux0:data/kzodg0001_gow.kzm");
     if (!rc) rc = open_all();
@@ -85,6 +132,7 @@ int main(void) {
             probe_gpu_reset_context();
             kz_render_close();
             rc = live("live", 40u);
+            if (!rc) rc = tries("live");
         }
     }
     /* The threads have no end: the process is it. */

@@ -57,6 +57,14 @@ typedef struct {
 } KzTarget;
 
 /* `texels`: memory of the GPU's that converted textures are kept in. */
+#ifdef KZ_LIVE_LIBC /* for a test app alone: what does the GPU's time go into? */
+enum { KZ_TRY_ROWS = 1 /* textures in rows */, KZ_TRY_SMALL = 2 /* every texture is one of 8x8 */, KZ_TRY_NO_FOG = 4, KZ_TRY_NO_BLENDED = 8, KZ_TRY_NO_OPAQUE = 16, KZ_TRY_NO_PIXELS = 32 /* cut to one tile: the vertices alone */,
+    KZ_TRY_POINT = 64, KZ_TRY_NOTHING = 128 /* the scenes alone */, KZ_TRY_NO_TEXTURE = 256 };
+extern uint32_t kz_try;
+#define KZ_TRYING(what) (kz_try & (what))
+#else
+#define KZ_TRYING(what) 0
+#endif
 int kz_render_open(SceGxmShaderPatcher *patcher, uint8_t *texels, uint32_t texel_bytes);
 void kz_render_close(void);                 /* only once the GPU is done and the context is new */
 void kz_render_forget(void);                /* drops the kept textures */

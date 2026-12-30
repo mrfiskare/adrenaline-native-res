@@ -282,7 +282,7 @@ static int texture_made(Events *e, const uint32_t *r, int check, SceGxmTexture *
             if (!data) return -3;
             t->v[v].data = NULL;
             /* What the game has changed before it may change again: that stays in rows, which are made faster. */
-            const int turned = fresh && e->mem->gather && level[0].w >= 8u && level[0].h >= 8u && ((level[0].w + 7u) & ~7u) * level[0].h * wide <= e->mem->gather_bytes;
+            const int turned = fresh && !KZ_TRYING(KZ_TRY_ROWS) && e->mem->gather && level[0].w >= 8u && level[0].h >= 8u && ((level[0].w + 7u) & ~7u) * level[0].h * wide <= e->mem->gather_bytes;
             for (uint32_t i = 0; i < n; ++i) {
                 const KzTexLevel *l = &level[i];
                 const uint32_t pitch = ((l->w + 7u) & ~7u) * wide, out_bytes = pitch * l->h;
@@ -343,6 +343,8 @@ static int texture(Events *e, const uint32_t *r, int check, SceGxmTexture *to) {
     }
     const int rc = texture_made(e, r, check, to);
     if (rc) return rc;
+    if (KZ_TRYING(KZ_TRY_SMALL)) return sceGxmTextureInitLinear(to, R.texels, SCE_GXM_TEXTURE_FORMAT_U8U8U8U8_ABGR, 8, 8, 0);
+    if (KZ_TRYING(KZ_TRY_POINT)) { sceGxmTextureSetMinFilter(to, SCE_GXM_TEXTURE_FILTER_POINT); sceGxmTextureSetMagFilter(to, SCE_GXM_TEXTURE_FILTER_POINT); }
     e->counts->missing |= kz_texture_missing(r);
     memcpy(m->key, key, sizeof key);
     m->scene = R.scene; m->change = R.change; m->transfer = e->transfer; m->made = *to;
@@ -741,6 +743,9 @@ static int pixel_uniforms(SceGxmContext *ctx, const KzPixel *p, const float (*va
     return 0;
 }
 volatile uint32_t kz_render_at[2];
+#ifdef KZ_LIVE_LIBC
+uint32_t kz_try;
+#endif
 /* Is the group of a picture beside the main one? */
 static int beside(const KzOut *out, uint32_t i) { return out->groups[i].aux && !out->plan->pass[out->groups[i].aux - 1u].main; }
 /* Is it drawn before the main picture? */
@@ -1019,6 +1024,9 @@ int kz_render_scene(const KzTarget *to, const KzMemory *mem, const KzOut *out, c
         if (new_pixel) {
             ++c->states;
             kz_pixel(r, g->kind, &p);
+            if (KZ_TRYING(KZ_TRY_NO_FOG)) p.fog = 0;
+            if (KZ_TRYING(KZ_TRY_NO_TEXTURE)) p.func = p.tcc = p.textured = p.lod = p.key = p.own = 0;
+            if (KZ_TRYING(KZ_TRY_NOTHING) || (!side && KZ_TRYING(p.op ? KZ_TRY_NO_BLENDED : KZ_TRY_NO_OPAQUE) && !p.clear)) p.nothing = 1;
             /* `again` counts in twos: a value of the stored alpha or the like, and whether what is there has been multiplied already. */
             const uint32_t turn = again >> 1;
             if (p.held) {
@@ -1096,6 +1104,7 @@ int kz_render_scene(const KzTarget *to, const KzMemory *mem, const KzOut *out, c
                 const uint32_t aside = side ? canvas->x : 0u, most_x = side ? KZ_CANVAS_W : KZ_W, most_y = side ? KZ_CANVAS_H : KZ_H;
                 const uint32_t right = aside + (uint32_t)((float)(p.right + 1u) * x + 0.99f), bottom = (uint32_t)((float)(p.bottom + 1u) * y + 0.99f);
                 sceGxmSetRegionClip(ctx, SCE_GXM_REGION_CLIP_OUTSIDE, aside + (uint32_t)((float)p.left * x), (uint32_t)((float)p.top * y), (right > most_x ? most_x : right) - 1u, (bottom > most_y ? most_y : bottom) - 1u);
+                if (!side && KZ_TRYING(KZ_TRY_NO_PIXELS)) sceGxmSetRegionClip(ctx, SCE_GXM_REGION_CLIP_OUTSIDE, 0, 0, 31, 31);
                 held_scissor[0] = sc[0]; held_scissor[1] = sc[1];
                 ++c->scissors;
             }

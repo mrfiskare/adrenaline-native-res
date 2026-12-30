@@ -410,3 +410,43 @@ void kz_live_numbers(KzLiveNumbers *n) {
     *n = S.n;
     n->alive = kz_render_at[1] * 10000u + kz_render_at[0];
 }
+
+#ifdef KZ_LIVE_LIBC
+/* The last picture again, alone on the GPU: the time of each scene and of all. The first
+ * is measured from when it began to be given. */
+static volatile uint32_t stamp[256], stamped; /* when each scene was done, by a thread of its own */
+static int stamping(SceSize bytes, void *data) {
+    (void)bytes; (void)data;
+    for (uint32_t seen = S.m.notify[2]; S.opened; sceKernelDelayThread(50))
+        for (const uint32_t have = S.m.notify[2], t = now(); seen != have; stamped = seen) stamp[++seen & 255u] = t;
+    return 0;
+}
+int kz_live_again(SceGxmContext *ctx, uint32_t us[24], uint8_t is[24], uint32_t *scenes) {
+    Slot *s = &S.slot[S.spare[1]];
+    const KzMemory m = { S.m.ram, S.m.ram_bytes, S.m.vram, NULL, 0, NULL, 0, 1, S.gather, GATHER };
+    ++S.pictures;
+    const SceGxmNotification v = { &S.m.notify[0], S.pictures }, f = { &S.m.notify[1], S.pictures };
+    const uint32_t to = S.shown ^ 1u, from = S.scene_value;
+    const KzTarget t = { ctx, S.rt, &S.surface[to], &S.surface[2], (const uint32_t *)(const void *)S.color[to], (const uint32_t *)(const void *)S.color[2], &S.ds, s->uniforms, UNIFORMS, 0, 0, s->fill, 0, &v, &f, &S.canvases, &S.m.notify[2], &S.scene_value };
+    KzCounts c;
+    static SceUID thread = -1;
+    if (thread < 0) {
+        thread = sceKernelCreateThread("KzodgStamp", stamping, 0x50, 0x1000, 0, SCE_KERNEL_CPU_MASK_USER_2, NULL);
+        if (thread < 0 || sceKernelStartThread(thread, 0, NULL) < 0) return -1;
+        sceKernelDelayThread(1000);
+    }
+    uint32_t at = now(), k = 0;
+    const int rc = kz_render_scene(&t, &m, &s->out, &s->stats, &c);
+    if (rc) { sceGxmFinish(ctx); return rc; }
+    const uint32_t begun = now();
+    while (gpu_behind(S.pictures) && now() - begun < 2000000u) sceKernelDelayThread(50);
+    const uint32_t end = now(), to_come = S.scene_value;
+    if (gpu_behind(S.pictures)) return -2;
+    while (stamped != to_come && now() - end < 100000u) sceKernelDelayThread(50);
+    for (uint32_t i = from + 1u; i != to_come + 1u && k < 23u; ++i) { us[k++] = stamp[i & 255u] - at; at = stamp[i & 255u]; }
+    us[k++] = end - at;
+    memcpy(is, c.scene_is, 24);
+    *scenes = k;
+    return 0;
+}
+#endif
