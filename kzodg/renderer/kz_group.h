@@ -84,6 +84,7 @@ static inline uint32_t kzodg_fb_target(const uint32_t *regs) { return regs[0x9c]
 
 /* This CPU cannot divide: gcd(size, 16) is the lowest bit set. */
 static inline uint32_t kz_small_step(uint32_t size) { const uint32_t low = size & (0u - size); return low < 16u ? low : 16u; }
+#define KZ_WINDOW 32768u /* steps between the places vertex streams start at */
 static inline uint32_t kz_shift(uint32_t power) { return (uint32_t)__builtin_ctz(power); }
 
 /* Registers a draw depends on. Matrices and vertex addresses are compared by
@@ -470,6 +471,12 @@ static inline void kz_group(const uint32_t *list, uint32_t words, const uint8_t 
             g = n;
             last_kind = kind;
             start = 0;
+            if (fine && !(step & (step - 1u))) {
+                /* From the start of a window of its own size in memory, not from its first vertex:
+                 * most neighbours then share a stream, and a stream is most of what a draw costs. */
+                const uint32_t k = vaddr >> kz_shift(step) & (KZ_WINDOW - 1u), back = k << kz_shift(step);
+                if (vaddr - ram_base >= back && k + most * times <= 65535u) { start = k; n->base = vaddr - back; }
+            }
         }
 
         /* Its corners. */

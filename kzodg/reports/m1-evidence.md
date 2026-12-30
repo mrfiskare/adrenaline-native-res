@@ -226,3 +226,33 @@ Run 8 is 23f99b8 (`d7667bdc`), run 9 is 32f1afb (`71383c17`), 333/222/222/111.
   stops if the linker makes such a stub.
 - Driver stopped for another reason, still unknown: replayed in an ARM emulator, its
   frame never reaches that jump (God Eater 2 and Ridge Racer do), and no dump was found.
+
+### Tenth build, 30 December: complete, and what a draw costs
+
+bf28c5e (`7ef54147`), 333/222/222/111, finished cleanly, God Eater 2 and Driver too.
+
+| ms | Race | Ridge Racer | God Eater 2 | Driver |
+|---|---|---|---|---|
+| Two cores, per picture | 33.7 | 15.2 | 27.2 | 75.4 |
+| Three cores, per picture | 34.2 | 15.2 | 16.2 | 62.1 |
+| Group alone | 13.3 | 3.5 | 12.4 | 43.5 |
+| Triangle check alone | 8.7 | 2.9 | 11.1 | 24.0 |
+| Issue alone, textures trusted | 26.5 | 4.6 | 6.8 | 42.6 |
+| GPU | 22.7 | 16.7 | 16.7 | 27.1 |
+
+One draw, us, median of 400 empty ones: 5.5 with nothing changed before it. Set
+again before each: pixel uniforms +6.9, vertex uniforms +4.6, depth function +3.7,
+vertex stream +3.5, texture +0.4; all of them 21.4, with a precomputed draw 16.9.
+
+- Driver's car is right now (within 2 levels), God Eater 2 has no stray triangle,
+  Ridge Racer's mirror stays inside its frame.
+- Ridge Racer's HUD was missing on the Vita only. Its vertices are floats with depth
+  -1, just outside the PSP's range. GXM cuts there, Vita3K doesn't. Changed after this
+  run, NOT yet seen on the Vita.
+- After this run: groups start their vertex stream at fixed places in memory, so
+  neighbours share one. Streams set per picture: God of War 523 to 123, the race 797
+  to 131, Driver 1,129 to 148. Pictures are the same. Gain on the Vita NOT measured.
+- All 615 frames in Vita3K with both changes: 358 right, as before. One Burnout
+  Dominator frame gave no picture twice with others running beside it, and drew the
+  same as before in four runs on its own.
+- The race's check value in the cloud is ee062842 (4,889 far pixels) since 8901e5b.

@@ -721,6 +721,7 @@ int kz_render_scene(const KzTarget *to, const KzMemory *mem, const KzOut *out, c
     uint32_t held_stencil[2] = { ~0u, ~0u }, held_depth = ~0u, held_cull = ~0u;
     float held_uniform[KZ_UNIFORMS][4], held_range[2] = { 0.5f, 0.5f };
     int uniforms_there = 0, was_own = 0;
+    const uint8_t *held_base = NULL;
     int flat = 0; /* no corner of the group lies behind the eye, or only those of some triangles, which are drawn by themselves */
     const uint8_t *vectors = NULL; /* what the vertex program has now */
     if (to->fill && (rc = fill(to, to->fill_color, NULL, &used)) != 0) goto end;
@@ -757,7 +758,7 @@ int kz_render_scene(const KzTarget *to, const KzMemory *mem, const KzOut *out, c
             held_range[0] = held_range[1] = 0.5f;
             todo = ~0u; held_bone = held_bones = held_depth = held_cull = ~0u;
             held_scissor[0] = held_scissor[1] = held_stencil[0] = held_stencil[1] = ~0u;
-            held_vp = NULL; held_fp = NULL; uniforms_there = 0;
+            held_vp = NULL; held_fp = NULL; held_base = NULL; uniforms_there = 0;
         }
         const uint32_t transfers = e.transfer, writes = e.write;
         if (to->timed && ((e.write < mem->write_count && mem->writes[e.write].at / 4u <= g->at) || (e.transfer < stats->transfers && out->transfers[e.transfer].at < g->at))) {
@@ -961,7 +962,10 @@ int kz_render_scene(const KzTarget *to, const KzMemory *mem, const KzOut *out, c
         todo &= KZ_TEXTURE; /* waits as long as nothing is textured */
         if (screen) todo |= KZ_VERTEX; /* these uniforms were for this group alone */
         kz_render_at[1] = 3;
-        if ((rc = sceGxmSetVertexStream(ctx, 0, base)) != 0) goto end;
+        if (base != held_base) {
+            if ((rc = sceGxmSetVertexStream(ctx, 0, base)) != 0) goto end;
+            held_base = base; ++c->streams;
+        }
         const uint64_t drawn = to->timed ? sceKernelGetProcessTimeWide() : 0;
         if (flat && some && !(g->vtype >> 23 & 1u)) {
             /* In their order: those the near plane cuts with GXM's perspective, the others without. */

@@ -521,6 +521,11 @@ static inline void kz_vertex(const uint32_t *r, const uint32_t *m, const KzPixel
         d[11][3] = -KZ_FAR_OFF; d[12][3] = 1.0f; /* floats may be anything */
         d[3][3] = 1.0f;
         d[7][3] = (vt >> 7 & 3u) == 3u ? 0.0f : 65536.0f;
+        if ((vt >> 7 & 3u) == 3u) {
+            /* Floats may lie outside 0..65535 (a HUD at -1), where the PSP still draws them. GXM cuts
+             * at the ends of its depths, so these are kept to the middle half of them. */
+            d[2][2] *= 0.5f; d[2][3] = -0.5f; d[12][3] = 0.5f; v->depth[1] *= 2.0f;
+        }
     } else {
         float proj[4][4], screen[4][4], pv[4][4];
         const uint32_t *pm = m + 24;
