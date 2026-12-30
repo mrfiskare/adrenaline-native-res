@@ -126,10 +126,11 @@ void main(
 	float4 aWeights1,
 #endif
 	out float4 vPosition : POSITION,
-	out float3 vTexcoord : TEXCOORD0,
+	// x, y and what they are divided by (w): only in this order does the GPU fetch the
+	// texel before the pixel program starts. z: the distance, for kz_fragment.cg's LOD.
+	out float4 vTexcoord : TEXCOORD0,
 	out float4 vColor : TEXCOORD1,
-	out float2 vFog : TEXCOORD2,
-	out float3 vAdd : TEXCOORD4
+	out float4 vAdd : TEXCOORD4 // w: the fog factor
 #if CLIP
 	, out float vClip0 : CLP0
 	, out float vClip1 : CLP1
@@ -247,13 +248,13 @@ void main(
 	float3 single = normal * lerp(1.0f, rsqrt(max(dot(sized, sized), 1.0e-12f)), uTexgenFrom.w);
 	float3 from = uTexgenFrom.x * v.xyz + uTexgenFrom.y * float3(aTexcoord * uTexcoord.xy, 0.0f) + uTexgenFrom.z * single;
 	float4 source = float4(from, 1.0f);
-	vTexcoord = float3(dot(uTexgenU, source), dot(uTexgenV, source), dot(uTexgenQ, source)) * over;
+	float3 at0 = float3(dot(uTexgenU, source), dot(uTexgenV, source), dot(uTexgenQ, source)) * over;
 #else
-	vTexcoord = float3((aTexcoord * uTexcoord.xy + uTexcoord.zw) * over, over);
+	float3 at0 = float3((aTexcoord * uTexcoord.xy + uTexcoord.zw) * over, over);
 #endif
 	float fog = saturate(dot(uFogRow, v));
-	vAdd = uFogColor * (1.0f - fog) + separate * fog;
-	// The distance, or 1 over it: kz_fragment.cg's LOD.
+	vAdd = float4(uFogColor * (1.0f - fog) + separate * fog, fog);
+	// The distance, or 1 over it.
 	// (A choice between two values here breaks the compiler.)
-	vFog = float2(fog, over * (uFlat > 0.5f ? 1.0f : place.w));
+	vTexcoord = float4(at0.xy, over * (uFlat > 0.5f ? 1.0f : place.w), at0.z);
 }

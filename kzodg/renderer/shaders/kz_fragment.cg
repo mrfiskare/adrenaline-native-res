@@ -18,15 +18,10 @@
 // Modulate (and no texture) take a vertex color that is doubled already; the
 // others take env.w as the doubling, env.rgb is the GE's TEXENVCOLOR.
 half4 main(
-	float3 uv : TEXCOORD0,
+	float4 uv : TEXCOORD0,
 	half4 color : TEXCOORD1,
-#if LOD
-	float2 fogAndW : TEXCOORD2,
-#elif FOG
-	half fog : TEXCOORD2,
-#endif
 #if FOG
-	half3 fogAdd : TEXCOORD4,
+	half4 fog : TEXCOORD4,
 #endif
 #if FUNC
 	uniform sampler2D tex : TEXUNIT0,
@@ -51,14 +46,13 @@ half4 main(
 #if LOD
 	// GXM cuts the level to those the texture has, and mixes two or takes the
 	// nearer one, as its mip filter says.
-	half4 t = tex2Dlod<half4>(tex, float4(uv.xy / uv.z, 0.0f, lod.x + lod.y * log2(fogAndW.y)));
-#if FOG
-	half fog = (half)fogAndW.x;
-#endif
+	half4 t = tex2Dlod<half4>(tex, float4(uv.xy / uv.w, 0.0f, lod.x + lod.y * log2(uv.z)));
 #elif LOOK
-	half4 t = tex2D<half4>(palette, float2(dot(tex2Dproj<float4>(tex, uv).rgb, look.rgb) + look.w, 0.5f));
+	half4 t = tex2D<half4>(palette, float2(dot(tex2Dproj<float4>(tex, uv.xyw).rgb, look.rgb) + look.w, 0.5f));
 #elif FUNC
-	half4 t = tex2Dproj<half4>(tex, uv);
+	// Exactly so: the compiler then has the GPU fetch the texel before the program
+	// starts. With <half4>, or a float3, the program waits for it (a third slower).
+	half4 t = tex2Dproj(tex, uv.xyw);
 #endif
 	half4 c;
 #if FUNC == 0
@@ -95,7 +89,7 @@ half4 main(
 	if (max(off.x, max(off.y, off.z)) * (half)key.w > 0.0h) discard;
 #endif
 #if FOG
-	c.rgb = saturate(c.rgb) * fog + fogAdd;
+	c.rgb = saturate(c.rgb) * fog.a + fog.rgb;
 #endif
 #if TEST
 	half a = floor(c.a * 255.0h + 0.5h);
