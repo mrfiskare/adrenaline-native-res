@@ -5,6 +5,7 @@
  * would run them. No wait is without an end, and each step is in the log
  * before it starts. */
 #include "../probes/app/probe_common.h"
+#include "kz_cull.h"
 #include "kz_render.h"
 #include <psp2/io/fcntl.h>
 #include <psp2/kernel/processmgr.h>
@@ -24,7 +25,7 @@ typedef struct { uint32_t magic, memory, rows, words, writes, blobs, address, di
 typedef struct {
     KzGroup *groups; uint32_t *pool; KzTransfer *transfers; uint32_t *list;
     ProbeBlock index, corner, uniforms;
-    KzOut out; KzStats stats;
+    KzOut out; KzStats stats; KzCull cull;
     KzWork work;
 } Slot;
 
@@ -58,9 +59,15 @@ static void give_up(const char *where) {
 }
 static void gpu_done(uint32_t value, const char *where) { if (probe_wait_notify(S.nf, value, PATIENCE) < 0) give_up(where); }
 
+static void cull(Slot *s) {
+    KzCull c = { 0 };
+    kz_cull(&s->out, &s->stats, S.ram.ptr, S.h.memory, KZ_RAM_BASE, &c);
+    s->cull = c;
+}
 static void group(Slot *s) {
     memcpy(s->list, S.ram.ptr, S.h.words * 4u); /* the PSP's memory is not cached: read once */
     kz_group(s->list, S.h.words, S.ram.ptr, S.h.memory, KZ_RAM_BASE, S.h.address, 1, &s->work, &s->out, &s->stats);
+    cull(s);
 }
 static int issue(Slot *s, unsigned color, int check, int timed, KzCounts *c) {
     const KzMemory m = { S.ram.ptr, S.h.memory, S.vram, S.writes, S.h.writes, S.blobs, S.h.blobs };
@@ -277,6 +284,7 @@ static int run(const char *tag, const char *path, uint32_t picture, int once) {
     if (s->stats.overflow) { rc = -6; goto done; }
     S.fill = 1;
     for (uint32_t i = 0; i < s->stats.groups; ++i) if ((s->pool[s->groups[i].state + 0xd3u] & 0x101u) == 0x101u) S.fill = 0;
+    probe_log("M1_CULL tag=%s groups=%u triangles=%u left_out=%u\n", tag, (unsigned)s->cull.groups, (unsigned)s->cull.looked, (unsigned)s->cull.left_out);
     probe_log("M1_GROUPS tag=%s prims=%u groups=%u indices=%u sprites=%u other=%u bad=%u transfers=%u writes=%u corner_bytes=%u pool_words=%u\n", tag, (unsigned)s->stats.prims,
         (unsigned)s->stats.groups, (unsigned)s->stats.indices, (unsigned)s->stats.sprites, (unsigned)s->stats.other, (unsigned)s->stats.bad_index, (unsigned)s->stats.transfers,
         (unsigned)S.h.writes, (unsigned)s->stats.corner_bytes, (unsigned)s->stats.pool_words);

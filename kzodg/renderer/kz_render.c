@@ -1,5 +1,6 @@
 /* SPDX-License-Identifier: GPL-3.0-or-later */
 #include "kz_render.h"
+#include "kz_cull.h"
 #include "kz_shaders.h"
 #include "kz_texfast.h"
 #include <malloc.h>
@@ -138,13 +139,13 @@ static int palette(Events *e, const uint32_t *r, uint32_t format, uint32_t **to)
     const uint32_t loaded = (r[0xc4] & 63u) * 32u, address = (r[KZ_CLUT_LOW] & 0xfffff0u) | (r[KZ_CLUT_HIGH] & 0x0f0000u) << 8;
     uint32_t left, org, bytes = loaded ? loaded : 256u * clut_wide;
     const uint8_t *clut = source(e, address, bytes, &left, &org);
-    if (!clut) return -6;
+    if (!clut) left = 0; /* never loaded, or from nowhere: zeros */
     if (bytes > left) bytes = left;
     uint32_t local[256 + 1];
     /* Read once: the PSP's memory is slow for the CPU. */
     uint8_t copy[2048] __attribute__((aligned(8)));
     if (bytes > sizeof copy) bytes = sizeof copy;
-    fetch(copy, clut, bytes);
+    if (bytes) fetch(copy, clut, bytes);
     c->hashed_bytes += bytes;
     const uint64_t hash = kz_hash(copy, bytes, (uint64_t)(r[0xc5] & 0x1fffffu) << 8 | format | 1ull << 40);
     uint32_t p = (uint32_t)hash >> 22;
@@ -184,9 +185,7 @@ static int texture_made(Events *e, const uint32_t *r, int check, SceGxmTexture *
     const uint32_t format = (r[0xc3] & 15u) <= 10u ? r[0xc3] & 15u : 0u;
     if ((filter & 4u) && !((r[0xc8] & 3u) == 1u && (int8_t)(r[0xc8] >> 16) <= 0)) n += r[0xc2] >> 16 & 7u;
     for (uint32_t i = 0; i < n; ++i) {
-        uint32_t lw = r[0xb8 + i] & 15u, lh = r[0xb8 + i] >> 8 & 15u;
-        if (lw > 9u) lw = 9u;
-        if (lh > 9u) lh = 9u;
+        const uint32_t lw = kz_texture_log(r[0xb8 + i]), lh = kz_texture_log(r[0xb8 + i] >> 8);
         KzTexLevel *t = &level[i];
         *t = (KzTexLevel){ (uint16_t)(1u << lw), (uint16_t)(1u << lh), (uint16_t)(r[0xa8 + i] & 0x7ffu), (uint8_t)format, r[0xc2] & 1u, r[0xc5] >> 2 & 31u, r[0xc5] >> 8 & 255u };
         if (!t->buffer_width) t->buffer_width = t->w;
@@ -419,7 +418,7 @@ static int picture_texture(const uint32_t *pixels, uint32_t filter, SceGxmTextur
 /* The coordinates count in the PSP's texture; ours is the 480x272 of it that show. */
 static void picture_coordinates(const uint32_t *r, KzVertex *v) {
     const uint32_t shift = (r[0xd2] & 3u) == 3u ? 2u : 1u, width = r[0x9d] & 0x7fcu, off = (((r[0xa0] & 0xfffff0u) - (r[0x9c] & 0x1ffff0u)) & 0x1fffffu) >> shift;
-    const float w = (float)(1u << (r[0xb8] & 15u)) / 480.0f, h = (float)(1u << (r[0xb8] >> 8 & 15u)) / 272.0f;
+    const float w = (float)(1u << kz_texture_log(r[0xb8])) / 480.0f, h = (float)(1u << kz_texture_log(r[0xb8] >> 8)) / 272.0f;
     float *d = v->draw[6];
     d[0] *= w; d[1] *= h;
     d[2] = d[2] * w + (float)(width ? off % width : 0u) / 480.0f;
@@ -476,24 +475,60 @@ static int fill(const KzTarget *to, uint32_t color, const uint32_t *pixels, uint
 }
 
 /* Some games draw larger than the screen and shrink the result into place with
- * one last copy out of the picture itself. Ours is larger already: the picture
- * is drawn over that whole size instead, and the copy left out. */
-static int shrinking_copy(const KzOut *out, const KzGroup *g, const uint32_t *r, float *half) {
-    if (g->kind != KZ_SPRITES || (g->vtype & 0x800003u) != 0x800002u || (g->vtype >> 7 & 3u) != 2u || (r[0x21] & 1u) || (r[0x22] & 1u) || (r[0xc9] & 7u) != 3u || (r[0xa0] & 0xfffff0u) != (r[0x9c] & 0x1ffff0u)) return 0;
-    KzFormat f;
-    kz_format(g->vtype, &f);
-    int most[4] = { 0, 0, 0, 0 }, least = 1 << 20; /* x, y, u, v */
-    for (uint32_t i = 0; i < g->count; ++i) {
-        const uint8_t *v = out->corner + g->base + (uint32_t)out->index[g->first + i] * g->step;
-        int16_t at[2]; uint16_t from[2];
-        memcpy(at, v + f.position, 4); memcpy(from, v + f.texcoord, 4);
-        const int now[4] = { at[0], at[1], from[0], from[1] };
-        for (int k = 0; k < 4; ++k) if (now[k] > most[k]) most[k] = now[k];
-        if (at[0] + at[1] + from[0] + from[1] < least) least = at[0] + at[1] + from[0] + from[1];
+ * one last copy out of the picture itself, in one piece or more. Ours is larger
+ * already: the picture is drawn over that whole size instead, and the copy left out.
+ * Returns the number of groups that make up such a copy from group `at` on. */
+static uint32_t shrinking_copy(const KzOut *out, const KzStats *stats, uint32_t at, float *half) {
+    float most[4] = { 0.0f, 0.0f, 0.0f, 0.0f }; /* x, y on the screen, u, v in the picture */
+    uint32_t end = at;
+    for (int pass = 0; pass < 2; ++pass) for (uint32_t i = at; pass ? i < end : i < stats->groups; ++i) {
+        const KzGroup *g = &out->groups[i];
+        const uint32_t *r = out->pool + g->state;
+        if (!g->count) { if (!pass) end = i + 1u; continue; }
+        const uint32_t psm = r[0xd2] & 3u, stride = r[0x9d] & 0x7fcu, wide = stride * (psm == 3u ? 4u : 2u);
+        const uint32_t off = ((r[0xa0] & 0xfffff0u) - (r[0x9c] & 0x1ffff0u)) & 0x1fffffu;
+        const int replaces = !(r[0x21] & 1u) || ((r[0xdf] & 0x7ffu) == 0xaau && (r[0xe0] & 0xffffffu) == 0xffffffu && !(r[0xe1] & 0xffffffu));
+        const int as_is = (r[0xc9] & 7u) == 3u || (!(r[0xc9] & 7u) && !(r[0x17] & 1u) && !(g->vtype >> 2 & 7u) && (r[0x55] & 0xffffffu) == 0xffffffu);
+        if (g->kind != KZ_SPRITES || !(r[0x1e] & 1u) || (r[0xd3] & 1u) || !wide || (r[0xa8] & 0x7ffu) != stride || (r[0xa8] & 0x0f0000u) != 0x040000u || (r[0xc2] & 1u) || (r[0xc3] & 15u) != psm
+            || !replaces || !as_is || (r[0x24] & 1u) || (r[0xc0] & 3u)) break;
+        const int through = g->vtype >> 23 & 1u, tt = g->vtype & 3u;
+        if (!tt || (g->vtype >> 9 & 3u)) break;
+        KzCullView view;
+        if (!through) kz_cull_view(r, out->pool + g->matrices, NULL, g->vtype, &view);
+        KzFormat f;
+        kz_format(g->vtype, &f);
+        const float from_x = (float)(off % wide) / (psm == 3u ? 4.0f : 2.0f), from_y = (float)(off / wide);
+        const float unit = tt == 1u ? 1.0f / 128.0f : tt == 2u ? 1.0f / 32768.0f : 1.0f;
+        const float w = through ? 1.0f : unit * (float)(1u << kz_texture_log(r[0xb8])), h = through ? 1.0f : unit * (float)(1u << kz_texture_log(r[0xb8] >> 8));
+        int fits = 1;
+        for (uint32_t k = 0; k < g->count && fits; ++k) {
+            const uint32_t corner = k % 6u;
+            if (corner && corner != 5u) continue;
+            const uint8_t *v = out->corner + g->base + (uint32_t)out->index[g->first + k] * g->step;
+            float now[4];
+            for (uint32_t c = 0; c < 2u; ++c) {
+                now[c] = kz_number(v + f.position + c * f.unit[3], f.unit[3]);
+                const uint8_t *t = v + f.texcoord + c * f.unit[1];
+                now[2u + c] = f.unit[1] == 1u ? (float)*t : f.unit[1] == 2u ? (float)(t[0] | t[1] << 8) : kz_number(t, 4u);
+            }
+            if (!through) {
+                const KzCullCorner c = kz_cull_corner(&view, v);
+                now[0] = c.x / c.w - (float)(r[0x4c] & 0xffffu) / 16.0f; now[1] = c.y / c.w - (float)(r[0x4d] & 0xffffu) / 16.0f;
+                now[2] *= kz_f24(r[0x48]); now[3] *= kz_f24(r[0x49]);
+                now[2] += kz_f24(r[0x4a]) / unit; now[3] += kz_f24(r[0x4b]) / unit;
+            }
+            now[2] = now[2] * w + from_x; now[3] = now[3] * h + from_y;
+            if (pass) for (int c = 0; c < 2; ++c) fits &= fabsf(now[2 + c] - now[c] * most[2 + c] / most[c]) < 2.0f;
+            else for (int c = 0; c < 4; ++c) { fits &= now[c] > -1.0f; if (now[c] > most[c]) most[c] = now[c]; }
+        }
+        if (pass && !fits) return 0;
+        if (!fits) break;
+        if (pass) continue;
+        end = i + 1u;
     }
-    if (least || most[0] < 480 || most[1] < 272 || (most[2] <= most[0] && most[3] <= most[1])) return 0;
-    half[0] = 240.0f * (float)most[2] / (float)most[0]; half[1] = 136.0f * (float)most[3] / (float)most[1];
-    return 1;
+    if (most[0] < 479.0f || most[1] < 271.0f || most[2] < most[0] - 1.0f || most[3] < most[1] - 1.0f || (most[2] < most[0] * 1.02f && most[3] < most[1] * 1.02f)) return 0;
+    half[0] = floorf(480.0f * most[2] / most[0] + 0.5f) * 0.5f; half[1] = floorf(272.0f * most[3] / most[1] + 0.5f) * 0.5f;
+    return end - at;
 }
 
 int kz_render_scene(const KzTarget *to, const KzMemory *mem, const KzOut *out, const KzStats *stats, KzCounts *c) {
@@ -518,7 +553,7 @@ int kz_render_scene(const KzTarget *to, const KzMemory *mem, const KzOut *out, c
 
     /* A picture that is a texture for its own later draws takes a scene more each
      * time: the next one starts from the finished one, on the other surface. */
-    uint32_t cuts = 0, shrunk = ~0u, was_end = 0;
+    uint32_t cuts = 0, shrunk = ~0u, shrunk_end = 0, was_end = 0;
     uint8_t turned = 1;
     for (uint32_t i = 0; i < stats->groups; ++i) {
         if (!out->groups[i].count || out->groups[i].vtype >> 23 & 1u) continue;
@@ -531,8 +566,12 @@ int kz_render_scene(const KzTarget *to, const KzMemory *mem, const KzOut *out, c
         for (uint32_t i = 0; i < stats->groups; ++i) {
             const uint32_t *r = out->pool + out->groups[i].state;
             if (!out->groups[i].count) continue;
+            if (shrunk != ~0u && i < shrunk_end) continue;
+            if (!cuts && shrunk == ~0u && (r[0x1e] & 1u) && (r[0xa8] & 0x0f0000u) == 0x040000u) {
+                const uint32_t n = shrinking_copy(out, stats, i, half);
+                if (n) { shrunk = i; shrunk_end = i + n; continue; }
+            }
             const int own = kz_own_picture(r, NULL) != 0;
-            if (own && !cuts && shrinking_copy(out, &out->groups[i], r, half)) { shrunk = i; continue; }
             if (!own) fresh = 1;
             else if (fresh) { ++cuts; fresh = 0; }
             if (cuts && !(r[0xd3] & 1u) && ((r[0x24] & 1u) || ((r[0x23] & 1u) && (r[0xde] & 7u) != 1u))) keep_depth = 1;
@@ -544,6 +583,13 @@ int kz_render_scene(const KzTarget *to, const KzMemory *mem, const KzOut *out, c
     const SceGxmColorSurface *const surface[2] = { to->color, to->other };
     const uint32_t *const pixels[2] = { to->pixels, to->other_pixels };
     SceGxmDepthStencilSurface deep = *to->depth;
+    /* What a game cleared before this list: the far end, by the first test that asks. */
+    for (uint32_t i = 0; i < stats->groups; ++i) {
+        const uint32_t *r = out->pool + out->groups[i].state;
+        if (!out->groups[i].count || (r[0xd3] & 1u) || !(r[0x23] & 1u) || (r[0xde] & 7u) < 4u) continue;
+        sceGxmDepthStencilSurfaceSetBackgroundDepth(&deep, (r[0xde] & 7u) < 6u ? 1.0f : 0.0f);
+        break;
+    }
     if (keep_depth) sceGxmDepthStencilSurfaceSetForceStoreMode(&deep, SCE_GXM_DEPTH_STENCIL_FORCE_STORE_ENABLED);
 
     int rc = sceGxmBeginScene(ctx, 0, to->rt, NULL, NULL, NULL, surface[target], &deep);
@@ -563,10 +609,13 @@ int kz_render_scene(const KzTarget *to, const KzMemory *mem, const KzOut *out, c
     for (uint32_t i = 0; i < stats->groups; ++i) {
         const KzGroup *g = &out->groups[i];
         todo |= g->changed; /* what no draw has taken up yet, also from groups left out */
+#ifdef KZ_STOP /* looking for the group that spoils a picture */
+        if (i >= KZ_STOP) break;
+#endif
         if (!g->count) continue;
         if (g->kind != held_kind || g->vtype != held_vtype) todo |= KZ_PIXEL | KZ_VERTEX;
         const uint32_t *r = out->pool + g->state;
-        if (i == shrunk) { half[0] = 240.0f; half[1] = 136.0f; todo = ~0u; held_scissor[0] = ~0u; continue; }
+        if (shrunk != ~0u && i >= shrunk && i < shrunk_end) { half[0] = 240.0f; half[1] = 136.0f; todo = ~0u; held_scissor[0] = ~0u; continue; }
         const int own = cuts && kz_own_picture(r, NULL) != 0;
         if (!own) fresh = 1;
         else if (fresh) {
@@ -658,7 +707,7 @@ int kz_render_scene(const KzTarget *to, const KzMemory *mem, const KzOut *out, c
             }
             if (own != was_own) todo |= KZ_VERTEX;
             was_own = own;
-            if (bad == -1 || bad == -6) { ++c->skipped; todo |= KZ_PIXEL | KZ_TEXTURE; continue; } /* outside what was recorded */
+            if (bad == -1 || bad == -8) { ++c->skipped; todo |= KZ_PIXEL | KZ_TEXTURE; continue; } /* outside what was recorded */
             if (bad) KZ_FAIL(-30 + bad);
             sceGxmSetFragmentTexture(ctx, 0, &t);
             todo &= ~(uint32_t)KZ_TEXTURE;

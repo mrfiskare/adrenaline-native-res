@@ -135,6 +135,9 @@ static inline uint32_t kz_own_picture(const uint32_t *r, float *look) {
     return 0;
 }
 
+/* Games name sizes up to 1024, and use them. */
+static inline uint32_t kz_texture_log(uint32_t size) { return (size & 15u) > 10u ? 10u : size & 15u; }
+
 /* The texture's own part of `missing`. */
 static inline uint32_t kz_texture_missing(const uint32_t *r) {
     const uint32_t wide = (r[0xd2] & 3u) == 3u ? 4u : 2u, texture = (r[0xa0] & 0xfffff0u) | (r[0xa8] & 0xff0000u) << 8, from = r[0x9c] & 0x1ffff0u, at = texture & 0x1fffffu;
@@ -390,7 +393,7 @@ static inline void kz_vertex(const uint32_t *r, const uint32_t *m, const KzPixel
     if (p->textured) {
         const float scale = tt ? weigh[tt] : 0.0f;
         if (through) {
-            const float w = (float)(1u << (r[0xb8] & 15u)), h = (float)(1u << (r[0xb8] >> 8 & 15u));
+            const float w = (float)(1u << kz_texture_log(r[0xb8])), h = (float)(1u << kz_texture_log(r[0xb8] >> 8));
             d[6][0] = tt ? 1.0f / w : 0.0f; d[6][1] = tt ? 1.0f / h : 0.0f;
         } else if (simple) {
             const float o = 1.0f / t[2][3];
