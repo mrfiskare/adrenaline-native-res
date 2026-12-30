@@ -250,7 +250,7 @@ static int texture_made(Events *e, const uint32_t *r, int check, SceGxmTexture *
     Texture *t = NULL;
     for (uint32_t i = 0; i < TEXTURES; ++i, at = (at + 1u) & (TEXTURES - 1u)) {
         t = &R.textures[at];
-        if (!t->used || !memcmp(t->key, key, sizeof key)) break;
+        if (!t->used || !kz_other(t->key, key, sizeof key / 4u)) break;
         t = NULL;
     }
     if (!t) return -2;
@@ -336,7 +336,7 @@ static int texture(Events *e, const uint32_t *r, int check, SceGxmTexture *to) {
     }
     for (uint32_t i = 0; i < n; ++i) h = (h ^ key[i]) * 0x9e3779b1u ^ h >> 15;
     Memo *m = &R.memo[(h ^ h >> 16) & (MEMO - 1u)];
-    if (m->scene == R.scene && (!own || (m->change == R.change && m->transfer == e->transfer)) && !memcmp(m->key, key, sizeof key)) {
+    if (m->scene == R.scene && (!own || (m->change == R.change && m->transfer == e->transfer)) && !kz_other(m->key, key, sizeof key / 4u)) {
         *to = m->made;
         ++e->counts->remembered;
         return 0;
@@ -1123,7 +1123,7 @@ int kz_render_scene(const KzTarget *to, const KzMemory *mem, const KzOut *out, c
             const SceGxmFragmentProgram *fp = fragment(&p, &uniforms, &rc);
             if (!fp) goto end;
             if (fp != held_fp) { sceGxmSetFragmentProgram(ctx, fp); held_fp = fp; uniforms_there = 0; ++c->fragment_programs; }
-            if (uniforms && !(uniforms_there && !memcmp(held_uniform, p.uniform, sizeof held_uniform))) {
+            if (uniforms && !(uniforms_there && !kz_other(held_uniform, p.uniform, sizeof held_uniform / 4u))) {
                 if ((rc = pixel_uniforms(ctx, &p, (const float (*)[4])p.uniform)) != 0) goto end;
                 memcpy(held_uniform, p.uniform, sizeof held_uniform);
                 uniforms_there = 1;

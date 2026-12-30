@@ -129,6 +129,10 @@ typedef struct { uint32_t groups, looked, left_out, known, scanned, near; } KzCu
 #ifdef __ARM_NEON
 #include <arm_neon.h>
 typedef float32x4_t KzFour;
+/* GCC 14 and newer make four comparisons on the other unit of vcgeq_f32(), as NEON takes the
+ * smallest numbers for 0, and each of those waits for its flags. */
+static inline uint32x4_t kz4_from(KzFour a, KzFour b) { uint32x4_t to; __asm__("vcge.f32 %q0, %q1, %q2" : "=w"(to) : "w"(a), "w"(b)); return to; } /* a >= b */
+static inline uint32x4_t kz4_above(KzFour a, KzFour b) { uint32x4_t to; __asm__("vcgt.f32 %q0, %q1, %q2" : "=w"(to) : "w"(a), "w"(b)); return to; } /* a > b */
 static inline KzFour kz4(const float *p) { return vld1q_f32(p); }
 static inline KzFour kz4_times(KzFour a, float b) { return vmulq_n_f32(a, b); }
 static inline KzFour kz4_add(KzFour a, KzFour b) { return vaddq_f32(a, b); }
@@ -392,7 +396,15 @@ static inline void kz_sides(const float (*row)[4], int clips, const float edge[4
     }
 #endif
 }
+/* `p`: a place, and another number behind it that may be read. */
+#ifdef __ARM_NEON
+static inline KzFour kz_sides_at(const KzFour c[4], const float *p) {
+    const float32x4_t x = vld1q_f32(p);
+    return vaddq_f32(vmlaq_lane_f32(vmlaq_lane_f32(vmulq_lane_f32(c[0], vget_low_f32(x), 0), c[1], vget_low_f32(x), 1), c[2], vget_high_f32(x), 0), c[3]);
+}
+#else
 static inline KzFour kz_sides_at(const KzFour c[4], const float *p) { return kz4_add(kz4_more(kz4_more(kz4_times(c[0], p[0]), c[1], p[1]), c[2], p[2]), c[3]); }
+#endif
 
 /* What is linear in a position has its least and most in the box's corners. For each of
  * the 12 limits a bit: all of the box is outside (0..11), all of it is inside (16..27).
@@ -409,7 +421,7 @@ static inline uint32_t kz_box_sides(const KzBox *m, const KzSides *side, float a
         const float32x4_t mid = kz_sides_at(c, m->middle); \
         const float32x4_t wide = vmlaq_lane_f32(vmlaq_lane_f32(vmulq_lane_f32(vabsq_f32(c[0]), vget_low_f32(half), 0), vabsq_f32(c[1]), vget_low_f32(half), 1), vabsq_f32(c[2]), vget_high_f32(half), 0); \
         const float32x4_t room = vmlaq_n_f32(vaddq_f32(wide, little), vaddq_f32(vabsq_f32(mid), wide), add); \
-        const uint32x4_t out = vandq_u32(vcltq_f32(vaddq_f32(mid, room), vdupq_n_f32(0.0f)), bit), in = vandq_u32(vcgtq_f32(mid, room), bit); \
+        const uint32x4_t out = vandq_u32(kz4_above(vdupq_n_f32(0.0f), vaddq_f32(mid, room)), bit), in = vandq_u32(kz4_above(mid, room), bit); \
         to = vorrq_u32(to, vorrq_u32(vshlq_n_u32(out, 4 * k), vshlq_n_u32(in, 16 + 4 * k))); \
     } while (0)
     KZ_SIDE(0); KZ_SIDE(1); KZ_SIDE(2);
@@ -446,7 +458,7 @@ static inline int kz_box_fits(const KzBox *m, const KzSides *side, uint32_t n, f
  * far plane: the PSP leaves out a triangle that is there with all corners. */
 static inline uint8_t kz_code(KzFour a, KzFour b, int clips) {
 #ifdef __ARM_NEON
-    const uint32x4_t in = vcgeq_f32(a, vdupq_n_f32(0.0f)), more = vcgtq_f32(b, vdupq_n_f32(0.0f));
+    const uint32x4_t in = kz4_from(a, vdupq_n_f32(0.0f)), more = kz4_above(b, vdupq_n_f32(0.0f));
     const uint16x8_t both = vcombine_u16(vmovn_u32(in), vmovn_u32(more));
     const uint64_t bits = vget_lane_u64(vreinterpret_u64_u8(vmovn_u16(both)), 0);
     const uint32_t low = (uint32_t)bits, high = (uint32_t)(bits >> 32);
@@ -515,9 +527,9 @@ static inline void kz_cull_part_of(const KzOut *out, uint32_t from, uint32_t to,
                 v.bones = v.f.weight == 0xffffu ? 0u : (g->vtype >> 14 & 7u) + 1u;
                 last_vtype = g->vtype; last_bone = ~0u;
             }
-            if (g->matrices != last_matrices || memcmp(screen, last_screen, sizeof screen)) {
+            if (g->matrices != last_matrices || kz_other(screen, last_screen, 11u)) {
                 /* The way from the world to the screen is the same for most models of a scene. */
-                const int moved = memcmp(screen, last_screen, 28), other = moved || memcmp(m + 12, last_view, sizeof last_view);
+                const int moved = kz_other(screen, last_screen, 7u), other = moved || kz_other(m + 12, last_view, 28u);
                 float world[3][4];
                 if (other) {
                     float view[3][4], all[6][4];
@@ -595,10 +607,16 @@ static inline void kz_cull_part_of(const KzOut *out, uint32_t from, uint32_t to,
                     }
                     const float *const places = (const float *)(const void *)(part + 1);
                     KZ_PHASE(KZ_AT_CULL, 9);
-                    for (uint32_t k = 0; k < part->vertices; ++k) {
+                    if (!v.bones) {
+                        const KzFour a[4] = { side[0].a[0], side[0].a[1], side[0].a[2], side[0].a[3] }, b[4] = { side[0].b[0], side[0].b[1], side[0].b[2], side[0].b[3] };
+                        const float *p = places;
+                        for (uint32_t k = 0, all = part->vertices; k < all; ++k, p += 3) {
+                            __builtin_prefetch(p + 32);
+                            code[k] = kz_code(kz_sides_at(a, p), kz_sides_at(b, p), clips);
+                        }
+                    } else for (uint32_t k = 0; k < part->vertices; ++k) {
                         const float *const p = places + k * stride;
                         __builtin_prefetch(p + 32);
-                        if (!v.bones) { code[k] = kz_code(kz_sides_at(side[0].a, p), kz_sides_at(side[0].b, p), clips); continue; }
                         KzFour a = kz4_times(kz_sides_at(side[0].a, p), p[3]), b = kz4_times(kz_sides_at(side[0].b, p), p[3]);
                         float sum = p[3];
                         for (uint32_t w = 1; w < v.bones; ++w) {

@@ -487,11 +487,11 @@ static inline void kz_group(const uint32_t *list, uint32_t words, const uint8_t 
             }
             const uint32_t bones = !curve && (vt >> 9) & 3u ? ((vt >> 14) & 7u) + 1u : 0u;
             if (matrix_dirty) {
-                if ((matrix_dirty & KZ_WORLD) && memcmp(st->world, work->held.world, sizeof st->world)) why_matrix |= KZ_WORLD;
-                if ((matrix_dirty & KZ_VIEW) && memcmp(st->view, work->held.view, sizeof st->view)) why_matrix |= KZ_VIEW;
-                if ((matrix_dirty & KZ_PROJ) && memcmp(st->proj, work->held.proj, sizeof st->proj)) why_matrix |= KZ_PROJ;
-                if ((matrix_dirty & KZ_TGEN) && memcmp(st->tgen, work->held.tgen, sizeof st->tgen)) why_matrix |= KZ_TGEN;
-                if ((matrix_dirty & KZ_BONE) && bones && memcmp(st->bone, work->held.bone, bones * 48u)) why_matrix |= KZ_BONE;
+                if ((matrix_dirty & KZ_WORLD) && kz_other(st->world, work->held.world, sizeof st->world / 4u)) why_matrix |= KZ_WORLD;
+                if ((matrix_dirty & KZ_VIEW) && kz_other(st->view, work->held.view, sizeof st->view / 4u)) why_matrix |= KZ_VIEW;
+                if ((matrix_dirty & KZ_PROJ) && kz_other(st->proj, work->held.proj, sizeof st->proj / 4u)) why_matrix |= KZ_PROJ;
+                if ((matrix_dirty & KZ_TGEN) && kz_other(st->tgen, work->held.tgen, sizeof st->tgen / 4u)) why_matrix |= KZ_TGEN;
+                if ((matrix_dirty & KZ_BONE) && bones && kz_other(st->bone, work->held.bone, bones * 12u)) why_matrix |= KZ_BONE;
             }
             if (kind != KZ_TRIANGLES) {
                 start = (corner - g->base) / size;

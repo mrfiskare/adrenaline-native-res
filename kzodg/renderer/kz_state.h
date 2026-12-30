@@ -649,7 +649,7 @@ static inline void kz_vertex(const uint32_t *r, const uint32_t *m, const KzPixel
     /* Most draws only move the model, or its texture: the lights shine as they did. */
     const float by[2] = { (float)((uint32_t)(ct != 0u) | (uint32_t)p->textured << 1), p->uniform[1][3] };
     if (v->keep_light && by[0] == v->lit_by[0] && by[1] == v->lit_by[1]) {
-        v->same_light = !memcmp(l, world, sizeof world);
+        v->same_light = !kz_other(l, world, sizeof world / 4u);
         if (!v->same_light) memcpy(l, world, sizeof world);
         v->lights = v->light_vectors == 37u ? 2u : kz_plain_light(l);
         return;

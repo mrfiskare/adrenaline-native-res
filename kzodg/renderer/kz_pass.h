@@ -9,6 +9,14 @@
 #include <stdint.h>
 #include <string.h>
 
+/* Whether `n` words differ: the plugin has no C library, and its memcmp() goes byte by byte. */
+typedef uint32_t __attribute__((may_alias)) KzWord;
+static inline int kz_other(const void *a, const void *b, uint32_t n) {
+    const KzWord *p = (const KzWord *)a, *q = (const KzWord *)b;
+    for (uint32_t i = 0; i < n; ++i) if (p[i] != q[i]) return 1;
+    return 0;
+}
+
 enum { KZ_PASSES = 64, KZ_READS = 12, KZ_CANVASES = 3, KZ_CANVAS_W = 512, KZ_CANVAS_H = 272, KZ_UPLOADS = 1024, KZ_FROM_MAIN = 0xfe, KZ_FROM_NONE = 0xff };
 
 typedef struct { uint32_t at, address, width, format, across; uint8_t from, looks; } KzRead; /* from: a pass, or KZ_FROM_*; looks: an indexed one that may be a channel of a picture of these formats */
