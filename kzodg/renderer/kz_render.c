@@ -526,11 +526,13 @@ int kz_canvases_open(KzCanvases *c, uint8_t *color, uint8_t *depth) {
 }
 /* A picture beside the main one as a texture, with the PSP's stored alpha where its format has one. `scale`:
  * what the coordinates get, for the part of it that is there. */
-static int canvas_texture(const uint8_t *pixels, uint32_t column, const uint32_t *r, float scale[2], SceGxmTexture *t) {
-    const uint32_t w = 1u << kz_texture_log(r[0xb8]), h = 1u << kz_texture_log(r[0xb8] >> 8), filter = r[0xc6];
+static int canvas_texture(const uint8_t *pixels, uint32_t column, const uint32_t *r, float scale[3], SceGxmTexture *t) {
+    const uint32_t format = r[0xc3] & 15u, h = 1u << kz_texture_log(r[0xb8] >> 8), filter = format < 4u ? r[0xc6] : 0u;
+    const uint32_t w = (1u << kz_texture_log(r[0xb8])) >> (format == 5u) /* two bytes to a pixel */;
     const uint32_t wide = w < KZ_CANVAS_W - column ? w : KZ_CANVAS_W - column, high = h < KZ_CANVAS_H ? h : KZ_CANVAS_H;
-    const int rc = sceGxmTextureInitLinearStrided(t, pixels + column * 4u, r[0xc3] & 15u ? SCE_GXM_TEXTURE_FORMAT_U8U8U8U8_ABGR : SCE_GXM_TEXTURE_FORMAT_X8U8U8U8_1BGR, wide, high, KZ_CANVAS_W * 4u);
+    const int rc = sceGxmTextureInitLinearStrided(t, pixels + column * 4u, (r[0xc3] & 15u) && (r[0xc3] & 15u) < 4u ? SCE_GXM_TEXTURE_FORMAT_U8U8U8U8_ABGR : SCE_GXM_TEXTURE_FORMAT_X8U8U8U8_1BGR, wide, high, KZ_CANVAS_W * 4u);
     if (rc) return rc;
+    scale[2] = format == 5u ? -0.5f / (float)wide : 0.0f; /* of which it is the second */
     scale[0] = (float)w / (float)wide; scale[1] = (float)h / (float)high;
     sceGxmTextureSetMinFilter(t, filter & 1u ? SCE_GXM_TEXTURE_FILTER_LINEAR : SCE_GXM_TEXTURE_FILTER_POINT);
     sceGxmTextureSetMagFilter(t, filter >> 8 & 1u ? SCE_GXM_TEXTURE_FILTER_LINEAR : SCE_GXM_TEXTURE_FILTER_POINT);
@@ -910,7 +912,7 @@ int kz_render_scene(const KzTarget *to, const KzMemory *mem, const KzOut *out, c
     Held held = { .can = { 1 }, .passes = 0 }, other_held, *now_held = &held;
     int side_cleared = 0;
     const float all_half[2] = { KZ_CANVAS_W / 2.0f, KZ_CANVAS_H / 2.0f };
-    float place[2] = { KZ_W / 2.0f, KZ_H / 2.0f }, scale[2] = { 1.0f, 1.0f }; /* the viewport, and what a canvas as a texture needs */
+    float place[2] = { KZ_W / 2.0f, KZ_H / 2.0f }, scale[3] = { 1.0f, 1.0f, 0.0f }; /* the viewport, and what a canvas as a texture needs */
     uint32_t pass = 0; /* of a group that is drawn more than once */
     for (uint32_t late = !some_early; late < 2u; ++late, e.transfer = 0)
     for (uint32_t i = 0; i < stats->groups; pass ? (void)0 : (void)++i) {
@@ -1043,7 +1045,7 @@ int kz_render_scene(const KzTarget *to, const KzMemory *mem, const KzOut *out, c
             flat = straight;
             todo |= KZ_VERTEX | ((r[0x1e] & 1u) && (r[0xc8] & 3u) == 2u ? KZ_PIXEL : 0u);
         }
-        const int new_pixel = (todo & KZ_PIXEL) || p.clear_stencil /* its value is in the vertices */ || p.held || p.brighter || p.twice || p.apart || p.split /* their last pass was special */ || (p.material && (todo & KZ_VERTEX));
+        const int new_pixel = (todo & KZ_PIXEL) || ((todo & KZ_TEXTURE) && (own || from || was_own || p.own)) /* which channel it takes is part of the program's numbers */ || p.clear_stencil /* its value is in the vertices */ || p.held || p.brighter || p.twice || p.apart || p.split /* their last pass was special */ || (p.material && (todo & KZ_VERTEX));
         if (new_pixel) {
             ++c->states;
             kz_pixel(r, g->kind, &p);
@@ -1072,6 +1074,13 @@ int kz_render_scene(const KzTarget *to, const KzMemory *mem, const KzOut *out, c
             else if (p.brighter) {
                 memcpy(p.uniform[2], p.more, sizeof p.more);
                 p.uniform[2][3] = p.uniform[3][0] = p.uniform[3][2] = p.uniform[3][3] = 0.0f; p.uniform[3][1] = 1.0f;
+            }
+            if (from) {
+                p.own = 0;
+                if ((r[0xc3] & 15u) >= 4u) {
+                    if (!kz_beside_look(from->psm, from->stride, r, p.uniform[7]) || (p.func != 1u && p.func != 4u) || p.fog || p.key) { p.missing |= KZ_MISS_OWN_PICTURE; p.nothing = 1; }
+                    else { p.own = 2; p.lod = 0; }
+                }
             }
             /* The GE cuts what it mixes from four texels to whole steps too. In a glow, scaled down
              * and up again round after round, that adds up. */
@@ -1159,7 +1168,7 @@ int kz_render_scene(const KzTarget *to, const KzMemory *mem, const KzOut *out, c
             SceGxmTexture t;
             kz_render_at[1] = 2;
             const int bad = p.own == 3u && own ? depth_texture(&deep, &t) : from ? canvas_texture(to->canvases->pixels[from->canvas], column, r, scale, &t) : own ? picture_texture(pixels[side ? target : target ^ 1], p.own == 2u ? 0u : r[0xc6], side && alpha_there, &t) : texture(&e, r, to->check, &t);
-            if (p.own >= 2u && own) {
+            if (p.own >= 2u && (own || from)) {
                 SceGxmTexture colors;
                 uint32_t *data = NULL;
                 const int no = palette(&e, r, 7u, 1u, &data);
@@ -1186,7 +1195,7 @@ int kz_render_scene(const KzTarget *to, const KzMemory *mem, const KzOut *out, c
             kz_vertex(r, out->pool + g->matrices, &p, &v);
             v.draw[9][1] = flat ? 1.0f : 0.0f;
             if (own) picture_coordinates(r, &v);
-            else if (from) for (int k = 0; k < 2; ++k) { v.draw[6][k] *= scale[k]; v.draw[6][2 + k] *= scale[k]; }
+            else if (from) for (int k = 0; k < 2; ++k) { v.draw[6][k] *= scale[k]; v.draw[6][2 + k] = v.draw[6][2 + k] * scale[k] + (k ? 0.0f : scale[2]); }
             if (end) { v.draw[2][2] = 0.0f; v.draw[2][3] = end == 1u ? -1.0f : 1.0f; v.depth[0] = v.depth[1] = 0.5f; }
             if (v.depth[0] != held_range[0] || v.depth[1] != held_range[1]) {
                 sceGxmSetViewport(ctx, place[0] + (side ? (float)canvas->x : 0.0f), place[0], place[1], -place[1], v.depth[0], v.depth[1]);

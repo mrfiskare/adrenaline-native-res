@@ -11,7 +11,7 @@
 
 enum { KZ_PASSES = 64, KZ_READS = 12, KZ_CANVASES = 3, KZ_CANVAS_W = 512, KZ_CANVAS_H = 272, KZ_UPLOADS = 1024, KZ_FROM_MAIN = 0xfe, KZ_FROM_NONE = 0xff };
 
-typedef struct { uint32_t at, address, width, format, across; uint8_t from; } KzRead; /* from: a pass, or KZ_FROM_* */
+typedef struct { uint32_t at, address, width, format, across; uint8_t from, looks; } KzRead; /* from: a pass, or KZ_FROM_*; looks: an indexed one that may be a channel of a picture of these formats */
 typedef struct {
     uint32_t begin, end;        /* its draws, in words of the list */
     uint32_t target, stride, psm;
@@ -30,6 +30,38 @@ typedef struct {
 typedef struct { struct { uint32_t at, from, to; } upload[KZ_UPLOADS]; uint32_t uploads; } KzUploads; /* only while planning */
 
 static inline uint32_t kz_pass_wide(uint32_t psm) { return psm == 3u ? 4u : 2u; }
+/* Does the palette of an indexed texture take one channel of a picture of format `psm`, which it
+ * lies on? `look` then picks that channel, for the place in the palette. */
+static inline int kz_channel(uint32_t psm, const uint32_t *r, float *look) {
+    const uint32_t format = r[0xc3] & 15u;
+    if (format != (psm == 3u ? 7u : 6u)) return 0;
+    static const uint8_t from[4][4] = { { 0, 5, 11, 16 }, { 0, 5, 10, 15 }, { 0, 4, 8, 12 }, { 0, 8, 16, 24 } };
+    const uint32_t shift = r[0xc5] >> 2 & 31u, mask = r[0xc5] >> 8 & 255u;
+    for (uint32_t k = 0; k < 3u; ++k) {
+        const uint32_t end = from[psm][k + 1u], bits = end - from[psm][k];
+        if (shift < from[psm][k] || shift >= end) continue;
+        if (((mask + 1u) & mask) || mask + 1u < 1u << (end - shift) || (shift + 8u > end && mask >> (end - shift) && psm != 3u)) return 0;
+        const float over = (float)(1u << (8u - bits + shift - from[psm][k])) * 256.0f;
+        if (look) { look[0] = look[1] = look[2] = 0.0f; look[k] = 255.0f / over; look[3] = 0.5f / over; }
+        return 1;
+    }
+    return 0;
+}
+
+static inline void kz_upper_byte(uint32_t psm, float *look) {
+    const float top = psm == 0u ? 2.0f : 1.0f; /* 565: 8 blue + green / 8; 5551: 4 blue + green / 8, and a bit of the stencil, which is left out */
+    if (look) { look[0] = 0.0f; look[1] = top * 3.98f / 256.0f; look[2] = top * 127.5f / 256.0f; look[3] = 0.0f; }
+}
+/* The same for a picture beside the main one, of `stride` and format `psm`, that is read as an
+ * indexed texture `width` wide: 1 a channel, 2 the upper bytes, 0 neither. */
+static inline int kz_beside_look(uint32_t psm, uint32_t stride, const uint32_t *r, float *look) {
+    const uint32_t width = r[0xa8] & 0x7ffu;
+    if (width == stride && kz_channel(psm, r, look)) return 1;
+    if (psm > 1u || (r[0xc3] & 15u) != 5u || width != 2u * stride || (r[0xc5] >> 2 & 31u) || (r[0xc5] >> 8 & 255u) != 255u) return 0;
+    kz_upper_byte(psm, look);
+    return 2;
+}
+
 /* Was video memory from `a` on, `bytes` long, written by a transfer between two places of the list? */
 static inline int kz_plan_covered(const KzUploads *p, uint32_t a, uint32_t bytes, uint32_t after, uint32_t before) {
     for (uint32_t i = p->uploads; i--; ) {
@@ -42,7 +74,7 @@ static inline int kz_plan_covered(const KzUploads *p, uint32_t a, uint32_t bytes
 /* The column of pass `j` where texture `r` begins; -1: it isn't one of its picture. */
 static inline int kz_plan_column(const KzPass *j, const KzRead *r) {
     const uint32_t wide = kz_pass_wide(j->psm), off = r->address - j->target;
-    if (r->address < j->target || r->format != j->psm || r->width != j->stride || off >= j->stride * wide) return -1;
+    if (r->address < j->target || (r->format == j->psm ? r->width != j->stride : !(r->looks >> j->psm & 1u) || r->width != j->stride << (r->format == 5u)) || off >= j->stride * wide) return -1;
     return off / wide < KZ_CANVAS_W ? (int)(off / wide) : -1;
 }
 
@@ -100,7 +132,7 @@ static inline void kz_plan(KzPlan *p, KzUploads *u, const uint32_t *list, uint32
         [4] = DRAW, [5] = DRAW, [6] = DRAW, [0xea] = UPLOAD,
         [0x9c] = TARGET, [0x9d] = TARGET, [0xd2] = TARGET,
         [0x1e] = TEXTURE, [0xd3] = TEXTURE, [0xa0] = TEXTURE,
-        [0xa8] = TEXTURE, [0xc3] = TEXTURE, [0xb8] = TEXTURE,
+        [0xa8] = TEXTURE, [0xc3] = TEXTURE, [0xb8] = TEXTURE, [0xc5] = TEXTURE,
         [0xb4] = TRACK, [0xb5] = TRACK, [0xee] = TRACK, [0xec] = TRACK,
         [0xd5] = TRACK, [0x24] = TRACK, [0x23] = TRACK, [0xde] = TRACK, [0xc2] = TRACK, [0xdd] = TRACK, [0xe9] = TRACK,
     };
@@ -152,11 +184,15 @@ static inline void kz_plan(KzPlan *p, KzUploads *u, const uint32_t *list, uint32
             new_texture = 0;
             if (!(r[0x1e] & 1u) || (r[0xd3] & 1u) || (r[0xa8] & 0x0f0000u) != 0x040000u || (r[0xc2] & 1u)) continue;
             const uint32_t a = r[0xa0] & 0x1ffff0u, width = r[0xa8] & 0x7ffu, format = r[0xc3] & 15u, across = 1u << (r[0xb8] & 15u);
-            uint32_t k = 0;
+            uint32_t k = 0, looks = 0;
+            if (format >= 5u && format < 8u && !(r[0xc0] & 3u)) for (uint32_t psm = 0; psm < 4u; ++psm) looks |= (uint32_t)(kz_beside_look(psm, format == 5u ? width / 2u : width, r, NULL) != 0) << psm;
             while (k < now->reads && !(now->read[k].address == a && now->read[k].width == width && now->read[k].format == format)) ++k;
             if (k == KZ_READS) continue;
-            if (k == now->reads) { now->read[k] = (KzRead){ i, a, width, format, across, KZ_FROM_NONE }; ++now->reads; }
-            else if (across > now->read[k].across) now->read[k].across = across;
+            if (k == now->reads) { now->read[k] = (KzRead){ i, a, width, format, across, KZ_FROM_NONE, (uint8_t)looks }; ++now->reads; }
+            else {
+                now->read[k].looks |= (uint8_t)looks;
+                if (across > now->read[k].across) now->read[k].across = across;
+            }
         }
     }
     if (!now) return;
@@ -194,7 +230,7 @@ static inline void kz_plan(KzPlan *p, KzUploads *u, const uint32_t *list, uint32
                 const uint32_t wide = kz_pass_wide(w->psm), low = q->read[k].address < w->target ? q->read[k].address : w->target;
                 if (!o->main && o->psm == w->psm && o->stride == w->stride && o->target >= low && o->target < q->read[k].address + q->read[k].across * wide) {
                     o->wanted = 1;
-                    if (q->read[k].format && o->stencil) o->store_alpha = 1;
+                    if (q->read[k].format && q->read[k].format < 4u && o->stencil) o->store_alpha = 1;
                 }
             }
         }

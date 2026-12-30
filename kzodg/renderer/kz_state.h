@@ -204,26 +204,14 @@ static inline uint32_t kz_own_picture(const uint32_t *r, float *look) {
         return 3;
     }
     if (kz_own_bytes(r)) {
-        const float top = (r[0xd2] & 3u) == 0u ? 2.0f : 1.0f; /* 565: 8 blue + green / 8; 5551: 4 blue + green / 8, and a bit of the stencil, which is left out */
-        if (look) { look[0] = 0.0f; look[1] = top * 3.98f / 256.0f; look[2] = top * 127.5f / 256.0f; look[3] = 0.0f; }
+        kz_upper_byte(r[0xd2] & 3u, look);
         return 2;
     }
     const uint32_t psm = r[0xd2] & 3u, format = r[0xc3] & 15u, stride = r[0x9d] & 0x7fcu;
     const uint32_t off = ((r[0xa0] & 0xfffff0u) - (r[0x9c] & 0x1ffff0u)) & 0x1fffffu;
     if ((r[0xc2] & 1u) || (r[0xa8] & 0x7ffu) != stride || off >= stride * 272u * (psm == 3u ? 4u : 2u) || kz_beside(off, stride, psm == 3u ? 4u : 2u) || (r[0xc0] & 3u)) return 0;
     if (format == psm) return 1;
-    if (format != (psm == 3u ? 7u : 6u)) return 0;
-    static const uint8_t from[4][4] = { { 0, 5, 11, 16 }, { 0, 5, 10, 15 }, { 0, 4, 8, 12 }, { 0, 8, 16, 24 } };
-    const uint32_t shift = r[0xc5] >> 2 & 31u, mask = r[0xc5] >> 8 & 255u;
-    for (uint32_t k = 0; k < 3u; ++k) {
-        const uint32_t end = from[psm][k + 1u], bits = end - from[psm][k];
-        if (shift < from[psm][k] || shift >= end) continue;
-        if (((mask + 1u) & mask) || mask + 1u < 1u << (end - shift) || (shift + 8u > end && mask >> (end - shift) && psm != 3u)) return 0;
-        const float over = (float)(1u << (8u - bits + shift - from[psm][k])) * 256.0f;
-        if (look) { look[0] = look[1] = look[2] = 0.0f; look[k] = 255.0f / over; look[3] = 0.5f / over; }
-        return 2;
-    }
-    return 0;
+    return kz_channel(psm, r, look) ? 2u : 0u;
 }
 
 /* Games name sizes up to 1024, and use them. */
