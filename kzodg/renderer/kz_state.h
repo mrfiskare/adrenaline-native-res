@@ -292,20 +292,24 @@ static inline void kz_pixel_held(const uint32_t *r, uint32_t kind, float held, K
 
     if (r[0x22] & 1u) {
         const uint32_t f = r[0xdb] & 7u;
-        const float ref = (float)(r[0xdb] >> 8 & r[0xdb] >> 16 & 255u);
+        /* The mask applies to both sides. One that keeps the high bits rounds down to a
+         * multiple of `step`, so the masked values that match are still one range. A mask
+         * with gaps is not: it is tested as if it were whole. */
+        const uint32_t mask = r[0xdb] >> 16 & 255u, low = 256u - mask;
+        const float ref = (float)(r[0xdb] >> 8 & mask), step = low <= 128u && !(low & (low - 1u)) ? (float)low : 1.0f;
         float lo = -1.0f, hi = 256.0f, in = 1.0f;
         switch (f) {
         case 0: p->nothing = 1; break;
         case 1: break;
-        case 2: lo = ref - 0.5f; hi = ref + 0.5f; break;
-        case 3: lo = ref - 0.5f; hi = ref + 0.5f; in = -1.0f; break;
+        case 2: lo = ref - 0.5f; hi = ref + step - 0.5f; break;
+        case 3: lo = ref - 0.5f; hi = ref + step - 0.5f; in = -1.0f; break;
         case 4: hi = ref - 0.5f; break;
-        case 5: hi = ref + 0.5f; break;
-        case 6: lo = ref + 0.5f; break;
+        case 5: hi = ref + step - 0.5f; break;
+        case 6: lo = ref + step - 0.5f; break;
         default: lo = ref - 0.5f; break;
         }
         /* Nothing it could stop: the program without is cheaper. */
-        p->test = f > 1u && !(f == 7u && ref == 0.0f) && !(f == 5u && ref == 255.0f);
+        p->test = f > 1u && !(f == 7u && ref == 0.0f) && !(f == 5u && ref + step == 256.0f);
         p->uniform[0][0] = lo; p->uniform[0][1] = hi; p->uniform[0][2] = in;
     }
     if (r[0x21] & 1u) kz_blend(r[0xdf], r[0xe0], r[0xe1], held, p);

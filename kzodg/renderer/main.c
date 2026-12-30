@@ -45,6 +45,10 @@ static struct {
     SceUID ready, free;
     uint32_t count, start_value;
     volatile int stop, failed;
+    SceUID look, looked;          /* the third core's: a picture to go through, and done */
+    Slot *volatile looking;       /* NULL: no more */
+    uint32_t done;                /* KzOut.done */
+    uint32_t cull_us[128];
     uint16_t *scratch;            /* the grouping thread's indices */
     KzMeshes *boxes;               /* the grouping thread's */
     int fill;                     /* the list never clears the color: starts from black, as recorded */
@@ -77,6 +81,44 @@ static void group(Slot *s) {
     kz_group(s->list, S.h.words, S.ram.ptr, S.h.memory, KZ_RAM_BASE, S.h.address, 1, &s->work, &s->out, &s->stats);
     cull(s);
     copy_indices(s);
+}
+/* The same with the third core, which goes through the groups while they are made. */
+static void group_on_two(Slot *s) {
+    s->out.index = S.scratch;
+    S.done = 0; s->out.done = &S.done; S.looking = s;
+    sceKernelSignalSema(S.look, 1);
+    memcpy(s->list, S.ram.ptr, S.h.words * 4u);
+    kz_group(s->list, S.h.words, S.ram.ptr, S.h.memory, KZ_RAM_BASE, S.h.address, 1, &s->work, &s->out, &s->stats);
+    s->out.done = NULL;
+    SceUInt patience = PATIENCE;
+    if (sceKernelWaitSema(S.looked, 1, &patience) < 0) give_up("third core");
+}
+static int looking(SceSize bytes, void *data) {
+    (void)bytes; (void)data;
+    for (uint32_t n = 0;;) {
+        if (sceKernelWaitSema(S.look, 1, NULL) < 0) return 0;
+        Slot *const s = S.looking;
+        if (!s) return 0;
+        const KzOut out = s->out; /* the other core only adds to what it points to */
+        KzCull c = { 0 };
+        uint32_t at = 0, busy = 0;
+        ++S.boxes->picture;
+        for (;;) {
+            const uint32_t have = __atomic_load_n(&S.done, __ATOMIC_ACQUIRE), to = have & ~KZ_ALL_DONE;
+            if (to > at) {
+                const uint32_t a = now();
+                kz_cull_part_of(&out, at, to, S.ram.ptr, S.h.memory, KZ_RAM_BASE, S.boxes, &c);
+                busy += now() - a;
+                at = to;
+            } else if (have & KZ_ALL_DONE) break;
+            else sceKernelDelayThread(100);
+        }
+        const uint32_t a = now();
+        copy_indices(s);
+        s->cull = c;
+        if (n < 128u) S.cull_us[n++] = busy + now() - a;
+        sceKernelSignalSema(S.looked, 1);
+    }
 }
 static int issue(Slot *s, unsigned color, int check, int timed, KzCounts *c) {
     const KzMemory m = { S.ram.ptr, S.h.memory, S.vram, S.writes, S.h.writes, S.blobs, S.h.blobs };
@@ -127,7 +169,7 @@ static int open_all(void) {
         if ((rc = probe_alloc_block("kz-index", INDICES * 2u, PROBE_MEM_MAIN_RW, &s->index, NULL)) != 0) return rc;
         if ((rc = probe_alloc_block("kz-corner", CORNERS, PROBE_MEM_MAIN_RW, &s->corner, NULL)) != 0) return rc;
         if ((rc = probe_alloc_block("kz-uniform", UNIFORMS, PROBE_MEM_MAIN_RW, &s->uniforms, NULL)) != 0) return rc;
-        s->out = (KzOut){ s->transfers, TRANSFERS, s->groups, GROUPS, s->index.ptr, INDICES, s->pool, POOL, s->corner.ptr, CORNERS };
+        s->out = (KzOut){ s->transfers, TRANSFERS, s->groups, GROUPS, s->index.ptr, INDICES, s->pool, POOL, s->corner.ptr, CORNERS, NULL };
     }
     if ((rc = probe_alloc_block("kz-texels", TEXELS, PROBE_MEM_MAIN_RW, &S.texels, NULL)) != 0) return rc;
     if ((rc = probe_alloc_block("kz-depth", KZ_PITCH * KZ_H * 4u, PROBE_MEM_MAIN_RW, &S.depth, NULL)) != 0) return rc;
@@ -231,13 +273,14 @@ static int grouping(SceSize bytes, void *data) {
         /* The GPU reads a slot's indices until its picture is done. */
         if (n >= SLOTS && probe_wait_notify(S.nf, S.start_value + n - SLOTS + 1u, PATIENCE) < 0) { S.failed = 2; break; }
         const uint32_t a = now();
-        group(&S.slot[n % SLOTS]);
+        if (S.look >= 0) group_on_two(&S.slot[n % SLOTS]);
+        else group(&S.slot[n % SLOTS]);
         S.group_us[n] = now() - a;
         sceKernelSignalSema(S.ready, 1);
     }
     return 0;
 }
-static int two_cores(const char *tag, int check, unsigned count) {
+static int cores(const char *tag, int three, int check, unsigned count) {
     KzCounts c;
     int rc = 0;
     S.count = count; S.start_value = S.pictures; S.stop = S.failed = 0;
@@ -245,6 +288,14 @@ static int two_cores(const char *tag, int check, unsigned count) {
     S.free = sceKernelCreateSema("kz-free", 0, SLOTS, SLOTS, NULL);
     const SceUID thread = sceKernelCreateThread("kz-group", grouping, sceKernelGetThreadCurrentPriority(), 0x10000, 0, SCE_KERNEL_CPU_MASK_USER_1, NULL);
     if (S.ready < 0 || S.free < 0 || thread < 0) return -5;
+    SceUID third = -1;
+    S.look = S.looked = -1;
+    if (three) {
+        S.look = sceKernelCreateSema("kz-look", 0, 0, 1, NULL); S.looked = sceKernelCreateSema("kz-looked", 0, 0, 1, NULL);
+        third = sceKernelCreateThread("kz-cull", looking, sceKernelGetThreadCurrentPriority(), 0x10000, 0, SCE_KERNEL_CPU_MASK_USER_2, NULL);
+        if (S.look < 0 || S.looked < 0 || third < 0) return -5;
+        sceKernelStartThread(third, 0, NULL);
+    }
     sceKernelChangeThreadCpuAffinityMask(sceKernelGetThreadId(), SCE_KERNEL_CPU_MASK_USER_0);
     sceKernelStartThread(thread, 0, NULL);
     uint32_t start = 0;
@@ -265,13 +316,22 @@ static int two_cores(const char *tag, int check, unsigned count) {
     sceKernelSignalSema(S.free, 1);
     SceUInt patience = 2u * PATIENCE;
     if (sceKernelWaitThreadEnd(thread, NULL, &patience) < 0) give_up("thread");
+    if (three) {
+        S.looking = NULL;
+        sceKernelSignalSema(S.look, 1);
+        patience = PATIENCE;
+        if (sceKernelWaitThreadEnd(third, NULL, &patience) < 0) give_up("third thread");
+        sceKernelDeleteThread(third); sceKernelDeleteSema(S.look); sceKernelDeleteSema(S.looked);
+    }
     sceKernelDeleteThread(thread); sceKernelDeleteSema(S.ready); sceKernelDeleteSema(S.free);
     if (S.failed) give_up(S.failed == 1 ? "free slot" : "slot's picture");
     if (rc) return rc;
-    probe_log("M1_TWO_CORES tag=%s check=%d pictures=%u us_per_picture=%u\n", tag, check, (unsigned)(count - warm), (unsigned)(us / (count - warm)));
+    const char *const name = three ? "three_cores" : "two_cores";
+    probe_log("M1_%s tag=%s check=%d pictures=%u us_per_picture=%u\n", three ? "THREE_CORES" : "TWO_CORES", tag, check, (unsigned)(count - warm), (unsigned)(us / (count - warm)));
     char what[32];
-    memcpy(what, "two_cores_group", 16); timed(tag, what, S.group_us + warm, count - warm);
-    memcpy(what, "two_cores_issue", 16); timed(tag, what, S.issue_us + warm, count - warm);
+    snprintf(what, sizeof what, "%s_group", name); timed(tag, what, S.group_us + warm, count - warm);
+    if (three) timed(tag, "three_cores_cull", S.cull_us + warm, count - warm);
+    snprintf(what, sizeof what, "%s_issue", name); timed(tag, what, S.issue_us + warm, count - warm);
     return 0;
 }
 
@@ -347,8 +407,11 @@ static int run(const char *tag, const char *path, uint32_t picture, int once) {
     timed(tag, "group_only_read", us[0], reps);
 
     probe_log("STEP tag=%s two cores\n", tag);
-    if ((rc = two_cores(tag, 1, g_gpu.fast_mode ? 10u : 100u)) != 0) goto done;
+    if ((rc = cores(tag, 0, 1, g_gpu.fast_mode ? 6u : 100u)) != 0) goto done;
     if (compare(tag, 1, "two_cores") != crc) probe_log("M1_NOTE tag=%s the two cores' picture differs from the first\n", tag);
+    probe_log("STEP tag=%s three cores\n", tag);
+    if ((rc = cores(tag, 1, 1, g_gpu.fast_mode ? 6u : 100u)) != 0) goto done;
+    if (compare(tag, 1, "three_cores") != crc) probe_log("M1_NOTE tag=%s the three cores' picture differs from the first\n", tag);
 done:
     if (rc) probe_log("M1_FAIL tag=%s rc=%08x\n", tag, (unsigned)rc);
     probe_log("STEP tag=%s close\n", tag);

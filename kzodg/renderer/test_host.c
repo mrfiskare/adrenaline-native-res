@@ -15,7 +15,7 @@ static uint32_t pool[1u << 22];
 static uint8_t corner[1u << 20];
 static KzWork work;
 static KzTransfer transfers[4096];
-static const KzOut out = { transfers, 4096, groups, 16384, indices, 1u << 20, pool, 1u << 22, corner, sizeof corner };
+static const KzOut out = { transfers, 4096, groups, 16384, indices, 1u << 20, pool, 1u << 22, corner, sizeof corner, NULL };
 
 static uint32_t rnd(void) { static uint32_t s = 1; s ^= s << 13; s ^= s >> 17; s ^= s << 5; return s; }
 
@@ -204,7 +204,21 @@ static void parts(void) {
     }
 }
 
-/* Leaving out triangles by the meshes' boxes must come to the same as looking at each. */
+/* Whether all three corners lie beyond the same edge of what is drawn to. */
+static int beside(const KzCullView *v, const uint32_t *r, const uint8_t *base, uint32_t step, const uint16_t *t) {
+    const float left = (float)(r[0x4c] & 0xffffu) / 16.0f, top = (float)(r[0x4d] & 0xffffu) / 16.0f;
+    const float edge[4] = { left + (float)(r[0xd4] & 1023u), top + (float)(r[0xd4] >> 10 & 1023u), left + (float)(r[0xd5] & 1023u) + 1.0f, top + (float)(r[0xd5] >> 10 & 1023u) + 1.0f };
+    unsigned out = 15u;
+    int front = 1;
+    for (int j = 0; j < 3; ++j) {
+        const KzCullCorner c = kz_cull_corner(v, base + (uint32_t)t[j] * step);
+        out &= (unsigned)(c.x < edge[0] * c.w) | (unsigned)(c.y < edge[1] * c.w) << 1 | (unsigned)(c.x > edge[2] * c.w) << 2 | (unsigned)(c.y > edge[3] * c.w) << 3;
+        front &= c.w > 0.0f;
+    }
+    return out && (front || (r[0x1c] & 1u));
+}
+/* Leaving out triangles by the meshes' boxes must come to the same as looking at each,
+ * but for those nobody could see. */
 static void boxes(const uint8_t *mem, uint32_t bytes, const KzStats *s) {
     static KzMeshes all;
     memset(&all, 0, sizeof all);
@@ -221,9 +235,21 @@ static void boxes(const uint8_t *mem, uint32_t bytes, const KzStats *s) {
         memcpy(groups, before, gb); memcpy(out.index, ibefore, ib);
         kz_cull(&out, s, mem, bytes, 0x08000000u, &all, &c);
         if (k) printf("  cull groups=%u known=%u scanned=%u triangles=%u looked=%u left_out=%u near=%u\n", c.groups, c.known, c.scanned, exact.looked, c.looked, c.left_out, c.near);
-        for (uint32_t i = 0; i < s->groups; ++i)
-            if (groups[i].count != right[i].count || memcmp(out.index + groups[i].first, iright + groups[i].first, groups[i].count * 2u))
-                { printf("  BOXES differ: group %u kind %u vtype %06x count %u, not %u\n", i, groups[i].kind, groups[i].vtype, groups[i].count, right[i].count); assert(0); break; }
+        for (uint32_t i = 0; i < s->groups; ++i) {
+            const KzGroup *g = &groups[i];
+            const uint16_t *mine = out.index + g->first, *all_of = iright + g->first;
+            if (g->count == right[i].count) { assert(!memcmp(mine, all_of, g->count * 2u)); continue; }
+            assert(g->count < right[i].count && (g->kind == KZ_TRIANGLES || g->kind == KZ_OWN));
+            KzCullView v;
+            kz_cull_view(pool + g->state, pool + g->matrices, pool + g->bone, g->vtype, &v);
+            const uint8_t *base = g->kind == KZ_TRIANGLES ? mem + (g->base - 0x08000000u) : out.corner + g->base;
+            uint32_t n = 0;
+            for (uint32_t t = 0; t + 3u <= right[i].count; t += 3u) {
+                if (n < g->count && !memcmp(mine + n, all_of + t, 6)) { n += 3u; continue; }
+                if (!beside(&v, pool + g->state, base, g->step, all_of + t)) { printf("  BOXES differ: group %u kind %u vtype %06x triangle %u\n", i, g->kind, g->vtype, t / 3u); assert(0); }
+            }
+            assert(n == g->count);
+        }
     }
     memcpy(groups, before, gb); memcpy(out.index, ibefore, ib);
     free(before); free(right); free(ibefore); free(iright);

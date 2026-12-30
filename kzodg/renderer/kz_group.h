@@ -72,7 +72,9 @@ typedef struct {
     uint16_t *index;  uint32_t index_cap;
     uint32_t *pool;   uint32_t pool_cap;
     uint8_t *corner;  uint32_t corner_cap; /* the vertices of sprites, lines and KZ_OWN */
+    uint32_t *done; /* or NULL. For another core that goes on with the groups meanwhile: how many are finished, and KZ_ALL_DONE once it is all */
 } KzOut;
+#define KZ_ALL_DONE 0x80000000u
 
 
 static inline uint32_t kzodg_fb_target(const uint32_t *regs) { return regs[0x9c] & 0x1ffff0u; }
@@ -234,7 +236,7 @@ static inline void kz_group(const uint32_t *list, uint32_t words, const uint8_t 
 
     KzGroup *g = NULL;
     uint32_t corner = 0, n_changed = 0, many_changed = 0, matrix_dirty = 0, barrier = 0, pool = 0, indices = 0;
-    uint32_t last_kind = 0;
+    uint32_t last_kind = 0, cleared = 256u;
     int in_target = 0;
     target &= 0x1fffffu;
 
@@ -362,6 +364,14 @@ static inline void kz_group(const uint32_t *list, uint32_t words, const uint8_t 
         if (!tris) continue;
         if (made > 65535u) { stats->overflow = 1; continue; }
 
+        /* A clear leaves its vertices' alpha in the stencil, and a group has room for one value. */
+        if ((st->regs[0xd3] & 0x201u) == 0x201u && (vt >> 2 & 7u)) {
+            uint32_t alpha = 256u;
+            if (vertices && !mixed && f.color != 0xffffu) alpha = vertices[KZ_INDEX(type == 6u ? 1u : 0u) * given + f.color + hue - 1u];
+            if (alpha != cleared || alpha > 255u) barrier = 1;
+            cleared = alpha;
+        }
+
         /* Does it go on with the open group? */
         uint32_t why_state = 0, why_matrix = 0, why_vertex = 0, start = 0, part = 0;
         if (g) {
@@ -404,6 +414,7 @@ static inline void kz_group(const uint32_t *list, uint32_t words, const uint8_t 
             if (kind != KZ_TRIANGLES) corner = kzodg_cpu_align(corner, 16u);
             if (most * times > 65535u) { stats->overflow = 1; continue; }
             if (stats->groups >= out->group_cap || pool + KZ_POOL_STATE + 52u + 96u > out->pool_cap) { stats->overflow = 1; break; }
+            if (out->done) __atomic_store_n(out->done, stats->groups, __ATOMIC_RELEASE);
             KzGroup *n = &out->groups[stats->groups++];
             const int first = g == NULL;
             const uint32_t bones = !curve && (vt >> 9) & 3u ? ((vt >> 14) & 7u) + 1u : 0u;
@@ -526,6 +537,7 @@ static inline void kz_group(const uint32_t *list, uint32_t words, const uint8_t 
     stats->indices = indices;
     stats->pool_words = pool;
     stats->corner_bytes = corner;
+    if (out->done) __atomic_store_n(out->done, stats->groups | KZ_ALL_DONE, __ATOMIC_RELEASE);
 }
 
 #endif
