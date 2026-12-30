@@ -224,4 +224,5 @@ Run 8 is 23f99b8 (`d7667bdc`), run 9 is 32f1afb (`71383c17`), 333/222/222/111.
   higher than linked, so the jump ended in the middle of another function. Reached only
   by some textures that are larger than their data. Now it is a call, and the build
   stops if the linker makes such a stub.
-- Whether Driver stopped for the same reason is NOT proven: no dump was found.
+- Driver stopped for another reason, still unknown: replayed in an ARM emulator, its
+  frame never reaches that jump (God Eater 2 and Ridge Racer do), and no dump was found.
