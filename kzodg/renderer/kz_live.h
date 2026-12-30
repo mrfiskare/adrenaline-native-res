@@ -18,6 +18,7 @@ typedef struct {
     uint32_t frames, dropped, no_picture, overflowed, drawn, failed, last_error, bad_lists; /* since the start */
     uint32_t words, groups, draws, skipped, missing, indices, pool, corners, uniforms;    /* of the last one */
     uint32_t us_walk, us_group, us_cull, us_issue;
+    uint32_t us_age;                    /* from the game's flip until the picture was given to the GPU */
     uint32_t alive;                     /* 100 * the drawing's place + the group */
 } KzLiveNumbers;
 

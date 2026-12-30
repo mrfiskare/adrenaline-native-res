@@ -10,11 +10,11 @@ enum { GROUPS = 4096, POOL = 288 * 1024, INDICES = 256 * 1024, CORNERS = 768 * 1
        LIST = 160 * 1024 /* words */, TEXELS = 10 * 1024 * 1024, COLOR = KZ_PITCH * KZ_H * 4, STAGE = 1536 * 1024,
        LISTS = 3, SLOTS = 4, QUEUE = 32, CALLED = 16, BEHIND = 2 /* pictures the GPU may still have to do */, MOST = 400000 };
 
-typedef struct { uint32_t *words; uint32_t count, target, number, bad, us; } Flat;
+typedef struct { uint32_t *words; uint32_t count, target, number, bad, us, at; } Flat;
 typedef struct {
     KzGroup *groups; uint32_t *pool; KzTransfer *transfers; uint16_t *index; uint8_t *corner, *uniforms;
     KzOut out; KzStats stats; KzCull cull;
-    uint32_t number, issued;      /* the last picture drawn with it */
+    uint32_t number, at, issued;      /* the last picture drawn with it */
     uint8_t ours, fill;
 } Slot;
 #define FRESH 0x100u              /* in a mailbox: nobody has taken it yet */
@@ -121,7 +121,7 @@ void kz_live_flip(uint32_t address) {
     walk();
     if (S.flat.words == S.state_words) return; /* the same picture once more */
     Flat *f = &S.lists[S.walking];
-    f->count = S.flat.words; f->target = address & 0x1fffffu; f->number = ++S.number; f->bad = S.list_bad; f->us = S.us_walk;
+    f->count = S.flat.words; f->target = address & 0x1fffffu; f->number = ++S.number; f->bad = S.list_bad; f->us = S.us_walk; f->at = now();
     ++S.n.frames;
     const uint32_t old = __atomic_exchange_n(&S.flat_box, S.walking | FRESH, __ATOMIC_ACQ_REL);
     if (old & FRESH) ++S.n.dropped;
@@ -205,7 +205,7 @@ static int grouping(SceSize bytes, void *data) {
         s->out.done = NULL;
         memcpy(s->index, S.scratch, s->stats.indices * 2u); memcpy(s->corner, S.corners, s->stats.corner_bytes);
         s->out.index = s->index; s->out.corner = s->corner;
-        s->number = f->number;
+        s->number = f->number; s->at = f->at;
         uint32_t drawn = 0;
         s->fill = 1;
         for (uint32_t i = 0; i < s->stats.groups; ++i) if (s->groups[i].count) {
@@ -298,7 +298,7 @@ int kz_live_draw(SceGxmContext *ctx, const void **pixels, uint32_t *number) {
     const uint32_t a = now();
     s->issued = S.pictures;
     const int rc = kz_render_scene(&t, &m, &s->out, &s->stats, &c);
-    S.n.us_issue = now() - a;
+    S.n.us_issue = now() - a; S.n.us_age = now() - s->at;
     S.n.draws = c.draws; S.n.skipped = c.skipped; S.n.missing |= c.missing; S.n.uniforms = c.uniform_bytes;
     /* As the display's own scenes expect it. */
     sceGxmSetFrontStencilFunc(ctx, SCE_GXM_STENCIL_FUNC_ALWAYS, SCE_GXM_STENCIL_OP_KEEP, SCE_GXM_STENCIL_OP_KEEP, SCE_GXM_STENCIL_OP_KEEP, 0xffu, 0xffu);

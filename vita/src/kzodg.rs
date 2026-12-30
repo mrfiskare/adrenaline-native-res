@@ -15,6 +15,7 @@ use core::sync::atomic::{AtomicBool, AtomicI32, AtomicU32, Ordering};
 
 use nativeres_core::event_ring::{self, Next, RawEvent, Ring, RingHeader, RingReader, RingSource, GE_STATE_WORDS};
 use nativeres_core::report::TextBuffer;
+use nativeres_core::syscalls::{HookReport, REPORT_ADDRESS, REPORT_MAGIC};
 use nativeres_core::psp_link::{VramRequestTable, VRAM_COPY_PHYSICAL, VRAM_REQUESTS_ADDRESS};
 use nativeres_core::vram_requests::{VramRange, VramRequests, VRAM_START};
 
@@ -56,6 +57,7 @@ struct Numbers {
     us_group: u32,
     us_cull: u32,
     us_issue: u32,
+    us_age: u32,
     alive: u32,
 }
 
@@ -322,17 +324,21 @@ unsafe extern "C" fn capture_thread(_args: u32, _argp: *mut c_void) -> i32 {
         }
         let wanted = options::renderer_enabled() != 0 && !GAVE_UP.load(Ordering::Relaxed);
         ring.set_sync_wanted(wanted);
-        let mut lost = reader.catch_up(header.write_count) > 0;
+        let gone = reader.catch_up(header.write_count);
+        LOST.fetch_add(gone, Ordering::Relaxed);
+        let mut lost = gone > 0;
         loop {
             let event = match reader.next(&ring) {
                 Next::Empty => break,
-                Next::Lost(_) => {
+                Next::Lost(n) => {
+                    LOST.fetch_add(n, Ordering::Relaxed);
                     lost = true;
                     continue;
                 }
                 Next::Event(event) => event,
             };
             let args = event.args;
+            EVENTS[(event.event_type & 15) as usize].fetch_add(1, Ordering::Relaxed);
             match event.event_type {
                 event_ring::EVENT_LIST_ENQUEUE => kz_live_enqueue(args[0], args[1], args[2] as i32, 0),
                 event_ring::EVENT_LIST_ENQUEUE_HEAD => kz_live_enqueue(args[0], args[1], args[2] as i32, 1),
@@ -354,6 +360,7 @@ unsafe extern "C" fn capture_thread(_args: u32, _argp: *mut c_void) -> i32 {
                 _ => {}
             }
             ring.set_handled(reader.consumed());
+            CONSUMED.store(reader.consumed(), Ordering::Relaxed);
         }
         let mut numbers = Numbers::default();
         kz_live_numbers(&mut numbers);
@@ -385,6 +392,26 @@ unsafe fn append(text: core::fmt::Arguments) {
     }
 }
 
+/// Events by type (the ring's numbers), lost ones, and where the reader is.
+static EVENTS: [AtomicU32; 16] = [const { AtomicU32::new(0) }; 16];
+static LOST: AtomicU32 = AtomicU32::new(0);
+static CONSUMED: AtomicU32 = AtomicU32::new(0);
+
+/// How the PSP plugin and we are connected: the ring's header as it is now,
+/// the PSP plugin's hooks, and what has come.
+unsafe fn append_link() {
+    let h = SharedRing(sys::psp_to_vita(event_ring::RING_ADDRESS) as *const Ring).header();
+    let hooks = read_volatile(sys::psp_to_vita(REPORT_ADDRESS) as *const HookReport);
+    let e = |i: usize| EVENTS[i].load(Ordering::Relaxed);
+    append(format_args!(
+        "  link magic={:08x} v={} session={:08x} written={} handled={} read={} lost={} waits={} wait_us={} timeouts={} wanted={:x} asked={} answered={} | hooks={} found={:02x} direct={:02x} chained={:02x} entry={:x} before={:08x} readers={} | events {} {} {} {} {} {} {} {} {} {}",
+        h.magic, h.version, h.session, h.write_count, h.vita_handled, CONSUMED.load(Ordering::Relaxed), LOST.load(Ordering::Relaxed),
+        h.sync_waits, h.sync_wait_us, h.sync_timeouts, h.vita_sync_wanted, h.vita_state_request, h.state_answered,
+        (hooks.magic == REPORT_MAGIC) as u32, hooks.found, hooks.direct, hooks.chained, hooks.last_entry, hooks.last_before, hooks.readers,
+        e(0), e(1), e(2), e(3), e(4), e(5), e(6), e(7), e(8), e(9)
+    ));
+}
+
 /// Every few seconds a line of numbers, written to the card by this thread
 /// alone: nobody who draws or follows lists waits for the card. The first
 /// lines come every 5 seconds, later ones every 30.
@@ -394,7 +421,7 @@ unsafe extern "C" fn report_thread(_args: u32, _argp: *mut c_void) -> i32 {
     let mut lines = 0u32;
     let mut last_us = 0u64;
     loop {
-        sys::sceKernelDelayThread(if lines < 60 { 5_000_000 } else { 30_000_000 });
+        sys::sceKernelDelayThread(if lines < 40 { 5_000_000 } else { 30_000_000 });
         if OPEN.load(Ordering::Acquire) {
             let mut n = Numbers::default();
             kz_live_numbers(&mut n);
@@ -403,9 +430,9 @@ unsafe extern "C" fn report_thread(_args: u32, _argp: *mut c_void) -> i32 {
             if last_us == 0 {
                 append(format_args!("KZODG {} starts", user_log::VERSION));
             }
-            if n.frames != before.frames || lines < 4 {
+            {
                 append(format_args!(
-                    "t={} ms={} frames={} drawn={} shown={} dropped={} none={} full={} failed={} err={:08x} badlists={} words={} groups={} draws={} skipped={} missing={:04x} idx={} pool={} corn={} unif={} us_walk={} us_group={} us_cull={} us_issue={} at={} gaveup={}",
+                    "t={} ms={} frames={} drawn={} shown={} dropped={} none={} full={} failed={} err={:08x} badlists={} words={} groups={} draws={} skipped={} missing={:04x} idx={} pool={} corn={} unif={} us_walk={} us_group={} us_cull={} us_issue={} us_age={} at={} gaveup={}",
                     now / 1000,
                     if last_us == 0 { 0 } else { (now - last_us) / 1000 },
                     n.frames.wrapping_sub(before.frames),
@@ -415,7 +442,7 @@ unsafe extern "C" fn report_thread(_args: u32, _argp: *mut c_void) -> i32 {
                     n.no_picture.wrapping_sub(before.no_picture),
                     n.overflowed, n.failed, n.last_error, n.bad_lists,
                     n.words, n.groups, n.draws, n.skipped, n.missing, n.indices, n.pool, n.corners, n.uniforms,
-                    n.us_walk, n.us_group, n.us_cull, n.us_issue, n.alive,
+                    n.us_walk, n.us_group, n.us_cull, n.us_issue, n.us_age, n.alive,
                     GAVE_UP.load(Ordering::Relaxed) as u32
                 ));
                 lines += 1;
@@ -423,7 +450,10 @@ unsafe extern "C" fn report_thread(_args: u32, _argp: *mut c_void) -> i32 {
             before = n;
             shown = shown_now;
             last_us = now;
+        } else {
+            append(format_args!("t={} not open yet", sys::now_us() / 1000));
         }
+        append_link();
         user_log::save();
     }
 }

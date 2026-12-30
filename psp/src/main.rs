@@ -39,6 +39,7 @@ use nativeres_core::event_ring::{
     SYNC_TIMEOUT_US, SYNC_WANTED, VERSION, COPIES_AT_SYNC,
 };
 use nativeres_core::psp_copy::SyncStall;
+use nativeres_core::syscalls::{self, HookReport, REPORT_MAGIC};
 use nativeres_core::psp_link::{copy_method, VramRequestTable, VRAM_REQUESTS_ADDRESS};
 
 use sys::*;
@@ -609,17 +610,133 @@ fn wake_copier() -> bool {
     true
 }
 
-/// Finds a kernel function by NID and routes its system call to `hook`;
-/// the original goes to `slot` first.
-fn hook_syscall(module: &[u8], library: &[u8], nid: u32, hook: usize, slot: &AtomicUsize) {
-    // Safe: NUL-terminated names; patching a found function's system call
-    // is what systemctrl offers this for.
+/// The kernel's system call table: it hangs on coprocessor 0's control
+/// register 12, 16 bytes into what that points to (systemctrl.c
+/// sctrlHENPatchSyscall).
+fn syscall_table() -> *mut u32 {
+    let head: u32;
+    // Safe: reads a register. LLVM's assembler doesn't take the mnemonic:
+    // cfc0 $v0, $12.
+    unsafe { core::arch::asm!(".word 0x40426000", "nop", out("$2") head, options(nomem, nostack)) };
+    if head == 0 {
+        core::ptr::null_mut()
+    } else {
+        (head + 16) as *mut u32
+    }
+}
+
+/// Whether two NUL-terminated names are the same.
+unsafe fn same_name(a: *const u8, b: *const u8) -> bool {
+    let mut i = 0;
+    while i < 32 {
+        let (x, y) = (*a.add(i), *b.add(i));
+        if x != y {
+            return false;
+        }
+        if x == 0 {
+            return true;
+        }
+        i += 1;
+    }
+    false
+}
+
+/// The table entry of `nid` in user library `library`, whoever has hooked
+/// it (core `syscalls`).
+unsafe fn syscall_entry(table: *mut u32, module: &[u8], library: &[u8], nid: u32) -> Option<*mut u32> {
+    let module = sceKernelFindModuleByName(module.as_ptr()) as *const u8;
+    if module.is_null() {
+        return None;
+    }
+    // SceModule (psploadcore.h): ent_top, ent_size.
+    let (top, bytes) = (*(module.add(0x40) as *const u32), *(module.add(0x44) as *const u32));
+    let mut at = 0;
+    while at + 16 <= bytes {
+        // SceLibraryEntryTable: name, version and attribute, length in
+        // words, variables, functions, NIDs followed by the addresses.
+        let library_entry = (top + at) as *const u8;
+        let name = *(library_entry as *const u32);
+        let words = *library_entry.add(8) as u32;
+        if words == 0 {
+            return None;
+        }
+        at += 4 * words;
+        if name == 0 || !same_name(name as *const u8, library.as_ptr()) {
+            continue;
+        }
+        let variables = *library_entry.add(9) as u32;
+        let count = *(library_entry.add(10) as *const u16) as u32;
+        let nids = *(library_entry.add(12) as *const u32) as *const u32;
+        let addresses = nids.add((count + variables) as usize);
+        let mut i = 0;
+        while i < count && *nids.add(i as usize) != nid {
+            i += 1;
+        }
+        if i == count {
+            return None;
+        }
+        let start = syscalls::library_start(|entry| *table.add(entry as usize), |k| *addresses.add(k as usize), count)?;
+        return Some(table.add((start + i) as usize));
+    }
+    None
+}
+
+/// The hooks' report for the Vita side's log.
+static REPORT: Global<HookReport> = Global::new(HookReport {
+    magic: REPORT_MAGIC,
+    found: 0,
+    direct: 0,
+    chained: 0,
+    last_entry: 0,
+    last_before: 0,
+    readers: 0,
+    reserved: 0,
+});
+
+/// Hook number `number` (for the report): routes a kernel function's system
+/// call to `hook`; what was called before goes to `slot` first. That is the
+/// kernel's function, or a hook Adrenaline has set before us, which then
+/// still gets every call.
+/// `driver`: the function's kernel library and NID there; `user`: the
+/// library games import it from, and its NID in that.
+fn hook_syscall(number: u32, module: &[u8], driver: (&[u8], u32), user: (&[u8], u32), hook: usize, slot: &AtomicUsize) {
+    // Safe: NUL-terminated names; the entries written are those of the
+    // function itself. Only module_start calls this.
     unsafe {
-        let original = sctrlHENFindFunction(module.as_ptr(), library.as_ptr(), nid);
-        if original != 0 {
+        let report = &mut *REPORT.get();
+        let original = sctrlHENFindFunction(module.as_ptr(), driver.0.as_ptr(), driver.1);
+        report.found |= ((original != 0) as u32) << number;
+        let table = syscall_table();
+        if table.is_null() {
+            return;
+        }
+        let holds = |address: u32| {
+            let mut entry = 0;
+            while entry < syscalls::TABLE_ENTRIES {
+                if *table.add(entry as usize) & 0x0FFF_FFFF == address & 0x0FFF_FFFF {
+                    return true;
+                }
+                entry += 1;
+            }
+            false
+        };
+        if original != 0 && holds(original) {
             slot.store(original as usize, Relaxed);
             sctrlHENPatchSyscall(original, hook as *const c_void);
+            report.direct |= 1 << number;
+            return;
         }
+        let Some(entry) = syscall_entry(table, module, user.0, user.1) else { return };
+        let before = *entry;
+        if !syscalls::is_kernel_code(before) {
+            return;
+        }
+        slot.store(before as usize, Relaxed);
+        // Every entry with that hook: a library can be there twice.
+        sctrlHENPatchSyscall(before, hook as *const c_void);
+        report.chained |= 1 << number;
+        report.last_entry = entry.offset_from(table) as u32;
+        report.last_before = before;
     }
 }
 
@@ -669,22 +786,30 @@ pub unsafe extern "C" fn module_start(_args: u32, _argp: *mut c_void) -> i32 {
 
     const GE: &[u8] = b"sceGE_Manager\0";
     const GE_DRIVER: &[u8] = b"sceGe_driver\0";
-    hook_syscall(GE, GE_DRIVER, NID_GE_LIST_ENQUEUE, ge_list_enqueue_hook as EnqueueFn as usize, &ORIGINAL_ENQUEUE);
-    hook_syscall(GE, GE_DRIVER, NID_GE_LIST_ENQUEUE_HEAD, ge_list_enqueue_head_hook as EnqueueFn as usize, &ORIGINAL_ENQUEUE_HEAD);
-    hook_syscall(GE, GE_DRIVER, NID_GE_LIST_UPDATE_STALL_ADDR, ge_list_update_stall_addr_hook as StallFn as usize, &ORIGINAL_UPDATE_STALL);
+    const GE_USER: &[u8] = b"sceGe_user\0";
+    let ge = |number: u32, nid: u32, hook: usize, slot: &AtomicUsize| {
+        hook_syscall(number, GE, (GE_DRIVER, nid), (GE_USER, nid), hook, slot)
+    };
+    ge(0, NID_GE_LIST_ENQUEUE, ge_list_enqueue_hook as EnqueueFn as usize, &ORIGINAL_ENQUEUE);
+    ge(1, NID_GE_LIST_ENQUEUE_HEAD, ge_list_enqueue_head_hook as EnqueueFn as usize, &ORIGINAL_ENQUEUE_HEAD);
+    ge(2, NID_GE_LIST_UPDATE_STALL_ADDR, ge_list_update_stall_addr_hook as StallFn as usize, &ORIGINAL_UPDATE_STALL);
     hook_syscall(
+        3,
         b"sceDisplay_Service\0",
-        b"sceDisplay_driver\0",
-        NID_DISPLAY_SET_FRAME_BUF,
+        (b"sceDisplay_driver\0", NID_DISPLAY_SET_FRAME_BUF),
+        (b"sceDisplay\0", NID_DISPLAY_SET_FRAME_BUF),
         display_set_frame_buf_hook as FrameBufFn as usize,
         &ORIGINAL_SET_FRAME_BUF,
     );
-    hook_syscall(GE, GE_DRIVER, NID_GE_DRAW_SYNC, ge_draw_sync_hook as DrawSyncFn as usize, &ORIGINAL_DRAW_SYNC);
-    hook_syscall(GE, GE_DRIVER, NID_GE_LIST_SYNC, ge_list_sync_hook as ListSyncFn as usize, &ORIGINAL_LIST_SYNC);
-    hook_syscall(GE, GE_DRIVER, NID_GE_SAVE_CONTEXT, ge_save_context_hook as ContextFn as usize, &ORIGINAL_SAVE_CONTEXT);
-    hook_syscall(GE, GE_DRIVER, NID_GE_RESTORE_CONTEXT, ge_restore_context_hook as ContextFn as usize, &ORIGINAL_RESTORE_CONTEXT);
+    ge(4, NID_GE_DRAW_SYNC, ge_draw_sync_hook as DrawSyncFn as usize, &ORIGINAL_DRAW_SYNC);
+    ge(5, NID_GE_LIST_SYNC, ge_list_sync_hook as ListSyncFn as usize, &ORIGINAL_LIST_SYNC);
+    ge(6, NID_GE_SAVE_CONTEXT, ge_save_context_hook as ContextFn as usize, &ORIGINAL_SAVE_CONTEXT);
+    ge(7, NID_GE_RESTORE_CONTEXT, ge_restore_context_hook as ContextFn as usize, &ORIGINAL_RESTORE_CONTEXT);
     GE_GET_CMD.store(sctrlHENFindFunction(GE.as_ptr(), GE_DRIVER.as_ptr(), NID_GE_GET_CMD) as usize, Relaxed);
     GE_GET_MTX.store(sctrlHENFindFunction(GE.as_ptr(), GE_DRIVER.as_ptr(), NID_GE_GET_MTX) as usize, Relaxed);
+    let report = &mut *REPORT.get();
+    report.readers = (original(&GE_GET_CMD) != 0) as u32 | ((original(&GE_GET_MTX) != 0) as u32) << 1;
+    core::ptr::write_volatile(syscalls::REPORT_ADDRESS as *mut HookReport, *report);
 
     sceKernelDcacheWritebackInvalidateAll();
     sceKernelIcacheClearAll();
