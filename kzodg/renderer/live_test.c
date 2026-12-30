@@ -25,7 +25,7 @@ static int tries(const char *tag) {
         { "as_it_is", 0 },  { "small_textures", KZ_TRY_SMALL }, { "point", KZ_TRY_POINT }, { "no_texture", KZ_TRY_NO_TEXTURE }, { "no_fog", KZ_TRY_NO_FOG },
         { "no_fog_no_texture", KZ_TRY_NO_FOG | KZ_TRY_NO_TEXTURE }, { "no_blended", KZ_TRY_NO_BLENDED }, { "no_opaque", KZ_TRY_NO_OPAQUE },
         { "scenes_alone", KZ_TRY_NOTHING }, { "as_it_is_again", 0 },
-        { "vertices_alone", KZ_TRY_NO_PIXELS }, { "stencil_alone", KZ_TRY_STENCIL } };
+        { "vertices_alone", KZ_TRY_NO_PIXELS } };
     for (unsigned w = 0; w < sizeof way / sizeof *way; ++w) {
         static uint32_t us[24][TRIES - 2], gave[24][TRIES - 2], all[TRIES - 2];
         uint32_t n = 0, least, middle, most;
@@ -58,13 +58,12 @@ static int tries(const char *tag) {
 /* What a scene costs that draws nothing, or one opaque picture: by where and how its pixels
  * and depth are kept. Four in a row, so that the time to start and to notice counts less. */
 static int surfaces(void) {
-    enum { TILED = 1, FAST = 2, DEPTH_FAST = 4, LOAD = 8, STORE = 16, D16 = 32, SMALL = 64, S8 = 128, ROWS = 256, BOTH = 512 };
+    enum { TILED = 1, FAST = 2, DEPTH_FAST = 4, LOAD = 8, STORE = 16, D16 = 32, SMALL = 64, S8 = 128, ROWS = 256, BOTH = 512 /* S8 alone: the Vita refused it in a game; not among the ways */ };
     static const struct { const char *name; uint32_t is; } way[] = {
         { "main", 0 }, { "main_tiled", TILED }, { "cdram", FAST }, { "cdram_tiled", FAST | TILED },
         { "main_store", STORE }, { "main_load_store", LOAD | STORE }, { "main_tiled_load_store", TILED | LOAD | STORE },
         { "main_d16_load_store", D16 | LOAD | STORE }, { "main_depth_cdram_load_store", DEPTH_FAST | LOAD | STORE },
-        { "cdram_all_load_store", FAST | DEPTH_FAST | LOAD | STORE }, { "main_s8", S8 }, { "main_s8_store", S8 | STORE }, { "main_s8_load", S8 | LOAD }, { "main_s8_load_store", S8 | LOAD | STORE }, { "main_s8_linear_store", S8 | ROWS | STORE },
-        { "main_df32_cdram_s8_load_store", BOTH | LOAD | STORE }, { "main_quarter", SMALL }, { "main_quarter_load_store", SMALL | LOAD | STORE } };
+        { "cdram_all_load_store", FAST | DEPTH_FAST | LOAD | STORE }, { "main_quarter", SMALL }, { "main_quarter_load_store", SMALL | LOAD | STORE } };
     const uint32_t bytes = 960u * 544u * 4u;
     ProbeBlock block[4];
     memset(block, 0, sizeof block);
