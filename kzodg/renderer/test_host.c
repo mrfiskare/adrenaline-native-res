@@ -246,7 +246,11 @@ static void boxes(const uint8_t *mem, uint32_t bytes, const KzStats *s) {
                 KzCullView v;
                 kz_cull_view(pool + g->state, pool + g->matrices, pool + g->bone, g->vtype, &v);
                 const uint8_t *from = g->kind == KZ_TRIANGLES ? mem + (g->base - 0x08000000u) : out.corner + g->base;
-                for (uint32_t t = 0; t < g->count; ++t) if (t < g->near || t >= g->near_end) assert(kz_cull_corner(&v, from + (uint32_t)mine[t] * g->step).w > 0.0f);
+                for (uint32_t t = 0; t < g->count; ++t) {
+                    int in = t >= g->near && t < g->near_end;
+                    for (int q = 0; q < KZ_CLEAR; ++q) in = in && !(t / 3u >= g->clear[2 * q] && t / 3u < g->clear[2 * q + 1]);
+                    if (!in) assert(kz_cull_corner(&v, from + (uint32_t)mine[t] * g->step).w > 0.0f);
+                }
                 cut += g->near_end != 0u; whole += g->near_end && !g->near && g->near_end >= g->count;
             } else if (k && g->count && !(g->vtype >> 23 & 1u)) ++unseen;
             if (g->count == right[i].count) { assert(!memcmp(mine, all_of, g->count * 2u)); continue; }

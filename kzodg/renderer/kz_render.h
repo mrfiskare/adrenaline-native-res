@@ -45,6 +45,8 @@ int kz_render_open(SceGxmShaderPatcher *patcher, uint8_t *texels, uint32_t texel
 void kz_render_close(void);                 /* only once the GPU is done and the context is new */
 void kz_render_forget(void);                /* drops the kept textures */
 uint32_t kz_render_texel_bytes(void);
+/* The time `n` draws of nothing take to issue, in a scene of their own; `kind`: see there. */
+int kz_render_draw_cost(const KzTarget *to, uint32_t kind, uint32_t n, uint32_t *us);
 /* One scene. The list's transfers and `mem->writes` are applied to mem->vram on the way. */
 int kz_render_scene(const KzTarget *to, const KzMemory *mem, const KzOut *out, const KzStats *stats, KzCounts *counts);
 

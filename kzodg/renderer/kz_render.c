@@ -39,6 +39,7 @@ static struct {
     Memo memo[MEMO];
     uint8_t *stage; /* cached: a texture's bytes on their way */
     uint8_t *texels; uint32_t texel_bytes, texel_used;
+    const SceGxmVertexProgram *fill_vp; const SceGxmFragmentProgram *fill_fp; /* fill()'s last */
     uint32_t scene, change; /* change: goes up whenever video memory gets other bytes */
 } R;
 
@@ -484,6 +485,7 @@ static int fill(const KzTarget *to, uint32_t color, const uint32_t *pixels, uint
     if (!vp) return rc;
     uint8_t *u = to->uniforms + *used;
     if (*used + v.draw_vectors * 16u + v.bones * 48u + sizeof at + 32u > to->uniform_bytes) return -24;
+    R.fill_vp = vp->vp; R.fill_fp = fp;
     sceGxmSetFragmentProgram(to->ctx, fp);
     if (uniforms) {
         void *to_gpu = NULL;
@@ -723,6 +725,13 @@ int kz_render_scene(const KzTarget *to, const KzMemory *mem, const KzOut *out, c
     if (to->fill && (rc = fill(to, to->fill_color, NULL, &used)) != 0) goto end;
 #define KZ_FAIL(code) do { rc = (code); goto end; } while (0)
     Held held = { .can = { 1 }, .passes = 0 };
+    /* Vertices that two groups or more draw from: a surface may be drawn once more there. */
+    uint32_t once[32] = { 0 }, more[32] = { 0 };
+    for (uint32_t i = 0; i < stats->groups; ++i) {
+        if (out->groups[i].kind != KZ_TRIANGLES || !out->groups[i].count) continue;
+        const uint32_t h = out->groups[i].base * 0x9e3779b1u >> 22, bit = 1u << (h & 31u);
+        more[h >> 5] |= once[h >> 5] & bit; once[h >> 5] |= bit;
+    }
     uint32_t pass = 0; /* of a group that is drawn more than once */
     for (uint32_t i = 0; i < stats->groups; pass ? (void)0 : (void)++i) {
         const KzGroup *g = &out->groups[i];
@@ -765,7 +774,7 @@ int kz_render_scene(const KzTarget *to, const KzMemory *mem, const KzOut *out, c
         if (g->kind == KZ_TRIANGLES && (g->base < KZ_RAM_BASE || g->base - KZ_RAM_BASE >= mem->ram_bytes)) { ++c->skipped; continue; }
 
         const uint64_t began = to->timed ? sceKernelGetProcessTimeWide() : 0;
-        const int some = g->near_end && (g->near || g->near_end < g->count);
+        const int some = g->near_end && (g->near || g->near_end < g->count || g->clear[1]);
         const int straight = g->vtype >> 23 & 1u ? flat : g->kind != KZ_LINES && g->kind != KZ_SPRITES && (!g->near_end || some);
         const int cut = !(g->vtype >> 23 & 1u) && g->kind != KZ_LINES && g->kind != KZ_SPRITES && g->near_end;
         if (cut != v.cut) { v.cut = (uint8_t)cut; todo |= KZ_VERTEX; }
@@ -958,27 +967,27 @@ int kz_render_scene(const KzTarget *to, const KzMemory *mem, const KzOut *out, c
         if ((rc = sceGxmSetVertexStream(ctx, 0, base)) != 0) goto end;
         const uint64_t drawn = to->timed ? sceKernelGetProcessTimeWide() : 0;
         if (flat && some && !(g->vtype >> 23 & 1u)) {
-            /* In their order: those before the near plane's, up to its last one with GXM's perspective, those after. */
-            const uint32_t all = v.draw_vectors * 16u, part[4] = { 0u, g->near, g->near_end, g->count };
+            /* In their order: those the near plane cuts with GXM's perspective, the others without. */
+            const uint32_t all = v.draw_vectors * 16u;
+            uint32_t part[2 * KZ_CLEAR + 4] = { 0u, g->near }, parts = 2;
+            const uint32_t h = g->base * 0x9e3779b1u >> 22; /* one more draw for each run, only where it matters */
+            if (more[h >> 5] >> (h & 31u) & 1u) for (uint32_t k = 0; k < 2u * KZ_CLEAR && g->clear[k | 1u]; ++k) part[parts++] = 3u * g->clear[k];
+            part[parts++] = g->near_end; part[parts] = g->count;
             if (used + all > to->uniform_bytes) KZ_FAIL(-24);
             float (*d)[4] = (float (*)[4])(void *)(to->uniforms + used);
             memcpy(d, v.draw, all);
             d[9][1] = 0.0f;
             used += all;
             const int far = p.lod && p.uniform[4][1] != 0.0f; /* the level goes by the distance */
-            for (int k = 0; k < 3; ++k) {
-                if (part[k] == part[k + 1]) continue;
-                if (k) sceGxmSetVertexUniformBuffer(ctx, 0, k == 1 ? (const void *)d : vectors);
+            for (uint32_t k = 0; k < parts; ++k) {
+                if (k) sceGxmSetVertexUniformBuffer(ctx, 0, k & 1u ? (const void *)d : vectors);
                 if (k && far) {
-                    p.uniform[4][1] = k == 1 ? 1.0f : -1.0f;
+                    p.uniform[4][1] = k & 1u ? 1.0f : -1.0f;
                     if ((rc = pixel_uniforms(ctx, &p, (const float (*)[4])p.uniform)) != 0) goto end;
                 }
-                if ((rc = sceGxmDraw(ctx, SCE_GXM_PRIMITIVE_TRIANGLES, SCE_GXM_INDEX_FORMAT_U16, out->index + g->first + part[k], part[k + 1] - part[k])) != 0) goto end;
+                if (part[k] == part[k + 1u]) continue;
+                if ((rc = sceGxmDraw(ctx, SCE_GXM_PRIMITIVE_TRIANGLES, SCE_GXM_INDEX_FORMAT_U16, out->index + g->first + part[k], part[k + 1u] - part[k])) != 0) goto end;
                 ++c->draws;
-            }
-            if (part[2] == part[3]) {
-                sceGxmSetVertexUniformBuffer(ctx, 0, vectors);
-                if (far) { p.uniform[4][1] = -1.0f; if ((rc = pixel_uniforms(ctx, &p, (const float (*)[4])p.uniform)) != 0) goto end; }
             }
             --c->draws; /* counted once more below */
         } else if ((rc = sceGxmDraw(ctx, SCE_GXM_PRIMITIVE_TRIANGLES, SCE_GXM_INDEX_FORMAT_U16, out->index + g->first, g->count)) != 0) goto end;
@@ -988,5 +997,84 @@ int kz_render_scene(const KzTarget *to, const KzMemory *mem, const KzOut *out, c
 end:;
     const int ended = sceGxmEndScene(ctx, to->vertex_note, to->fragment_note);
     c->uniform_bytes = used;
+    return rc ? rc : ended;
+}
+
+/* ---- what a draw costs ---- */
+
+/* `n` draws of nothing in a scene of their own, and the time to issue them: `kind` says what is
+ * set again before each. Bits: 1 vertex stream, 2 vertex uniforms, 4 pixel uniforms, 8 texture,
+ * 16 depth function; 32: the draw is a precomputed one, made each time; 64: made once;
+ * 128: the uniforms and the texture go into precomputed states, made each time. */
+int kz_render_draw_cost(const KzTarget *to, uint32_t kind, uint32_t n, uint32_t *us) {
+    SceGxmContext *ctx = to->ctx;
+    int rc = sceGxmBeginScene(ctx, 0, to->rt, NULL, NULL, NULL, to->color, to->depth);
+    if (rc) return rc;
+    sceGxmSetFrontFragmentProgramEnable(ctx, SCE_GXM_FRAGMENT_PROGRAM_ENABLED);
+    sceGxmSetTwoSidedEnable(ctx, SCE_GXM_TWO_SIDED_DISABLED);
+    sceGxmSetViewport(ctx, KZ_W / 2.0f, KZ_W / 2.0f, KZ_H / 2.0f, -(KZ_H / 2.0f), 0.5f, 0.5f);
+    uint32_t used = 0;
+    SceGxmTexture t[2];
+    uint8_t *const u = to->uniforms; /* fill() put its vertex uniforms first, then its vertices */
+    if ((rc = fill(to, 0, to->other_pixels, &used)) != 0 || (rc = picture_texture(to->other_pixels, 0, &t[0])) != 0) goto end;
+    t[1] = t[0];
+    sceGxmTextureSetMinFilter(&t[1], SCE_GXM_TEXTURE_FILTER_POINT);
+    used = (used + 63u) & ~63u;
+    memcpy(u + used, u, used); /* the same once more, to go to and fro */
+    const uint32_t half = used;
+    uint8_t *const nothing = u + 2u * half; /* indices of an empty triangle */
+    memset(nothing, 0, 64);
+    const uint32_t draw_bytes = (sceGxmGetPrecomputedDrawSize(R.fill_vp) + 63u) & ~63u, vertex_bytes = (sceGxmGetPrecomputedVertexStateSize(R.fill_vp) + 63u) & ~63u;
+    const uint32_t pixel_bytes = (sceGxmGetPrecomputedFragmentStateSize(R.fill_fp) + 63u) & ~63u, each = draw_bytes + vertex_bytes + pixel_bytes + 128u;
+    uint8_t *room = nothing + 64;
+    if (2u * half + 64u + n * each > to->uniform_bytes) { rc = -24; goto end; }
+    SceGxmPrecomputedDraw draw;
+    SceGxmPrecomputedVertexState vertices;
+    SceGxmPrecomputedFragmentState pixels;
+    if (kind & 64u) {
+        if ((rc = sceGxmPrecomputedDrawInit(&draw, R.fill_vp, room)) != 0) goto end;
+        sceGxmPrecomputedDrawSetVertexStream(&draw, 0, u);
+        sceGxmPrecomputedDrawSetParams(&draw, SCE_GXM_PRIMITIVE_TRIANGLES, SCE_GXM_INDEX_FORMAT_U16, nothing, 3);
+        room += draw_bytes;
+    }
+    const uint64_t a = sceKernelGetProcessTimeWide();
+    for (uint32_t i = 0; i < n && !rc; ++i) {
+        uint8_t *const from = u + (i & 1u) * half;
+        if (kind & 1u) sceGxmSetVertexStream(ctx, 0, from);
+        if (kind & 128u) {
+            const void *buffer[2] = { from, u };
+            rc = sceGxmPrecomputedVertexStateInit(&vertices, R.fill_vp, room);
+            if (!rc) rc = sceGxmPrecomputedVertexStateSetUniformBuffer(&vertices, 0, buffer[0]);
+            if (!rc) rc = sceGxmPrecomputedVertexStateSetUniformBuffer(&vertices, 1, buffer[1]);
+            if (!rc) rc = sceGxmPrecomputedFragmentStateInit(&pixels, R.fill_fp, room + vertex_bytes);
+            if (!rc) rc = sceGxmPrecomputedFragmentStateSetTexture(&pixels, 0, &t[i & 1u]);
+            memset(room + vertex_bytes + pixel_bytes, 0, 128);
+            sceGxmPrecomputedFragmentStateSetDefaultUniformBuffer(&pixels, room + vertex_bytes + pixel_bytes);
+            sceGxmSetPrecomputedVertexState(ctx, &vertices);
+            sceGxmSetPrecomputedFragmentState(ctx, &pixels);
+            room += vertex_bytes + pixel_bytes + 128u;
+        } else {
+            if (kind & 2u) sceGxmSetVertexUniformBuffer(ctx, 0, from);
+            if (kind & 4u) {
+                void *p = NULL;
+                rc = sceGxmReserveFragmentDefaultUniformBuffer(ctx, &p);
+                if (!rc && p) memset(p, 0, 64);
+            }
+            if (kind & 8u) sceGxmSetFragmentTexture(ctx, 0, &t[i & 1u]);
+        }
+        if (kind & 16u) sceGxmSetFrontDepthFunc(ctx, i & 1u ? SCE_GXM_DEPTH_FUNC_ALWAYS : SCE_GXM_DEPTH_FUNC_GREATER_EQUAL);
+        if (rc) break;
+        if (kind & 32u) {
+            if ((rc = sceGxmPrecomputedDrawInit(&draw, R.fill_vp, room)) != 0) break;
+            sceGxmPrecomputedDrawSetVertexStream(&draw, 0, from);
+            sceGxmPrecomputedDrawSetParams(&draw, SCE_GXM_PRIMITIVE_TRIANGLES, SCE_GXM_INDEX_FORMAT_U16, nothing, 3);
+            room += draw_bytes;
+        }
+        rc = kind & 96u ? sceGxmDrawPrecomputed(ctx, &draw) : sceGxmDraw(ctx, SCE_GXM_PRIMITIVE_TRIANGLES, SCE_GXM_INDEX_FORMAT_U16, nothing, 3);
+    }
+    *us = (uint32_t)(sceKernelGetProcessTimeWide() - a);
+    if (kind & 128u) { sceGxmSetPrecomputedVertexState(ctx, NULL); sceGxmSetPrecomputedFragmentState(ctx, NULL); }
+end:;
+    const int ended = sceGxmEndScene(ctx, to->vertex_note, to->fragment_note);
     return rc ? rc : ended;
 }

@@ -23,6 +23,7 @@
 enum { KZ_WORLD = 1, KZ_VIEW = 2, KZ_PROJ = 4, KZ_TGEN = 8, KZ_BONE = 16, KZ_STATE = 32,
     KZ_PIXEL = 64, KZ_TEXTURE = 128, KZ_VERTEX = 256 /* KZ_STATE's parts, by who reads them */ };
 enum { KZ_ASKS_VRAM = 1 /* a texture in video memory */, KZ_ASKS_ALPHA = 2 /* blending by the stored alpha */ };
+enum { KZ_CLEAR = 4 };
 enum { KZ_TRIANGLES = 0, KZ_SPRITES, KZ_LINES /* and points */, KZ_OWN /* triangles whose vertices had to be made */ };
 enum {
     KZ_POOL_STATE = 0xf4, /* registers up to 0xf3 are kept with a group */
@@ -49,6 +50,7 @@ typedef struct {
     uint32_t asks;          /* KZ_ASKS_*: what its state may read of the picture itself */
     uint32_t mesh;          /* KZ_TRIANGLES: a hash of which vertices and indices its draws take */
     uint32_t near, near_end; /* which of its indices may have a corner behind the near plane: all, until kz_cull() looked */
+    uint16_t clear[2 * KZ_CLEAR]; /* runs in there that have none, from and to, in triangles; 0, 0: no more */
 } KzGroup;
 
 typedef struct {
@@ -422,6 +424,7 @@ static inline void kz_group(const uint32_t *list, uint32_t words, const uint8_t 
             if (out->done) __atomic_store_n(out->done, stats->groups, __ATOMIC_RELEASE);
             KzGroup *n = &out->groups[stats->groups++];
             n->near = 0u; n->near_end = ~0u;
+            memset(n->clear, 0, sizeof n->clear);
             const int first = g == NULL;
             const uint32_t bones = !curve && (vt >> 9) & 3u ? ((vt >> 14) & 7u) + 1u : 0u;
             n->first = indices; n->count = 0; n->at = i; n->mesh = 0;

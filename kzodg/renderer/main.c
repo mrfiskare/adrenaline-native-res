@@ -128,6 +128,30 @@ static int issue(Slot *s, unsigned color, int check, int timed, KzCounts *c) {
     return kz_render_scene(&t, &m, &s->out, &s->stats, c);
 }
 
+/* What GXM itself asks for a draw, and for what is set before it. */
+static int draw_costs(const char *tag) {
+    static const struct { const char *name; uint32_t kind; } way[] = {
+        { "plain", 0u }, { "stream", 1u }, { "vertex_uniforms", 2u }, { "pixel_uniforms", 4u }, { "texture", 8u }, { "depth", 16u }, { "all", 31u },
+        { "made_draw", 32u }, { "ready_draw", 64u }, { "ready_draw_vertex_uniforms", 66u }, { "ready_draw_all", 94u }, { "made_draw_all", 62u }, { "made_states", 32u | 128u }, { "made_states_depth", 48u | 128u },
+    };
+    for (unsigned w = 0; w < sizeof way / sizeof *way; ++w) {
+        uint32_t us[5] = { 0 }, n = 400u;
+        for (unsigned k = 0; k < 5u; ++k) {
+            ++S.pictures;
+            const SceGxmNotification v = { .address = S.nv, .value = S.pictures }, f = { .address = S.nf, .value = S.pictures };
+            const KzTarget t = { g_gpu.ctx, S.rt, &S.surface[1], NULL, S.color[1].ptr, S.color[0].ptr, &S.ds, S.slot[0].uniforms.ptr, UNIFORMS, 0, 0, 0, 0, &v, &f };
+            const int rc = kz_render_draw_cost(&t, way[w].kind, n, &us[k]);
+            gpu_done(S.pictures, way[w].name);
+            if (rc) { probe_log("M1_DRAW_COST tag=%s what=%s rc=%08x\n", tag, way[w].name, (unsigned)rc); us[0] = ~0u; break; }
+        }
+        if (us[0] == ~0u) continue;
+        uint32_t least, middle, most;
+        probe_stats_minmax_u32(us, 5u, &least, &middle, &most);
+        probe_log("M1_DRAW_COST tag=%s what=%s draws=%u min_us=%u med_us=%u max_us=%u\n", tag, way[w].name, (unsigned)n, (unsigned)least, (unsigned)middle, (unsigned)most);
+    }
+    return 0;
+}
+
 static int part(SceUID fd, void *to, uint32_t bytes) {
     for (uint32_t at = 0; at < bytes;) {
         const uint32_t n = bytes - at > 1024u * 1024u ? 1024u * 1024u : bytes - at;
@@ -369,6 +393,7 @@ static int run(const char *tag, const char *path, uint32_t picture, int once) {
     crc = compare(tag, 0, "first");
     show(0);
     if (g_gpu.dump_pixels) probe_write_pixf_rect(picture, S.picture, KZ_W, KZ_H, KZ_W);
+    if (!strcmp(tag, "cost")) { probe_log("STEP tag=%s draw costs\n", tag); draw_costs(tag); }
     if (once) goto done;
 
     probe_log("M1_UPLOADS tag=%s recorded=%u", tag, (unsigned)S.h.writes);
@@ -441,6 +466,8 @@ int main(void) {
             run(tag, path, 100u + i, 0);
 #endif
         }
+        const int cost = run("cost", "ux0:data/kzodg0001_nfs.kzm", 42u, 1);
+        if (!rc) rc = cost;
         /* Last of all: it may get stuck, and then nothing after it runs. */
         const int hunt = run_hang_hunt("ux0:data/kzodg0001_hunt.gep");
         if (hunt == 1) { probe_log("DONE rc=%d cleanup=0 stuck=1\n", rc); sceKernelExitProcess(1); }

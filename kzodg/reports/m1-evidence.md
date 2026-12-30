@@ -156,3 +156,43 @@ effect pictures could come from textures of the first (Vita3K keeps them by
 address). Seen in Assassin's Creed: a title logo from another frame. All 444 frames
 with captured pictures are prepared again, one to a start. Results before this
 count such frames as wrong although the renderer may be right.
+
+### Seventh build, 30 December, morning: where God of War's issuing time goes
+
+bb39bb4, package SHA-256 beginning `9d6e10df`, 333/222/222/111, one run, finished
+cleanly.
+
+| ms | God of War | Race | Carbon, garage | Pursuit Force, curves |
+|---|---|---|---|---|
+| Two cores, per picture | 43.0 | 32.9 | 32.6 | 234.8 |
+| Three cores, per picture | 43.4 | 33.3 | 28.4 | 172.9 |
+| Three cores: grouping | 22.8 | 20.9 | 28.1 | 174.4 |
+| Three cores: triangle check | 12.4 | 10.4 | 5.6 | 103.0 |
+| Group alone | 18.0 | 12.9 | 23.2 | 133.1 |
+| Issue alone, textures trusted | 38.4 | 25.7 | 17.9 | 4.3 |
+| of it the app's own copies | 17.4 | 0 | 0 | 0 |
+| GPU | 21.4 | 22.7 | 25.2 | 23.0 |
+
+- 17.4 of God of War's 38.4 ms are the copies into video memory that the PSP's chip
+  makes in a game. Without them about 26 ms per picture: calculated, NOT measured.
+- The race's issuing is mostly `sceGxmDraw` itself: 13.8 ms.
+
+### All recorded frames, continued (Vita3K in the cloud, 615 frames)
+
+All prepared one to a start of Vita3K. Right (under 1% of the area off): 320, 330,
+342, 347, 355 at ba6cdd8. What brought it there: triangles cut by the near plane
+are kept in two pieces, a palette per mip level, the far plane and depths beyond
+the range (skies), blending with other factors per color, textures beside the
+picture in one buffer.
+
+- The reference is the PSP's picture. Frames of games with 16-bit pictures differ
+  by the PSP's dither all over; most of what isn't "right" is that and edges.
+- Vita3K has no clip distances and doesn't cut at the near plane. Driver's sky, a
+  triangle in God Eater 2 and Ridge Racer's mirror are wrong there and can only be
+  judged on the Vita.
+- Faint layers, many over each other: the PSP's 16-bit colors swallow them, ours
+  add up (a smoke cloud in Resistance Retribution). Known, left.
+- A surface drawn twice near the eye, the second time in part, could differ in its
+  last depth bits, because triangles next to a cut one were drawn the same way as
+  that one (a dark patch on DTM Race Driver's road). Now only the cut ones are, in
+  up to five runs per group.

@@ -95,6 +95,21 @@ static inline int kz_cull_triangle(const KzCullCorner c[3], int clips) {
 }
 
 
+/* The triangle at index n may be cut by the near plane. Only those are drawn the other way
+ * (kz_render.c): a surface drawn once more, in part, has to come out the same both times. */
+static inline int kz_near(const KzCullCorner *t) {
+    for (int i = 0; i < 3; ++i) if (t[i].near < 0.0f || !(t[i].w > 0.0f)) return 1;
+    return 0;
+}
+static inline void kz_near_add(KzGroup *g, uint32_t *near, uint32_t *near_end, uint32_t *runs, uint32_t n) {
+    if (*near == ~0u) { *near = n; *runs = 0; memset(g->clear, 0, sizeof g->clear); }
+    else if (n > *near_end && *runs < KZ_CLEAR && n / 3u <= 65535u) {
+        g->clear[2u * *runs] = (uint16_t)(*near_end / 3u); g->clear[2u * *runs + 1u] = (uint16_t)(n / 3u);
+        ++*runs;
+    }
+    *near_end = n + 3u;
+}
+
 typedef struct { uint32_t groups, looked, left_out, known, scanned, near; } KzCull; /* looked: triangles; known: groups their box was enough for; near: triangles the near plane may cut */
 
 /* ---- four floats at a time ---- */
@@ -439,7 +454,7 @@ static inline void kz_cull_part_of(const KzOut *out, uint32_t from, uint32_t to,
                     plus_a = whole.a[3]; plus_b = whole.b[3];
                 }
                 const uint32_t *next = meshes->words + mesh->parts;
-                uint32_t near = ~0u, near_end = 0u;
+                uint32_t near = ~0u, near_end = 0u, runs = 0;
                 for (uint32_t first = 0; first + 3u <= g->count; first += KZ_PART * 3u) {
                     const KzPart *const part = (const KzPart *)(const void *)next;
                     const uint32_t end = first + KZ_PART * 3u < g->count ? first + KZ_PART * 3u : g->count - g->count % 3u;
@@ -470,15 +485,16 @@ static inline void kz_cull_part_of(const KzOut *out, uint32_t from, uint32_t to,
                         const uint8_t *const corner = part->corner + (k - first);
                         const uint32_t c0 = code[corner[0]], c1 = code[corner[1]], c2 = code[corner[2]], any = c0 | c1 | c2;
                         if (any) {
-                            int gone = ((any & 1u) && !(any & 6u)) || (c0 & c1 & c2 & 10u); /* not so simple where it is cut: one of two pieces may stay */
+                            int near_too = 0, gone = ((any & 1u) && !(any & 6u)) || (c0 & c1 & c2 & 10u); /* not so simple where it is cut: one of two pieces may stay */
                             if (!gone && (any & 7u)) { /* the near plane cuts it: rare */
                                 KzCullCorner t[3];
                                 for (uint32_t j = 0; j < 3u; ++j) t[j] = kz_cull_corner(&v, base + (uint32_t)index[k + j] * g->step);
                                 gone = kz_cull_triangle(t, clips);
+                                near_too = kz_near(t);
                                 ++again;
                             }
                             if (gone) { ++c->left_out; continue; }
-                            if (any & 7u) { if (near == ~0u) near = n; near_end = n + 3u; }
+                            if (near_too) kz_near_add(g, &near, &near_end, &runs, n);
                         }
                         if (n != k) { index[n] = index[k]; index[n + 1u] = index[k + 1u]; index[n + 2u] = index[k + 2u]; }
                         n += 3u;
@@ -492,7 +508,7 @@ static inline void kz_cull_part_of(const KzOut *out, uint32_t from, uint32_t to,
         KzCullCorner kept[64];
         uint32_t name[64];
         memset(name, 255, sizeof name);
-        uint32_t near = ~0u, near_end = 0u;
+        uint32_t near = ~0u, near_end = 0u, runs = 0;
         c->looked += g->count / 3u;
         for (uint32_t k = 0; k + 3u <= g->count; k += 3u) {
             KzCullCorner t[3];
@@ -507,10 +523,7 @@ static inline void kz_cull_part_of(const KzOut *out, uint32_t from, uint32_t to,
             }
             if (kz_cull_triangle(t, clips)) { ++c->left_out; continue; }
             if (n != k) memmove(index + n, index + k, 6);
-            if (t[0].near < 0.0f || t[1].near < 0.0f || t[2].near < 0.0f || !(t[0].w > 0.0f && t[1].w > 0.0f && t[2].w > 0.0f)) {
-                if (near == ~0u) near = n;
-                near_end = n + 3u;
-            }
+            if (kz_near(t)) kz_near_add(g, &near, &near_end, &runs, n);
             n += 3u;
         }
         g->count = n;
