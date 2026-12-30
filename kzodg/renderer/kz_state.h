@@ -33,7 +33,7 @@ typedef struct {
     uint8_t clear, clear_stencil;        /* clear_stencil: the vertex's alpha becomes the stencil */
     uint8_t s_full, held;                /* the bits the picture's format has for it; held: a factor asks for its value */
     uint8_t textured, nothing;           /* nothing: draws nothing at all */
-    uint8_t own;                         /* the texture is the picture so far: 1 as it is, 2 through a palette */
+    uint8_t own;                         /* the texture is the picture so far: 1 as it is, 2 through a palette, 3 its depth through one */
     uint8_t clip;                        /* a scissor that is off GXM's tiles: the vertex program cuts */
     uint16_t left, top, right, bottom;   /* PSP pixels, the last ones included */
     float uniform[KZ_UNIFORMS][4];       /* test, env, fixColor, fixAlpha, lod, key, keyWide, look */
@@ -54,7 +54,7 @@ static inline float kz_f24(uint32_t val) { uint32_t u = val << 8; float f; memcp
 static inline void kz_rgb(float *to, uint32_t c) { for (int i = 0; i < 3; ++i) to[i] = (float)(c >> (8 * i) & 255u) * (1.0f / 255.0f); }
 
 static inline uint32_t kz_program_index(const KzPixel *p) { /* below KZ_PROGRAMS: 88, 80 with their own mip level, 44 and 40 with a color test, 16 through a palette */
-    if (p->own == 2u) return 252u + ((p->func == 4u ? 8u : 0u) | (uint32_t)p->tcc << 2 | (uint32_t)p->test << 1 | p->fix);
+    if (p->own >= 2u) return 252u + ((p->func == 4u ? 8u : 0u) | (uint32_t)p->tcc << 2 | (uint32_t)p->test << 1 | p->fix);
     if (p->key) return (p->lod ? 208u : 168u) + (((p->func ? p->func * 2u - 1u + p->tcc : 0u) << 2) | (uint32_t)p->fog << 1 | p->fix);
     return (p->lod ? 80u : 0u) + (((p->func ? p->func * 2u - 1u + p->tcc : 0u) << 3) | (uint32_t)p->fog << 2 | (uint32_t)p->test << 1 | p->fix);
 }
@@ -127,10 +127,23 @@ static inline void kz_blend(uint32_t mode, uint32_t fix_a, uint32_t fix_b, float
     if (p->op == KZ_OP_ADD && src_hw == KZ_F_ONE && dst_hw == KZ_F_ZERO && !p->fix) p->op = KZ_OP_NONE;
 }
 
+/* Is the texture the depth of the picture, for a palette of 256 out of a run of its bits? */
+static inline int kz_own_depth(const uint32_t *r) {
+    const uint32_t stride = r[0x9f] & 0x7fcu, off = ((r[0xa0] & 0xfffff0u) - (r[0x9e] & 0x1ffff0u)) & 0x1fffffu;
+    return stride && off < stride * 272u * 2u && (r[0xa8] & 0x7ffu) == stride && (r[0xc3] & 15u) == 6u && !(r[0xc2] & 1u) && !(r[0xc0] & 3u)
+        && (r[0xc5] >> 8 & 255u) == 255u && (r[0xc5] >> 2 & 31u) <= 8u && ((r[0x9e] ^ r[0x9c]) & 0x1ffff0u);
+}
+
 /* Is the texture the picture that is being drawn? 1: as it is, 2: a palette
- * takes a channel of it for the place of a color; `look` picks that channel. */
+ * takes a channel of it for the place of a color; `look` picks that channel.
+ * 3: the same with its depth. */
 static inline uint32_t kz_own_picture(const uint32_t *r, float *look) {
     if (!(r[0x1e] & 1u) || (r[0xd3] & 1u) || (r[0xa8] & 0x0f0000u) != 0x040000u) return 0;
+    if (kz_own_depth(r)) {
+        /* depth 0..1 to 256ths of the palette, which repeats; the caller adds what our buffer has the depth moved by. */
+        if (look) { look[0] = 65535.0f / 256.0f / (float)(1u << (r[0xc5] >> 2 & 31u)); look[1] = look[2] = look[3] = 0.0f; }
+        return 3;
+    }
     const uint32_t psm = r[0xd2] & 3u, format = r[0xc3] & 15u, stride = r[0x9d] & 0x7fcu;
     const uint32_t off = ((r[0xa0] & 0xfffff0u) - (r[0x9c] & 0x1ffff0u)) & 0x1fffffu;
     if ((r[0xc2] & 1u) || (r[0xa8] & 0x7ffu) != stride || off >= stride * 272u * (psm == 3u ? 4u : 2u) || (r[0xc0] & 3u)) return 0;
@@ -295,7 +308,7 @@ static inline void kz_pixel_held(const uint32_t *r, uint32_t kind, float held, K
         p->uniform[0][0] = lo; p->uniform[0][1] = hi; p->uniform[0][2] = in;
     }
     if (r[0x21] & 1u) kz_blend(r[0xdf], r[0xe0], r[0xe1], held, p);
-    if (p->own == 2u) {
+    if (p->own >= 2u) {
         if ((p->func != 1u && p->func != 4u) || p->fog || p->key) { p->own = 0; p->missing |= KZ_MISS_OWN_PICTURE; }
         else p->lod = 0;
     }

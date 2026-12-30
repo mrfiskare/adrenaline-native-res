@@ -415,9 +415,17 @@ static int picture_texture(const uint32_t *pixels, uint32_t filter, SceGxmTextur
     sceGxmTextureSetVAddrMode(t, SCE_GXM_TEXTURE_ADDR_CLAMP);
     return 0;
 }
+/* Its depth, 0..1 in red. */
+static int depth_texture(const SceGxmDepthStencilSurface *depth, SceGxmTexture *t) {
+    const int rc = sceGxmTextureInitTiled(t, depth->depthData, SCE_GXM_TEXTURE_FORMAT_U24X8_DS, KZ_PITCH, KZ_H, 0);
+    if (rc) return rc;
+    sceGxmTextureSetUAddrMode(t, SCE_GXM_TEXTURE_ADDR_CLAMP);
+    sceGxmTextureSetVAddrMode(t, SCE_GXM_TEXTURE_ADDR_CLAMP);
+    return 0;
+}
 /* The coordinates count in the PSP's texture; ours is the 480x272 of it that show. */
 static void picture_coordinates(const uint32_t *r, KzVertex *v) {
-    const uint32_t shift = (r[0xd2] & 3u) == 3u ? 2u : 1u, width = r[0x9d] & 0x7fcu, off = (((r[0xa0] & 0xfffff0u) - (r[0x9c] & 0x1ffff0u)) & 0x1fffffu) >> shift;
+    const uint32_t deep = kz_own_depth(r), shift = (r[0xd2] & 3u) == 3u && !deep ? 2u : 1u, width = r[deep ? 0x9f : 0x9d] & 0x7fcu, off = (((r[0xa0] & 0xfffff0u) - (r[deep ? 0x9e : 0x9c] & 0x1ffff0u)) & 0x1fffffu) >> shift;
     const float w = (float)(1u << kz_texture_log(r[0xb8])) / 480.0f, h = (float)(1u << kz_texture_log(r[0xb8] >> 8)) / 272.0f;
     float *d = v->draw[6];
     d[0] *= w; d[1] *= h;
@@ -501,7 +509,7 @@ static void held_after(Held *h, const KzPixel *p, uint32_t cleared) {
 }
 
 /* Does this draw have to see what others have drawn since the last scene began?
- * `dirty`: the colors they wrote, 1 red, 2 green, 4 blue; `made`: scenes begun. */
+ * `dirty`: the colors they wrote, 1 red, 2 green, 4 blue, 8 the depth; `made`: scenes begun. */
 static int new_scene(const uint32_t *r, uint32_t own, uint32_t *dirty, uint32_t made) {
     const uint32_t mask = (r[0xd3] & 1u) ? (r[0xd3] & 0x100u ? 0u : 0xffffffu) : r[0xe8] & 0xffffffu;
     const uint32_t writes = ((mask & 255u) != 255u ? 1u : 0u) | ((mask >> 8 & 255u) != 255u ? 2u : 0u) | (mask >> 16 != 255u ? 4u : 0u);
@@ -511,9 +519,10 @@ static int new_scene(const uint32_t *r, uint32_t own, uint32_t *dirty, uint32_t 
         kz_own_picture(r, look);
         reads = look[0] > 0.0f ? 1u : look[1] > 0.0f ? 2u : 4u;
     }
+    if (own == 3u) reads = 8u;
     const int begins = (*dirty & reads) != 0u && made < OWN_SCENES;
     if (begins) *dirty = 0u;
-    *dirty |= writes;
+    *dirty |= writes | ((r[0xd3] & 1u) ? r[0xd3] >> 7 & 8u : (r[0x23] & 1u) && !(r[0xe7] & 1u) ? 8u : 0u);
     return begins;
 }
 
@@ -620,7 +629,7 @@ int kz_render_scene(const KzTarget *to, const KzMemory *mem, const KzOut *out, c
     }
     float half[2] = { 240.0f, 136.0f };
     int keep_depth = 0, target = 0;
-    uint32_t dirty = 7u, made = 0;
+    uint32_t dirty = 15u, made = 0;
     if (to->other) {
         for (uint32_t i = 0; i < stats->groups; ++i) {
             const uint32_t *r = out->pool + out->groups[i].state;
@@ -632,9 +641,9 @@ int kz_render_scene(const KzTarget *to, const KzMemory *mem, const KzOut *out, c
             }
             const uint32_t own = kz_own_picture(r, NULL);
             cuts += (uint32_t)new_scene(r, own, &dirty, cuts);
-            if (cuts && !(r[0xd3] & 1u) && ((r[0x24] & 1u) || ((r[0x23] & 1u) && (r[0xde] & 7u) != 1u))) keep_depth = 1;
+            if (own == 3u || (cuts && !(r[0xd3] & 1u) && ((r[0x24] & 1u) || ((r[0x23] & 1u) && (r[0xde] & 7u) != 1u)))) keep_depth = 1;
         }
-        dirty = 7u;
+        dirty = 15u;
         target = cuts & 1u;
         c->own_pictures = cuts;
     }
@@ -723,6 +732,7 @@ int kz_render_scene(const KzTarget *to, const KzMemory *mem, const KzOut *out, c
                 if (again + 1u < held.passes + (uint32_t)stores) pass = again + 1u;
                 todo |= KZ_PIXEL;
             }
+            if (p.own == 3u) { p.uniform[7][3] = turned ? -p.uniform[7][0] : 0.0f; p.uniform[7][0] *= 2.0f; } /* as kz_depth() places it */
             c->missing |= p.missing;
             if (shrunk != ~0u && i < shrunk) p.clip = p.left | p.top || (float)(p.right + 1u) < 2.0f * half[0] || (float)(p.bottom + 1u) < 2.0f * half[1];
         }
@@ -776,13 +786,14 @@ int kz_render_scene(const KzTarget *to, const KzMemory *mem, const KzOut *out, c
         if (p.textured && ((todo & KZ_TEXTURE) || e.transfer != transfers || e.write != writes)) {
             const uint64_t a = to->timed ? sceKernelGetProcessTimeWide() : 0;
             SceGxmTexture t;
-            const int bad = own ? picture_texture(pixels[target ^ 1], p.own == 2u ? 0u : r[0xc6], &t) : texture(&e, r, to->check, &t);
-            if (p.own == 2u && own) {
+            const int bad = p.own == 3u && own ? depth_texture(&deep, &t) : own ? picture_texture(pixels[target ^ 1], p.own == 2u ? 0u : r[0xc6], &t) : texture(&e, r, to->check, &t);
+            if (p.own >= 2u && own) {
                 SceGxmTexture colors;
                 uint32_t *data = NULL;
                 const int no = palette(&e, r, 7u, &data);
                 if (no) KZ_FAIL(-30 + no);
                 if ((rc = sceGxmTextureInitLinear(&colors, data, SCE_GXM_TEXTURE_FORMAT_U8U8U8U8_ABGR, 256, 1, 0)) != 0) goto end;
+                if (p.own == 3u) sceGxmTextureSetUAddrMode(&colors, SCE_GXM_TEXTURE_ADDR_REPEAT);
                 sceGxmSetFragmentTexture(ctx, 1, &colors);
             }
             if ((own != 0u) != was_own) todo |= KZ_VERTEX;
