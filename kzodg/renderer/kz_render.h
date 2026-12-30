@@ -27,8 +27,14 @@ typedef struct {
     uint32_t own_pictures;                  /* scenes more, for a picture that is its own texture */
     uint32_t missing, skipped;              /* KZ_MISS_*, groups not drawn */
     uint32_t no_vertices, no_texture, no_corners; /* why */
+    uint32_t passes;                        /* scenes for pictures beside the main one */
     uint32_t gathered, tex[4];              /* what was put together from several copies, and the last such: address, size, format and width, bytes */
 } KzCounts;
+
+/* Where a frame's pictures beside the main one go (kz_pass.h), at the PSP's size. */
+typedef struct { SceGxmRenderTarget *rt; SceGxmColorSurface surface[KZ_CANVASES]; SceGxmDepthStencilSurface depth; uint8_t *pixels[KZ_CANVASES]; } KzCanvases;
+/* `color`: KZ_CANVASES of KZ_CANVAS_W * KZ_CANVAS_H * 4 bytes, `depth`: KZ_CANVAS_W * 288 * 4. */
+int kz_canvases_open(KzCanvases *c, uint8_t *color, uint8_t *depth);
 
 typedef struct {
     SceGxmContext *ctx;
@@ -42,6 +48,7 @@ typedef struct {
     int timed;
     int fill; uint32_t fill_color;           /* starts from this color, for a list that relies on what the buffer held */
     const SceGxmNotification *vertex_note, *fragment_note;
+    const KzCanvases *canvases;             /* or NULL, for groups without a plan */
 } KzTarget;
 
 /* `texels`: memory of the GPU's that converted textures are kept in. */

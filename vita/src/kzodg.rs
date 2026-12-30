@@ -72,6 +72,8 @@ struct Numbers {
     gathered: u32,
     forgot: u32,
     tex: [u32; 4],
+    passes: u32,
+    texels: u32,
     alive: u32,
 }
 
@@ -474,9 +476,9 @@ unsafe extern "C" fn report_thread(_args: u32, _argp: *mut c_void) -> i32 {
                     PAUSES.load(Ordering::Relaxed)
                 ));
                 append(format_args!(
-                    "  why no_vertices={} no_texture={} no_corners={} | kept={} sources={} lost={} full={} | saves={} restores={} unsaved={} | gathered={} forgot={} tex={:08x} size={:04x} format={:06x} bytes={}",
+                    "  why no_vertices={} no_texture={} no_corners={} | kept={} sources={} lost={} full={} | saves={} restores={} unsaved={} | gathered={} forgot={} tex={:08x} size={:04x} format={:06x} bytes={} | passes={} texels={}",
                     n.no_vertices, n.no_texture, n.no_corners, n.kept, n.sources, n.lost, n.full, n.saves, n.restores, n.unsaved,
-                    n.gathered, n.forgot, n.tex[0], n.tex[1], n.tex[2], n.tex[3]
+                    n.gathered, n.forgot, n.tex[0], n.tex[1], n.tex[2], n.tex[3], n.passes, n.texels
                 ));
                 lines += 1;
             }

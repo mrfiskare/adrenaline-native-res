@@ -500,6 +500,35 @@ static void picture_coordinates(const uint32_t *r, KzVertex *v) {
     d[3] = d[3] * h + (float)(width ? off / width : 0u) / 272.0f;
 }
 
+int kz_canvases_open(KzCanvases *c, uint8_t *color, uint8_t *depth) {
+    int rc;
+    memset(c, 0, sizeof *c);
+    for (uint32_t i = 0; i < KZ_CANVASES; ++i) {
+        c->pixels[i] = color + i * KZ_CANVAS_W * KZ_CANVAS_H * 4u;
+        if ((rc = sceGxmColorSurfaceInit(&c->surface[i], SCE_GXM_COLOR_FORMAT_U8U8U8U8_ABGR, SCE_GXM_COLOR_SURFACE_LINEAR, SCE_GXM_COLOR_SURFACE_SCALE_NONE,
+            SCE_GXM_OUTPUT_REGISTER_SIZE_32BIT, KZ_CANVAS_W, KZ_CANVAS_H, KZ_CANVAS_W, c->pixels[i])) != 0) return rc;
+    }
+    if ((rc = sceGxmDepthStencilSurfaceInit(&c->depth, SCE_GXM_DEPTH_STENCIL_FORMAT_S8D24, SCE_GXM_DEPTH_STENCIL_SURFACE_TILED, KZ_CANVAS_W, depth, NULL)) != 0) return rc;
+    SceGxmRenderTargetParams rt;
+    memset(&rt, 0, sizeof rt);
+    rt.width = KZ_CANVAS_W; rt.height = KZ_CANVAS_H; rt.scenesPerFrame = 8; rt.driverMemBlock = -1; rt.multisampleMode = SCE_GXM_MULTISAMPLE_NONE;
+    return sceGxmCreateRenderTarget(&rt, &c->rt);
+}
+/* A picture beside the main one as a texture. Its alpha counts as 1, as picture_texture()'s. `scale`:
+ * what the coordinates get, for the part of it that is there. */
+static int canvas_texture(const uint8_t *pixels, uint32_t column, const uint32_t *r, float scale[2], SceGxmTexture *t) {
+    const uint32_t w = 1u << kz_texture_log(r[0xb8]), h = 1u << kz_texture_log(r[0xb8] >> 8), filter = r[0xc6];
+    const uint32_t wide = w < KZ_CANVAS_W - column ? w : KZ_CANVAS_W - column, high = h < KZ_CANVAS_H ? h : KZ_CANVAS_H;
+    const int rc = sceGxmTextureInitLinearStrided(t, pixels + column * 4u, SCE_GXM_TEXTURE_FORMAT_X8U8U8U8_1BGR, wide, high, KZ_CANVAS_W * 4u);
+    if (rc) return rc;
+    scale[0] = (float)w / (float)wide; scale[1] = (float)h / (float)high;
+    sceGxmTextureSetMinFilter(t, filter & 1u ? SCE_GXM_TEXTURE_FILTER_LINEAR : SCE_GXM_TEXTURE_FILTER_POINT);
+    sceGxmTextureSetMagFilter(t, filter >> 8 & 1u ? SCE_GXM_TEXTURE_FILTER_LINEAR : SCE_GXM_TEXTURE_FILTER_POINT);
+    sceGxmTextureSetUAddrMode(t, SCE_GXM_TEXTURE_ADDR_CLAMP);
+    sceGxmTextureSetVAddrMode(t, SCE_GXM_TEXTURE_ADDR_CLAMP);
+    return 0;
+}
+
 /* The whole picture in one color, or from another picture. As a draw: GXM has no clear of its own. */
 static int fill(const KzTarget *to, uint32_t color, const uint32_t *pixels, uint32_t *used) {
     static const float at[6][5] = { { 0, 0, 0, 0, 0 }, { 480, 0, 480, 0, 0 }, { 0, 272, 0, 272, 0 }, { 0, 272, 0, 272, 0 }, { 480, 0, 480, 0, 0 }, { 480, 272, 480, 272, 0 } };
@@ -675,6 +704,8 @@ static int pixel_uniforms(SceGxmContext *ctx, const KzPixel *p, const float (*va
     return 0;
 }
 volatile uint32_t kz_render_at[2];
+/* Is the group of a picture beside the main one? */
+static int beside(const KzOut *out, uint32_t i) { return out->groups[i].aux && !out->plan->pass[out->groups[i].aux - 1u].main; }
 int kz_render_scene(const KzTarget *to, const KzMemory *mem, const KzOut *out, const KzStats *stats, KzCounts *c) {
     static const SceGxmDepthFunc depth[8] = {
         SCE_GXM_DEPTH_FUNC_NEVER, SCE_GXM_DEPTH_FUNC_ALWAYS, SCE_GXM_DEPTH_FUNC_EQUAL, SCE_GXM_DEPTH_FUNC_NOT_EQUAL,
@@ -700,7 +731,7 @@ int kz_render_scene(const KzTarget *to, const KzMemory *mem, const KzOut *out, c
     uint32_t cuts = 0, shrunk = ~0u, shrunk_end = 0, was_end = 0;
     uint8_t turned = 1;
     for (uint32_t i = 0; i < stats->groups; ++i) {
-        if (!out->groups[i].count || out->groups[i].vtype >> 23 & 1u) continue;
+        if (!out->groups[i].count || out->groups[i].vtype >> 23 & 1u || beside(out, i)) continue;
         turned = kz_f24(out->pool[out->groups[i].state + 0x44u]) < 0.0f;
         break;
     }
@@ -714,12 +745,13 @@ int kz_render_scene(const KzTarget *to, const KzMemory *mem, const KzOut *out, c
         const KzGroup *g = &out->groups[i];
         if (!g->count) continue;
         reads_alpha |= g->asks & KZ_ASKS_ALPHA;
+        if (beside(out, i)) continue;
         if ((g->asks & KZ_ASKS_VRAM) && !reads_itself) reads_itself = kz_own_picture(out->pool + g->state, NULL) != 0u;
     }
     if (to->other && reads_itself) {
         for (uint32_t i = 0; i < stats->groups; ++i) {
             const uint32_t *r = out->pool + out->groups[i].state;
-            if (!out->groups[i].count) continue;
+            if (!out->groups[i].count || beside(out, i)) continue;
             if (shrunk != ~0u && i < shrunk_end) continue;
             if (!cuts && shrunk == ~0u && (r[0x1e] & 1u) && (r[0xa8] & 0x0f0000u) == 0x040000u) {
                 const uint32_t n = shrinking_copy(out, stats, i, half);
@@ -739,19 +771,38 @@ int kz_render_scene(const KzTarget *to, const KzMemory *mem, const KzOut *out, c
     /* The depth this picture starts from: what most of the PSP's own depth buffer holds. */
     for (uint32_t i = 0; i < stats->groups; ++i) {
         const uint32_t *r = out->pool + out->groups[i].state;
-        if (!out->groups[i].count || (r[0xd3] & 1u) || !(r[0x23] & 1u) || (r[0xde] & 7u) < 2u) continue;
+        if (!out->groups[i].count || beside(out, i) || (r[0xd3] & 1u) || !(r[0x23] & 1u) || (r[0xde] & 7u) < 2u) continue;
         float d = (float)held_depth(mem, r) / 65535.0f;
         /* Nothing recorded and nothing cleaned by this list: it was cleaned before, to the far end. */
         int cleans = d > 0.0f;
-        for (uint32_t k = 0; k < stats->groups && !cleans; ++k) cleans = out->groups[k].count && (out->pool[out->groups[k].state + 0xd3u] & 0x401u) == 0x401u;
+        for (uint32_t k = 0; k < stats->groups && !cleans; ++k) cleans = out->groups[k].count && !beside(out, k) && (out->pool[out->groups[k].state + 0xd3u] & 0x401u) == 0x401u;
         if (!cleans) d = (r[0xde] & 7u) == 4u || (r[0xde] & 7u) == 5u ? 1.0f : 0.0f;
         sceGxmDepthStencilSurfaceSetBackgroundDepth(&deep, 0.5f * d + (turned ? 0.5f : 0.0f));
         break;
     }
+    /* One that is left for others and gone on with needs its depth and stencil again. */
+    const KzPlan *const plan = to->canvases && out->plan && out->plan->passes ? out->plan : NULL;
+    if (plan) {
+        int left = 0;
+        for (uint32_t i = 0; i < stats->groups && !keep_depth; ++i) {
+            if (!out->groups[i].count) continue;
+            if (beside(out, i)) left |= left ? 2 : 0;
+            else { keep_depth = left >> 1; left |= 1; }
+        }
+    }
     if (keep_depth) sceGxmDepthStencilSurfaceSetForceStoreMode(&deep, SCE_GXM_DEPTH_STENCIL_FORCE_STORE_ENABLED);
 
-    int rc = sceGxmBeginScene(ctx, 0, to->rt, NULL, NULL, NULL, surface[target], &deep);
-    if (rc) return rc;
+    uint32_t scene = 0;         /* 0: the main picture's, else 1 + the pass */
+    int begun = 0, rc = 0;      /* the main picture */
+    SceGxmDepthStencilSurface canvas_depth;
+    for (uint32_t i = 0; plan && i < stats->groups; ++i) if (out->groups[i].count) {
+        if (beside(out, i)) scene = ~0u;
+        break;
+    }
+    if (!scene) {
+        if ((rc = sceGxmBeginScene(ctx, 0, to->rt, NULL, NULL, NULL, surface[target], &deep)) != 0) return rc;
+        begun = 1;
+    }
     sceGxmSetFrontFragmentProgramEnable(ctx, SCE_GXM_FRAGMENT_PROGRAM_ENABLED);
     sceGxmSetTwoSidedEnable(ctx, SCE_GXM_TWO_SIDED_DISABLED);
     sceGxmSetViewport(ctx, KZ_W / 2.0f, KZ_W / 2.0f, KZ_H / 2.0f, -(KZ_H / 2.0f), 0.5f, 0.5f);
@@ -765,9 +816,11 @@ int kz_render_scene(const KzTarget *to, const KzMemory *mem, const KzOut *out, c
     const uint8_t *held_base = NULL;
     int flat = 0; /* no corner of the group lies behind the eye, or only those of some triangles, which are drawn by themselves */
     const uint8_t *vectors = NULL; /* what the vertex program has now */
-    if (to->fill && (rc = fill(to, to->fill_color, NULL, &used)) != 0) goto end;
+    if (begun && to->fill && (rc = fill(to, to->fill_color, NULL, &used)) != 0) goto end;
 #define KZ_FAIL(code) do { rc = (code); goto end; } while (0)
-    Held held = { .can = { 1 }, .passes = 0 };
+    Held held = { .can = { 1 }, .passes = 0 }, other_held, *now_held = &held;
+    const float all_half[2] = { KZ_CANVAS_W / 2.0f, KZ_CANVAS_H / 2.0f };
+    float place[2] = { KZ_W / 2.0f, KZ_H / 2.0f }, scale[2] = { 1.0f, 1.0f }; /* the viewport, and what a canvas as a texture needs */
     uint32_t pass = 0; /* of a group that is drawn more than once */
     for (uint32_t i = 0; i < stats->groups; pass ? (void)0 : (void)++i) {
         const KzGroup *g = &out->groups[i];
@@ -784,8 +837,56 @@ int kz_render_scene(const KzTarget *to, const KzMemory *mem, const KzOut *out, c
         if (g->kind != held_kind || g->vtype != held_vtype) todo |= KZ_PIXEL | KZ_VERTEX;
         const uint32_t *r = out->pool + g->state;
         if (shrunk != ~0u && i >= shrunk && i < shrunk_end) { half[0] = 240.0f; half[1] = 136.0f; todo = ~0u; held_scissor[0] = ~0u; continue; }
-        const uint32_t own = cuts && (g->asks & KZ_ASKS_VRAM) ? kz_own_picture(r, NULL) : 0u;
-        if (cuts && !again && new_scene(r, own, &dirty, made)) {
+        const int side = beside(out, i);
+        if (side && !plan) continue;
+        const uint32_t wanted = side ? g->aux : 0u;
+        const KzPass *const canvas = side ? &plan->pass[g->aux - 1u] : NULL;
+        if (wanted != scene) {
+            if (scene != ~0u) {
+                if ((rc = sceGxmEndScene(ctx, NULL, NULL)) != 0) return rc;
+#ifdef FOR_VITA3K_BUILD
+                sceGxmFinish(ctx);
+#endif
+            }
+            scene = wanted;
+            place[0] = side ? KZ_CANVAS_W / 2.0f : KZ_W / 2.0f; place[1] = side ? KZ_CANVAS_H / 2.0f : KZ_H / 2.0f;
+            used = (used + 15u) & ~15u;
+            if (side) {
+                float d = 0.0f;
+                for (uint32_t k = i; k < stats->groups && out->groups[k].aux == g->aux; ++k) {
+                    const uint32_t *q = out->pool + out->groups[k].state;
+                    if (!out->groups[k].count || (q[0xd3] & 1u) || !(q[0x23] & 1u) || (q[0xde] & 7u) < 2u) continue;
+                    d = (q[0xde] & 7u) == 4u || (q[0xde] & 7u) == 5u ? 1.0f : 0.0f;
+                    break;
+                }
+                canvas_depth = to->canvases->depth;
+                sceGxmDepthStencilSurfaceSetBackgroundDepth(&canvas_depth, 0.5f * d + (turned ? 0.5f : 0.0f));
+                if ((rc = sceGxmBeginScene(ctx, 0, to->canvases->rt, NULL, NULL, NULL, &to->canvases->surface[canvas->canvas], &canvas_depth)) != 0) return rc;
+                sceGxmSetViewport(ctx, place[0], place[0], place[1], -place[1], 0.5f, 0.5f);
+                if (!canvas->keeps && (rc = fill(to, 0, NULL, &used)) != 0) goto end;
+                memset(&other_held, 0, sizeof other_held); other_held.can[0] = 1;
+                now_held = &other_held;
+                ++c->passes;
+            } else {
+                if (begun && keep_depth) sceGxmDepthStencilSurfaceSetForceLoadMode(&deep, SCE_GXM_DEPTH_STENCIL_FORCE_LOAD_ENABLED);
+                if ((rc = sceGxmBeginScene(ctx, 0, to->rt, NULL, NULL, NULL, surface[target], &deep)) != 0) return rc;
+                sceGxmSetViewport(ctx, place[0], place[0], place[1], -place[1], 0.5f, 0.5f);
+                if (!begun && to->fill && (rc = fill(to, to->fill_color, NULL, &used)) != 0) goto end;
+                begun = 1;
+                now_held = &held;
+            }
+            held_range[0] = held_range[1] = 0.5f;
+            todo = ~0u; held_bone = held_bones = held_depth = held_cull = ~0u;
+            held_scissor[0] = held_scissor[1] = held_stencil[0] = held_stencil[1] = ~0u;
+            held_vp = NULL; held_fp = NULL; held_base = NULL; uniforms_there = lights_there = 0;
+        }
+        const float *const mid = side ? all_half : half;
+        uint32_t column = 0;
+        const KzPass *const from = plan && (g->asks & KZ_ASKS_VRAM) ? kz_plan_canvas(plan, g->aux - 1u, r, &column) : NULL;
+        const uint32_t own = !from && (side ? kz_plan_main(plan, g->aux - 1u, r) : cuts != 0u) && (g->asks & KZ_ASKS_VRAM) ? kz_own_picture(r, NULL) : 0u;
+        /* What asks for the main picture's stored alpha there: ours is in the stencil, no texture has it. */
+        if (side && (own > 1u || (own && (r[0xc3] & 15u) && (r[0x22] & 1u) && (r[0xdb] & 7u) != 1u && !((r[0xdb] & 7u) == 7u && !(r[0xdb] >> 8 & r[0xdb] >> 16 & 255u)) && (r[0xc9] >> 8 & 1u)))) { ++c->skipped; continue; }
+        if (cuts && !side && !again && new_scene(r, own, &dirty, made)) {
             ++made;
             if ((rc = sceGxmEndScene(ctx, NULL, NULL)) != 0) return rc;
 #ifdef FOR_VITA3K_BUILD /* it reads textures from memory while the GPU still draws them */
@@ -828,14 +929,14 @@ int kz_render_scene(const KzTarget *to, const KzMemory *mem, const KzOut *out, c
             /* `again` counts in twos: a value of the stored alpha or the like, and whether what is there has been multiplied already. */
             const uint32_t turn = again >> 1;
             if (p.held) {
-                if (!again && held_values(&held, &p)) p.missing |= KZ_MISS_DST_ALPHA;
+                if (!again && held_values(now_held, &p)) p.missing |= KZ_MISS_DST_ALPHA;
                 const int stores = p.stencil && p.s_write && (p.s_fail | p.s_zfail | p.s_pass);
-                if (turn < held.passes) {
-                    kz_pixel_held(r, g->kind, p.s_full ? (float)held.pass[turn] / (float)p.s_full : 0.0f, &p);
-                    p.stencil = p.s_full != 0u; p.s_func = 2u; p.s_ref = held.pass[turn]; p.s_mask = p.s_full; p.s_write = 0;
+                if (turn < now_held->passes) {
+                    kz_pixel_held(r, g->kind, p.s_full ? (float)now_held->pass[turn] / (float)p.s_full : 0.0f, &p);
+                    p.stencil = p.s_full != 0u; p.s_func = 2u; p.s_ref = now_held->pass[turn]; p.s_mask = p.s_full; p.s_write = 0;
                     if (stores) p.depth_write = 0;
                 } else p.write_r = p.write_g = p.write_b = p.twice = p.apart = 0;
-                if (turn + 1u < held.passes + (uint32_t)stores) pass = 2u * turn + 2u;
+                if (turn + 1u < now_held->passes + (uint32_t)stores) pass = 2u * turn + 2u;
                 todo |= KZ_PIXEL;
             } else if (g->count <= 96u && (g->vtype >> 2 & 7u) && kz_brightens(r, &p)) {
                 const uint32_t color = vertex_color(base + (uint32_t)out->index[g->first] * g->step, g->vtype);
@@ -868,7 +969,8 @@ int kz_render_scene(const KzTarget *to, const KzMemory *mem, const KzOut *out, c
             if (p.own == 3u) { p.uniform[7][3] = turned ? -p.uniform[7][0] : 0.0f; p.uniform[7][0] *= 2.0f; } /* as kz_depth() places it */
             if (p.lod && p.uniform[4][1] != 0.0f) p.uniform[4][1] = flat ? -1.0f : 1.0f; /* it gets 1 / w */
             c->missing |= p.missing;
-            if (shrunk != ~0u && i < shrunk) p.clip = p.left | p.top || (float)(p.right + 1u) < 2.0f * half[0] || (float)(p.bottom + 1u) < 2.0f * half[1];
+            if (side) p.clip = ((p.left + canvas->x) | p.top) & 31u || (p.right + 1u + canvas->x < KZ_CANVAS_W && (p.right + 1u + canvas->x) & 31u) || (p.bottom < 271u && (p.bottom + 1u) & 31u);
+            else if (shrunk != ~0u && i < shrunk) p.clip = p.left | p.top || (float)(p.right + 1u) < 2.0f * half[0] || (float)(p.bottom + 1u) < 2.0f * half[1];
         }
         held_kind = g->kind; held_vtype = g->vtype;
         if (p.nothing) continue; /* its changes wait for the next one that draws */
@@ -896,9 +998,10 @@ int kz_render_scene(const KzTarget *to, const KzMemory *mem, const KzOut *out, c
             }
             const uint32_t sc[2] = { p.left | (uint32_t)p.top << 16, p.right | (uint32_t)p.bottom << 16 };
             if (sc[0] != held_scissor[0] || sc[1] != held_scissor[1]) {
-                const float x = (float)KZ_W * 0.5f / half[0], y = (float)KZ_H * 0.5f / half[1];
-                const uint32_t right = (uint32_t)((float)(p.right + 1u) * x + 0.99f), bottom = (uint32_t)((float)(p.bottom + 1u) * y + 0.99f);
-                sceGxmSetRegionClip(ctx, SCE_GXM_REGION_CLIP_OUTSIDE, (uint32_t)((float)p.left * x), (uint32_t)((float)p.top * y), (right > KZ_W ? KZ_W : right) - 1u, (bottom > KZ_H ? KZ_H : bottom) - 1u);
+                const float x = place[0] / mid[0], y = place[1] / mid[1];
+                const uint32_t aside = side ? canvas->x : 0u, most_x = side ? KZ_CANVAS_W : KZ_W, most_y = side ? KZ_CANVAS_H : KZ_H;
+                const uint32_t right = aside + (uint32_t)((float)(p.right + 1u) * x + 0.99f), bottom = (uint32_t)((float)(p.bottom + 1u) * y + 0.99f);
+                sceGxmSetRegionClip(ctx, SCE_GXM_REGION_CLIP_OUTSIDE, aside + (uint32_t)((float)p.left * x), (uint32_t)((float)p.top * y), (right > most_x ? most_x : right) - 1u, (bottom > most_y ? most_y : bottom) - 1u);
                 held_scissor[0] = sc[0]; held_scissor[1] = sc[1];
                 ++c->scissors;
             }
@@ -906,7 +1009,7 @@ int kz_render_scene(const KzTarget *to, const KzMemory *mem, const KzOut *out, c
             if (p.clear_stencil) { st[0] = 1u | 0xffu << 8 | 0xffu << 16; st[1] = 2u | 2u << 4 | 2u << 8; ref = vertex_alpha(base + (uint32_t)out->index[g->first] * g->step, g->vtype, r[0x58]) >> (p.s_full == 1u ? 7u : p.s_full == 15u ? 4u : 0u); }
             else if (p.stencil) { st[0] = p.s_func | (uint32_t)p.s_mask << 8 | (uint32_t)p.s_write << 16; st[1] = p.s_fail | (uint32_t)p.s_zfail << 4 | (uint32_t)p.s_pass << 8; }
             else ref = 0;
-            if (!pass && reads_alpha) held_after(&held, &p, ref);
+            if (!pass && reads_alpha) held_after(now_held, &p, ref);
             st[1] |= ref << 16;
             if (st[0] != held_stencil[0] || st[1] != held_stencil[1]) {
                 sceGxmSetFrontStencilFunc(ctx, stencil[st[0] & 7u], ops[st[1] & 7u], ops[st[1] >> 4 & 7u], ops[st[1] >> 8 & 7u], (uint8_t)(st[0] >> 8), (uint8_t)(st[0] >> 16));
@@ -919,7 +1022,7 @@ int kz_render_scene(const KzTarget *to, const KzMemory *mem, const KzOut *out, c
             const uint64_t a = to->timed ? sceKernelGetProcessTimeWide() : 0;
             SceGxmTexture t;
             kz_render_at[1] = 2;
-            const int bad = p.own == 3u && own ? depth_texture(&deep, &t) : own ? picture_texture(pixels[target ^ 1], p.own == 2u ? 0u : r[0xc6], &t) : texture(&e, r, to->check, &t);
+            const int bad = p.own == 3u && own ? depth_texture(&deep, &t) : from ? canvas_texture(to->canvases->pixels[from->canvas], column, r, scale, &t) : own ? picture_texture(pixels[side ? target : target ^ 1], p.own == 2u ? 0u : r[0xc6], &t) : texture(&e, r, to->check, &t);
             if (p.own >= 2u && own) {
                 SceGxmTexture colors;
                 uint32_t *data = NULL;
@@ -929,8 +1032,8 @@ int kz_render_scene(const KzTarget *to, const KzMemory *mem, const KzOut *out, c
                 if (p.own == 3u) sceGxmTextureSetUAddrMode(&colors, SCE_GXM_TEXTURE_ADDR_REPEAT);
                 sceGxmSetFragmentTexture(ctx, 1, &colors);
             }
-            if ((own != 0u) != was_own) todo |= KZ_VERTEX;
-            was_own = own != 0u;
+            if (own || from || was_own) todo |= KZ_VERTEX;
+            was_own = own || from;
             if (bad == -1 || bad == -8) { ++c->skipped; ++c->no_texture; todo |= KZ_PIXEL | KZ_TEXTURE; continue; } /* outside what was recorded */
             if (bad) KZ_FAIL(-30 + bad);
             sceGxmSetFragmentTexture(ctx, 0, &t);
@@ -943,13 +1046,14 @@ int kz_render_scene(const KzTarget *to, const KzMemory *mem, const KzOut *out, c
         was_end = end;
         if (todo & (KZ_VERTEX | KZ_WORLD | KZ_VIEW | KZ_PROJ | KZ_TGEN)) {
             const uint64_t a = to->timed ? sceKernelGetProcessTimeWide() : 0;
-            v.turned = turned; v.half[0] = half[0]; v.half[1] = half[1]; v.late = kz_late(r, &p, g->vtype, i, stats->groups);
+            v.turned = turned; v.half[0] = mid[0]; v.half[1] = mid[1]; v.late = kz_late(r, &p, g->vtype, i, stats->groups);
             kz_vertex(r, out->pool + g->matrices, &p, &v);
             v.draw[9][1] = flat ? 1.0f : 0.0f;
             if (own) picture_coordinates(r, &v);
+            else if (from) for (int k = 0; k < 2; ++k) { v.draw[6][k] *= scale[k]; v.draw[6][2 + k] *= scale[k]; }
             if (end) { v.draw[2][2] = 0.0f; v.draw[2][3] = end == 1u ? -1.0f : 1.0f; v.depth[0] = v.depth[1] = 0.5f; }
             if (v.depth[0] != held_range[0] || v.depth[1] != held_range[1]) {
-                sceGxmSetViewport(ctx, KZ_W / 2.0f, KZ_W / 2.0f, KZ_H / 2.0f, -(KZ_H / 2.0f), v.depth[0], v.depth[1]);
+                sceGxmSetViewport(ctx, place[0] + (side ? (float)canvas->x : 0.0f), place[0], place[1], -place[1], v.depth[0], v.depth[1]);
                 memcpy(held_range, v.depth, sizeof held_range);
             }
             if (used + v.draw_vectors * 16u + v.light_vectors * 16u > to->uniform_bytes) KZ_FAIL(-24);
@@ -1039,6 +1143,12 @@ int kz_render_scene(const KzTarget *to, const KzMemory *mem, const KzOut *out, c
         ++c->draws;
     }
 end:;
+    if (!begun && !rc) { /* nothing of the main picture could be drawn */
+        if (scene != ~0u && (rc = sceGxmEndScene(ctx, NULL, NULL)) != 0) return rc;
+        if ((rc = sceGxmBeginScene(ctx, 0, to->rt, NULL, NULL, NULL, surface[target], &deep)) != 0) return rc;
+        sceGxmSetViewport(ctx, KZ_W / 2.0f, KZ_W / 2.0f, KZ_H / 2.0f, -(KZ_H / 2.0f), 0.5f, 0.5f);
+        rc = fill(to, to->fill_color, NULL, &used);
+    }
     kz_render_at[1] = 4;
     const int ended = sceGxmEndScene(ctx, to->vertex_note, to->fragment_note);
     c->uniform_bytes = used;

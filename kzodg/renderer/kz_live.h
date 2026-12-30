@@ -22,6 +22,7 @@ typedef struct {
     uint32_t us_age;                    /* from the game's flip until the picture was given to the GPU */
     uint32_t kept, sources, lost, full, saves, restores, unsaved; /* of the last one: bytes taken, runs drawn from a copy's source, reads of nothing, runs without room; since the start: contexts */
     uint32_t no_vertices, no_texture, no_corners, gathered, forgot, tex[4]; /* `forgot`: how often the store for textures was emptied; why draws were left out; textures put together from several copies, and the last one: address, size, format and width, bytes */
+    uint32_t passes, texels;            /* pictures drawn beside the last one, bytes of textures kept */
     uint32_t alive;                     /* 100 * the drawing's place + the group */
 } KzLiveNumbers;
 

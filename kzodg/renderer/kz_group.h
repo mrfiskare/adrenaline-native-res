@@ -19,6 +19,7 @@
 #include <math.h>
 #include <stddef.h>
 #include "../probes/app/probe_cpu.h"
+#include "kz_pass.h"
 
 enum { KZ_WORLD = 1, KZ_VIEW = 2, KZ_PROJ = 4, KZ_TGEN = 8, KZ_BONE = 16, KZ_STATE = 32,
     KZ_PIXEL = 64, KZ_TEXTURE = 128, KZ_VERTEX = 256, KZ_LIGHT = 512 /* KZ_STATE's parts, by who reads them */ };
@@ -50,6 +51,7 @@ typedef struct {
     uint32_t at;            /* its first PRIM, in words of the list */
     uint32_t asks;          /* KZ_ASKS_*: what its state may read of the picture itself */
     uint32_t mesh;          /* KZ_TRIANGLES: a hash of which vertices and indices its draws take */
+    uint32_t aux;           /* 1 + the place of its pass in KzOut.plan, 0 without one */
     uint32_t near, near_end; /* which of its indices may have a corner behind the near plane: all, until kz_cull() looked */
     uint16_t clear[2 * KZ_CLEAR]; /* runs in there that have none, from and to, in triangles; 0, 0: no more */
 } KzGroup;
@@ -78,6 +80,7 @@ typedef struct {
     uint8_t *corner;  uint32_t corner_cap; /* the vertices of sprites, lines and KZ_OWN */
     uint32_t *done; /* or NULL. For another core that goes on with the groups meanwhile: how many are finished, and KZ_ALL_DONE once it is all */
     const uint8_t *kept; uint32_t kept_bytes; /* vertices and indices taken before the game wrote others there (kz_keep.h), at KZ_OWN_BASE */
+    const KzPlan *plan;     /* or NULL: only the main picture is drawn */
 } KzOut;
 #define KZ_ALL_DONE 0x80000000u
 
@@ -278,6 +281,8 @@ static inline void kz_group(const uint32_t *list, uint32_t words, const uint8_t 
     uint32_t last_kind = 0, cleared = 256u;
     int in_target = 0;
     target &= 0x1fffffu;
+    const KzPlan *const plan = out->plan && out->plan->passes ? out->plan : NULL;
+    uint32_t pass = 0, aux = 0;
 
     for (uint32_t i = 0; i < words; ++i) {
         const uint32_t w = list[i], op = w >> 24, val = w & 0xffffffu;
@@ -345,6 +350,13 @@ static inline void kz_group(const uint32_t *list, uint32_t words, const uint8_t 
         const uint32_t it = last_it, given = last_size, vaddr = st->vaddr, iaddr = st->iaddr;
         if (it == 0u) st->vaddr += cnt * given;
         else st->iaddr += cnt * (it == 1u ? 1u : 2u);
+        if (plan) {
+            while (pass + 1u < plan->passes && i >= plan->pass[pass].end) ++pass;
+            const KzPass *const q = &plan->pass[pass];
+            const uint32_t now = pass + 1u;
+            in_target = q->wanted;
+            if (now != aux) { barrier = 1; aux = now; }
+        }
         if (!in_target) { barrier = 1; continue; }
         stats->prims++;
         if (!given || !cnt) continue;
@@ -458,7 +470,7 @@ static inline void kz_group(const uint32_t *list, uint32_t words, const uint8_t 
             if (stats->groups >= out->group_cap || pool + KZ_POOL_STATE + 52u + 96u > out->pool_cap) { stats->overflow = 1; break; }
             if (out->done) __atomic_store_n(out->done, stats->groups, __ATOMIC_RELEASE);
             KzGroup *n = &out->groups[stats->groups++];
-            n->near = 0u; n->near_end = ~0u;
+            n->near = 0u; n->near_end = ~0u; n->aux = aux;
             memset(n->clear, 0, sizeof n->clear);
             const int first = g == NULL;
             const uint32_t bones = !curve && (vt >> 9) & 3u ? ((vt >> 14) & 7u) + 1u : 0u;
@@ -473,6 +485,13 @@ static inline void kz_group(const uint32_t *list, uint32_t words, const uint8_t 
                 if (first || many_changed) memcpy(work->held_regs, st->regs, KZ_POOL_STATE * 4u);
                 else for (uint32_t k = 0; k < n_changed; ++k) work->held_regs[work->changed[k]] = st->regs[work->changed[k]];
                 out->pool[pool + 0x12u] = own_vt;
+                if (aux && !plan->pass[pass].main) { /* the main picture as its texture: asked for as the main picture's own draws do */
+                    const uint32_t a = st->regs[0xa0] & 0x1ffff0u;
+                    const KzPass *m = NULL;
+                    for (uint32_t k = 0; k < plan->pass[pass].reads; ++k) if (plan->pass[pass].read[k].from == KZ_FROM_MAIN && plan->pass[pass].read[k].address == a)
+                        for (uint32_t j = 0; j < pass; ++j) if (plan->pass[j].main) m = &plan->pass[j];
+                    if (m) { out->pool[pool + 0x9cu] = m->target; out->pool[pool + 0x9du] = m->stride | 0x040000u; out->pool[pool + 0xd2u] = m->psm; }
+                }
                 const uint32_t *const q = st->regs, from = q[0xdf] & 15u, by = q[0xdf] >> 4 & 15u;
                 n->asks = ((q[0x1e] & 1u) && !(q[0xd3] & 1u) && (q[0xa8] & 0x0f0000u) == 0x040000u ? KZ_ASKS_VRAM : 0u)
                     | ((q[0x21] & 1u) && (from == 4u || from == 5u || from == 8u || from == 9u || by == 4u || by == 5u || by == 8u || by == 9u) ? KZ_ASKS_ALPHA : 0u);

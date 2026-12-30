@@ -15,7 +15,7 @@ static uint32_t pool[1u << 22];
 static uint8_t corner[1u << 20];
 static KzWork work;
 static KzTransfer transfers[4096];
-static const KzOut out = { transfers, 4096, groups, 16384, indices, 1u << 20, pool, 1u << 22, corner, sizeof corner, NULL, NULL, 0 };
+static const KzOut out = { transfers, 4096, groups, 16384, indices, 1u << 20, pool, 1u << 22, corner, sizeof corner, NULL, NULL, 0, NULL };
 
 static uint32_t rnd(void) { static uint32_t s = 1; s ^= s << 13; s ^= s >> 17; s ^= s << 5; return s; }
 
@@ -552,8 +552,42 @@ static void keeps(void) {
     printf("keeps: %u bytes taken, %u of %u models drawn from where they are\n", taken, sources, (unsigned)MODELS);
 }
 
+/* A frame with a glow: the main picture, made small, made smaller beside it in the same
+ * rows, put over the main one; and a picture nobody uses. */
+static uint32_t pass_at(uint32_t *l, uint32_t n, uint32_t target, uint32_t texture, uint32_t size) {
+    l[n++] = 0x9c000000u | target; l[n++] = 0x9d040200u; l[n++] = 0xd2000003u;
+    l[n++] = 0x1e000000u | (texture != ~0u);
+    if (texture != ~0u) { l[n++] = 0xa0000000u | texture; l[n++] = 0xa8040200u; l[n++] = 0xc3000003u; l[n++] = 0xb8000000u | size; }
+    l[n++] = 0x04060002u;
+    return n;
+}
+static void passes(void) {
+    static KzPlan p; static KzUploads u;
+    uint32_t l[128], n = 0, column = 9, r[256] = { 0 };
+    n = pass_at(l, n, 0x100000u, ~0u, 0);            /* 0: unused */
+    n = pass_at(l, n, 0x088000u, ~0u, 0);            /* 1: main */
+    n = pass_at(l, n, 0x162000u, 0x088000u, 0x909u); /* 2 */
+    n = pass_at(l, n, 0x162400u, 0x162000u, 0x808u); /* 3: reads the canvas it could have joined */
+    n = pass_at(l, n, 0x162600u, 0x162400u, 0x707u); /* 4: beside 2 */
+    n = pass_at(l, n, 0x088000u, 0x162600u, 0x606u); /* 5: main */
+    kz_plan(&p, &u, l, n, 0x04088000u);
+    assert(p.passes == 6u && !p.more && !p.pass[0].wanted && p.pass[1].main && p.pass[5].main);
+    assert(p.pass[2].wanted && p.pass[3].wanted && p.pass[4].wanted);
+    assert(p.pass[2].read[0].from == KZ_FROM_MAIN && p.pass[3].read[0].from == 2u && p.pass[4].read[0].from == 3u && p.pass[5].read[0].from == 4u);
+    assert(p.pass[3].canvas != p.pass[2].canvas && p.pass[4].canvas == p.pass[2].canvas && p.pass[4].x == 384u && p.pass[4].keeps);
+    r[0x1e] = 1u; r[0xa0] = 0x162600u; r[0xa8] = 0x040200u; r[0xc3] = 3u;
+    assert(kz_plan_canvas(&p, 5, r, &column) == &p.pass[4] && column == 384u && !kz_plan_main(&p, 5, r));
+    /* Something copied over it in between: the texture is that. */
+    const uint32_t before = p.pass[5].begin - 1u;
+    uint32_t m = before;
+    for (uint32_t k = n; k-- > before; ) l[k + 6u] = l[k];
+    l[m++] = 0xb4162600u; l[m++] = 0xb5040200u; l[m++] = 0xec000000u; l[m++] = 0xee000000u | 63u | 63u << 10; l[m++] = 0xea000001u; l[m++] = 0;
+    kz_plan(&p, &u, l, n + 6u, 0x088000u);
+    assert(p.pass[5].read[0].from == KZ_FROM_NONE && !p.pass[2].wanted && u.uploads == 1u);
+}
+
 int main(int n, char **a) {
-    textures(); fast(); sprites(); blends(); places(); parts(); steps(); curves(); lists(); keeps();
+    textures(); fast(); sprites(); blends(); places(); parts(); steps(); curves(); lists(); keeps(); passes();
     for (int i = 1; i < n; ++i) recording(a[i]);
     puts("kzodg renderer host tests pass");
     return 0;

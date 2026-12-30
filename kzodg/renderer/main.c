@@ -156,7 +156,7 @@ static int issue(Slot *s, unsigned color, int check, int timed, KzCounts *c) {
     const KzMemory m = { S.ram.ptr, S.h.memory, S.vram, S.writes, S.h.writes, S.blobs, S.h.blobs, 0, NULL, 0 };
     ++S.pictures;
     const SceGxmNotification v = { .address = S.nv, .value = S.pictures }, f = { .address = S.nf, .value = S.pictures };
-    const KzTarget t = { g_gpu.ctx, S.rt, &S.surface[color], &S.surface[2], S.color[color].ptr, S.color[2].ptr, &S.ds, s->uniforms.ptr, UNIFORMS, check, timed, S.fill, 0, &v, &f };
+    const KzTarget t = { g_gpu.ctx, S.rt, &S.surface[color], &S.surface[2], S.color[color].ptr, S.color[2].ptr, &S.ds, s->uniforms.ptr, UNIFORMS, check, timed, S.fill, 0, &v, &f, NULL };
     return kz_render_scene(&t, &m, &s->out, &s->stats, c);
 }
 
@@ -171,7 +171,7 @@ static int draw_costs(const char *tag) {
         for (unsigned k = 0; k < 5u; ++k) {
             ++S.pictures;
             const SceGxmNotification v = { .address = S.nv, .value = S.pictures }, f = { .address = S.nf, .value = S.pictures };
-            const KzTarget t = { g_gpu.ctx, S.rt, &S.surface[1], NULL, S.color[1].ptr, S.color[0].ptr, &S.ds, S.slot[0].uniforms.ptr, UNIFORMS, 0, 0, 0, 0, &v, &f };
+            const KzTarget t = { g_gpu.ctx, S.rt, &S.surface[1], NULL, S.color[1].ptr, S.color[0].ptr, &S.ds, S.slot[0].uniforms.ptr, UNIFORMS, 0, 0, 0, 0, &v, &f, NULL };
             const int rc = kz_render_draw_cost(&t, way[w].kind, n, &us[k]);
             gpu_done(S.pictures, way[w].name);
             if (rc) { probe_log("M1_DRAW_COST tag=%s what=%s rc=%08x\n", tag, way[w].name, (unsigned)rc); us[0] = ~0u; break; }
@@ -225,7 +225,7 @@ static int open_all(void) {
         if ((rc = probe_alloc_block("kz-index", INDICES * 2u, PROBE_MEM_MAIN_RW, &s->index, NULL)) != 0) return rc;
         if ((rc = probe_alloc_block("kz-corner", CORNERS, PROBE_MEM_MAIN_RW, &s->corner, NULL)) != 0) return rc;
         if ((rc = probe_alloc_block("kz-uniform", UNIFORMS, PROBE_MEM_MAIN_RW, &s->uniforms, NULL)) != 0) return rc;
-        s->out = (KzOut){ s->transfers, TRANSFERS, s->groups, GROUPS, s->index.ptr, INDICES, s->pool, POOL, s->corner.ptr, CORNERS, NULL, NULL, 0 };
+        s->out = (KzOut){ s->transfers, TRANSFERS, s->groups, GROUPS, s->index.ptr, INDICES, s->pool, POOL, s->corner.ptr, CORNERS, NULL, NULL, 0, NULL };
     }
     if ((rc = probe_alloc_block("kz-texels", TEXELS, PROBE_MEM_MAIN_RW, &S.texels, NULL)) != 0) return rc;
     if ((rc = probe_alloc_block("kz-depth", KZ_PITCH * KZ_H * 4u, PROBE_MEM_MAIN_RW, &S.depth, NULL)) != 0) return rc;
