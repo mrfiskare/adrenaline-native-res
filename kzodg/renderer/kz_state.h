@@ -48,6 +48,7 @@ typedef struct {
     uint8_t draw_vectors, light_vectors;
     float half[2];                       /* set before kz_vertex(): half the picture in PSP pixels, 0 for the screen's 480x272 */
     uint8_t turned;                      /* set before kz_vertex(): the frame's near plane is the depth 65535 */
+    uint8_t cut;                         /* set before kz_vertex(): some triangle has a corner behind the near plane */
     float late;                          /* set before kz_vertex(), by kz_late() */
     float depth[2];                      /* GXM's viewport: depth = depth[0] + depth[1] * z / w */
     float draw[19][4], light[37][4];
@@ -426,6 +427,13 @@ static inline void kz_depth(const uint32_t *r, float scale, float center, int fl
     if (keeps && (turned ? !min : max == 65535u)) v->draw[12][3] = flat ? ((turned ? 0.0f : 1.0f) - range[0]) / range[1] : 1.0f - 1e-6f;
 }
 
+/* Does MINZ..MAXZ leave out more than the near plane and the ends 0 and 65535 do? */
+static inline int kz_depth_cuts(const uint32_t *r) {
+    const float min = (float)(r[0xd6] & 0xffffu), max = (float)(r[0xd7] & 0xffffu), scale = kz_f24(r[0x44]), near = kz_f24(r[0x47]) - scale;
+    const int keeps = r[0x1c] & 1u;
+    return min > (keeps && scale > 0.0f && near > 0.0f ? near : 0.0f) + 2.0f || max < (keeps && scale < 0.0f && near < 65535.0f ? near : 65535.0f) - 2.0f;
+}
+
 /* Does a through mode group lie at an end of the range, where it cleans the depth or
  * asks for what was cleaned? 1: 0, 2: 65535. */
 static inline uint32_t kz_depth_end(const uint32_t *r, const KzPixel *p, uint32_t vtype, const uint8_t *vertices, uint32_t step, const uint16_t *index, uint32_t n) {
@@ -487,7 +495,7 @@ static inline void kz_vertex(const uint32_t *r, const uint32_t *m, const KzPixel
     }
     v->narrow = ct >= 4u && ct <= 6u;
     v->lights = 0;
-    v->clip = p->clip;
+    v->clip = p->clip || (!through && (v->cut || kz_depth_cuts(r)));
     v->draw_vectors = v->clip ? 19u : v->texgen ? 18u : 14u;
     v->depth[0] = v->turned ? 0.75f : 0.25f; v->depth[1] = 0.25f;
     d[12][3] = KZ_FAR_OFF; d[11][3] = -KZ_FAR_OFF; /* no end of the depth range within reach */
@@ -506,11 +514,17 @@ static inline void kz_vertex(const uint32_t *r, const uint32_t *m, const KzPixel
         const uint32_t *pm = m + 24;
         for (unsigned a = 0; a < 4u; ++a) for (unsigned c = 0; c < 4u; ++c) proj[a][c] = kz_f24(pm[4u * c + a]);
         /* The viewport goes into the matrix: GXM's own stays the whole picture. */
-        const float sx = kz_f24(r[0x42]) / hx, sy = -kz_f24(r[0x43]) / hy, sz = kz_f24(r[0x44]) / 65535.0f;
+        const float sx = kz_f24(r[0x42]) / hx, sy = -kz_f24(r[0x43]) / hy;
+        float sz = kz_f24(r[0x44]) / 65535.0f;
         const float cx = (kz_f24(r[0x45]) - (float)(r[0x4c] & 0xffffu) / 16.0f) / hx - 1.0f;
         const float cy = 1.0f - (kz_f24(r[0x46]) - (float)(r[0x4d] & 0xffffu) / 16.0f) / hy;
-        const float cz = kz_f24(r[0x47]) / 65535.0f;
+        float cz = kz_f24(r[0x47]) / 65535.0f;
         float range[2];
+        /* All there is between the near and the far plane lies beyond one end of the depths
+         * (skies): with clipping on, the PSP holds all of it at that end. */
+        if ((r[0x1c] & 1u) && fabsf(cz) >= fabsf(sz)) {
+            if (cz - fabsf(sz) >= 1.0f) { cz = 1.0f; sz = 0.0f; } else if (cz + fabsf(sz) <= 0.0f) cz = sz = 0.0f;
+        }
         kz_depth(r, sz, cz, proj[3][0] == 0.0f && proj[3][1] == 0.0f && proj[3][2] == 0.0f, v, range);
         for (unsigned c = 0; c < 4u; ++c) {
             screen[0][c] = sx * proj[0][c] + cx * proj[3][c];

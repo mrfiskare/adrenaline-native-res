@@ -133,6 +133,8 @@ void main(
 	, out float vClip1 : CLP1
 	, out float vClip2 : CLP2
 	, out float vClip3 : CLP3
+	, out float vClip4 : CLP4
+	, out float vClip5 : CLP5
 #endif
 	)
 {
@@ -156,7 +158,6 @@ void main(
 #endif
 	float4 v = float4(dot(bone0, raw), dot(bone1, raw), dot(bone2, raw), 1.0f);
 	float4 place = float4(dot(uClipX, v), dot(uClipY, v), dot(uClipZ, v), dot(uClipW, v));
-	// GXM itself cuts at the near plane, z = -w.
 	float2 end = float2(uDepthEnd, uDepthFree) * place.w;
 	place.z = min(place.z, max(end.x, end.y));
 	float over = 1.0f / (uFlat > 0.5f ? place.w : 1.0f);
@@ -167,6 +168,10 @@ void main(
 	vClip1 = inside.y;
 	vClip2 = inside.z;
 	vClip3 = inside.w;
+	// The near plane, or the end of the depth range before it, and the other end: Vita3K
+	// doesn't cut there. What lies on it stays.
+	vClip4 = (place.w * 1.000004f + place.z) * over;
+	vClip5 = (place.w * 1.000004f - place.z) * over;
 #endif
 #if LIGHTS || TEXGEN
 	float3 normal = float3(dot(bone0.xyz, aNormal), dot(bone1.xyz, aNormal), dot(bone2.xyz, aNormal));

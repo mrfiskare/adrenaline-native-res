@@ -767,6 +767,8 @@ int kz_render_scene(const KzTarget *to, const KzMemory *mem, const KzOut *out, c
         const uint64_t began = to->timed ? sceKernelGetProcessTimeWide() : 0;
         const int some = g->near_end && (g->near || g->near_end < g->count);
         const int straight = g->vtype >> 23 & 1u ? flat : g->kind != KZ_LINES && g->kind != KZ_SPRITES && (!g->near_end || some);
+        const int cut = !(g->vtype >> 23 & 1u) && g->kind != KZ_LINES && g->kind != KZ_SPRITES && g->near_end;
+        if (cut != v.cut) { v.cut = (uint8_t)cut; todo |= KZ_VERTEX; }
         if (straight != flat) {
             flat = straight;
             todo |= KZ_VERTEX | ((r[0x1e] & 1u) && (r[0xc8] & 3u) == 2u ? KZ_PIXEL : 0u);
