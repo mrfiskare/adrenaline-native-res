@@ -32,7 +32,8 @@ uniform float4 uDraw[KZ_DRAW_VECTORS] : BUFFER[0];
 #define uColorFrom uDraw[7].x
 #define uColorBase uDraw[8]
 // Last of all: doubling, FIX A, "replace", an alpha of its own.
-#define uColorTimes uDraw[9].xxxw
+#define uColorTwice uDraw[9].x
+#define uAlphaTimes uDraw[9].w
 // 1: no corner lies behind the eye, and w is divided by here. The PSP doesn't
 // correct colors and fog for perspective, only texture coordinates: this way
 // GXM interpolates them the same, and the coordinates bring 1 / w along.
@@ -154,12 +155,14 @@ void main(
 #endif
 #endif
 	float4 v = float4(dot(bone0, raw), dot(bone1, raw), dot(bone2, raw), 1.0f);
-	vPosition = float4(dot(uClipX, v), dot(uClipY, v), dot(uClipZ, v), dot(uClipW, v));
+	float4 place = float4(dot(uClipX, v), dot(uClipY, v), dot(uClipZ, v), dot(uClipW, v));
 	// GXM itself cuts at the near plane, z = -w.
-	float2 end = float2(uDepthEnd, uDepthFree) * vPosition.w;
-	vPosition.z = min(vPosition.z, max(end.x, end.y));
+	float2 end = float2(uDepthEnd, uDepthFree) * place.w;
+	place.z = min(place.z, max(end.x, end.y));
+	float over = 1.0f / (uFlat > 0.5f ? place.w : 1.0f);
+	vPosition = float4(place.xyz * over, uFlat > 0.5f ? 1.0f : place.w);
 #if CLIP
-	float4 inside = float4(vPosition.x, -vPosition.x, -vPosition.y, vPosition.y) + vPosition.w * uScissor;
+	float4 inside = (float4(place.x, -place.x, -place.y, place.y) + place.w * uScissor) * over;
 	vClip0 = inside.x;
 	vClip1 = inside.y;
 	vClip2 = inside.z;
@@ -230,27 +233,18 @@ void main(
 	sum += shine * (1.0f - uFrom.w);
 	color = float4(saturate(sum), uAmbient.w * ambient.w);
 #endif
-	vColor = color * uColorTimes + uColorPlus;
+	vColor = float4(color.xyz * uColorTwice, color.w * uAlphaTimes) + uColorPlus;
 
 #if TEXGEN
 	float3 single = normal * lerp(1.0f, rsqrt(max(dot(normal, normal), 1.0e-12f)), uTexgenFrom.w);
 	float3 from = uTexgenFrom.x * v.xyz + uTexgenFrom.y * float3(aTexcoord * uTexcoord.xy, 0.0f) + uTexgenFrom.z * single;
 	float4 source = float4(from, 1.0f);
-	vTexcoord = float3(dot(uTexgenU, source), dot(uTexgenV, source), dot(uTexgenQ, source));
+	vTexcoord = float3(dot(uTexgenU, source), dot(uTexgenV, source), dot(uTexgenQ, source)) * over;
 #else
-	vTexcoord = float3(aTexcoord * uTexcoord.xy + uTexcoord.zw, 1.0f);
+	vTexcoord = float3((aTexcoord * uTexcoord.xy + uTexcoord.zw) * over, over);
 #endif
 	float fog = saturate(dot(uFogRow, v));
 	vAdd = uFogColor * (1.0f - fog) + separate * fog;
 	// The distance, or 1 over it: kz_fragment.cg's LOD.
-	float over = uFlat > 0.5f ? 1.0f / vPosition.w : 1.0f;
-	vFog = float2(fog, uFlat > 0.5f ? over : vPosition.w);
-	vPosition = float4(vPosition.xyz * over, uFlat > 0.5f ? 1.0f : vPosition.w);
-	vTexcoord *= over;
-#if CLIP
-	vClip0 *= over;
-	vClip1 *= over;
-	vClip2 *= over;
-	vClip3 *= over;
-#endif
+	vFog = float2(fog, uFlat > 0.5f ? over : place.w);
 }
