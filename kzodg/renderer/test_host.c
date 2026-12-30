@@ -575,6 +575,22 @@ static void keeps(void) {
         right = good == 18u ? right + 1u : 0u;
     }
     assert(right >= 20u && keep.rewritten);
+    /* A scene met for the first time fills the room for copies, and is no reason to lose what the game works out and draws last. */
+    {
+        enum { STRIPS = 6000, LONG = 160 };
+        static uint8_t scene[STRIPS * LONG + 256];
+        keep.data_start = keep.data_end = 0;
+        for (uint32_t i = 0; i < sizeof scene; ++i) scene[i] = (uint8_t)(i * 7u + (i >> 8));
+        for (uint32_t frame = 0; frame < 3u; ++frame) {
+            kz_keep_frame(&keep, room, ROOM);
+            for (uint32_t i = 0; i < STRIPS; ++i) {
+                keep.waited = (i * 7919u + frame * 31u) % 229u == 0u;
+                kz_keep_run(&keep, 0x08000000u + i * LONG, LONG, 0, scene, 0x08000000u, sizeof scene);
+            }
+            assert(kz_keep_run(&keep, 0x08000000u + STRIPS * LONG, 144u, 1, scene, 0x08000000u, sizeof scene) >= KZ_OWN_BASE);
+            if (frame) assert(keep.copied == 144u);
+        }
+    }
     /* A bounding box in front of its model: the draw goes on after the box's corners. */
     uint32_t *l = (uint32_t *)(void *)ram;
     KzList boxed;

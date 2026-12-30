@@ -10,19 +10,21 @@
 
 #include "kz_group.h"
 
-enum { KZ_MOVES = 384, KZ_SEEN = 16384 /* 2048 times 8 */, KZ_LIST_DATA = 256 * 1024, KZ_WORKED_OUT = 64 * 1024, KZ_UNLOOKED = 1024, KZ_CHECKED = 768, KZ_RESTLESS = 200 };
+enum { KZ_MOVES = 384, KZ_SEEN = 16384 /* 2048 times 8 */, KZ_LIST_DATA = 256 * 1024, KZ_WORKED_OUT = 64 * 1024, KZ_UNLOOKED = 1024, KZ_CHECKED = 768, KZ_RESTLESS = 200,
+    KZ_RESERVED = 128 * 1024 /* of the room for copies: not for what is only met for the first time */ };
+enum { KZ_CHANGED = 0, KZ_SAME = 1, KZ_NEW = 2 };
 
-typedef struct { uint32_t start, end, source; uint8_t steady; } KzMoved; /* source 0: not known */
+typedef struct { uint32_t start, end, source; uint8_t steady, met; } KzMoved; /* source 0: not known; met: how the source was found, KZ_CHANGED... */
 
 typedef struct {
     KzMoved moved[KZ_MOVES]; uint32_t moves, low, high; /* this frame's copies, oldest first, and where all of them lie */
-    struct { uint32_t what, sample; } seen[KZ_SEEN]; uint32_t turn;
+    struct { uint32_t what, sample; } seen[KZ_SEEN];
     /* Runs left in their place whose memory is looked at again when the frame is over, one of
      * eight each frame. A game that waits for the GE may use the same memory for several draws
      * of a frame: each time they are met they read as before, and still they don't stay. Such
      * a run is copied the next KZ_RESTLESS times. */
     struct { uint32_t a, bytes, at, sample; } checked[KZ_CHECKED]; uint32_t checks, looks, frames, rewritten;
-    uint8_t restless[KZ_SEEN];
+    uint8_t restless[KZ_SEEN], last[KZ_SEEN]; /* last: the frame it was asked about, its low byte */
     uint32_t data_start, data_end;  /* what the frame's list jumps over */
     uint8_t *room; uint32_t bytes, used; /* the copies of this frame */
     uint32_t from, end, to;         /* the last copy: guest addresses, and its place */
@@ -32,6 +34,7 @@ typedef struct {
     uint32_t why[4];                /* of `copied`, by reason: in the list's own memory, worked out though it read as before, worked out and other, not as before */
     uint32_t plain_free;            /* up to where a run after `plain_end` needs no other question */
     uint32_t plain_end, unlooked;   /* where the last run that stays in its place ended, and how much went by since one was looked at */
+    uint32_t row_end;               /* the same, but a stall in between doesn't matter */
     uint32_t near, near_end, near_source; /* places the last copy that supplied a run is the newest for, and where `near` came from */
     uint8_t index[16384 + 8] __attribute__((aligned(8)));
 } KzKeep;
@@ -39,7 +42,7 @@ typedef struct {
 static inline void kz_keep_frame(KzKeep *k, uint8_t *room, uint32_t bytes) {
     k->moves = 0; k->low = ~0u; k->high = 0;
     k->room = room; k->bytes = bytes; k->used = 0;
-    k->from = k->end = k->to = k->plain_end = k->near_end = 0;
+    k->from = k->end = k->to = k->plain_end = k->row_end = k->near_end = 0;
     k->copied = k->full = k->lost = k->sources = 0;
     memset(k->why, 0, sizeof k->why);
     k->checks = k->looks = 0; ++k->frames;
@@ -84,8 +87,8 @@ static inline uint32_t kz_keep_sample(const uint8_t *p, uint32_t bytes, uint32_t
     if (words) for (uint32_t i = 0; i < looks; ++i) sample = (sample ^ *(const uint32_t *)(const void *)(q + (words - 1u) * i / (looks - 1u) * 4u)) * 0x01000193u;
     return sample;
 }
-/* Whether a place read the same the last time it was asked about; notes what it reads now. */
-static inline int kz_keep_same(KzKeep *k, uint32_t a, const uint8_t *p, uint32_t bytes, uint32_t looks) {
+/* Whether a place read the same the last time it was asked about, if it was; notes what it reads now. */
+static inline int kz_keep_look(KzKeep *k, uint32_t a, const uint8_t *p, uint32_t bytes, uint32_t looks) {
     KZ_PHASE(KZ_AT_CAPTURE, 5);
     const uint32_t sample = kz_keep_sample(p, bytes, looks);
     KZ_PHASE(KZ_AT_CAPTURE, 2);
@@ -94,15 +97,18 @@ static inline int kz_keep_same(KzKeep *k, uint32_t a, const uint8_t *p, uint32_t
     const uint32_t mixed = (what ^ what >> 15) * 0x9e3779b1u, set = (((mixed ^ mixed >> 13) * 0xc2b2ae35u) >> 21) * 8u;
     uint32_t at = set;
     while (at < set + 8u && k->seen[at].what != what) ++at;
-    int same = at < set + 8u && k->seen[at].sample == sample;
+    int same = at == set + 8u ? KZ_NEW : k->seen[at].sample == sample ? KZ_SAME : KZ_CHANGED;
     if (at == set + 8u) {
         for (at = set; at < set + 8u && k->seen[at].what; ) ++at;
-        if (at == set + 8u) at = set + (k->turn++ & 7u);
+        if (at == set + 8u) { /* the one nobody asked about for longest */
+            at = set;
+            for (uint32_t i = set + 1u; i < set + 8u; ++i) if ((uint8_t)(k->frames - k->last[i]) > (uint8_t)(k->frames - k->last[at])) at = i;
+        }
         k->seen[at].what = what; k->restless[at] = 0;
     }
-    k->seen[at].sample = sample;
-    if (k->restless[at]) { --k->restless[at]; same = 0; }
-    if (same && looks == 3u && ((k->looks++ ^ k->frames) & 7u) == 0u && k->checks < KZ_CHECKED) {
+    k->seen[at].sample = sample; k->last[at] = (uint8_t)k->frames;
+    if (k->restless[at]) { --k->restless[at]; same = KZ_CHANGED; }
+    if (same && looks == 3u && (same == KZ_NEW || ((k->looks++ ^ k->frames) & 7u) == 0u) && k->checks < KZ_CHECKED) {
         k->checked[k->checks].a = a; k->checked[k->checks].bytes = bytes; k->checked[k->checks].at = at; k->checked[k->checks++].sample = sample;
     }
     return same;
@@ -134,13 +140,13 @@ static inline void kz_keep_transfer(KzKeep *k, const uint32_t *r, uint32_t word,
     const uint32_t to = kz_keep_place((((r[0xb4] & 0xfffff0u) | (r[0xb5] & 0xff0000u) << 8) + (r[0xec] >> 10 & 0x3ffu) * to_pitch + (r[0xec] & 0x3ffu) * bytes) & 0x0fffffffu);
     const int whole = rows == 1u || (from_pitch == row && to_pitch == row);
     const uint32_t size = whole ? row * rows : to_pitch * (rows - 1u) + row, end = to + size;
-    KzMoved n = { to, end, 0, 0 };
+    KzMoved n = { to, end, 0, 0, KZ_CHANGED };
     k->end = k->plain_end = k->near_end = 0; /* what was copied for a draw may be something else now */
     if (whole) {
         uint32_t len = size;
         const KzMoved *m;
         const uint8_t *p = from >= ram_base ? kz_keep_view(k, ram, ram_base, ram_bytes, from, &len, &m) : NULL;
-        if (p && len == size && !m && (from >= end || from + size <= to)) { n.source = from; n.steady = (uint8_t)kz_keep_same(k, from, p, size, 8u); }
+        if (p && len == size && !m && (from >= end || from + size <= to)) { n.source = from; n.met = (uint8_t)kz_keep_look(k, from, p, size, 8u); n.steady = n.met == KZ_SAME; }
     }
     uint32_t kept = k->moves;
     if (to < k->high && end > k->low) { /* else it covers none of them: most follow one another */
@@ -159,17 +165,18 @@ static inline void kz_keep_jump(KzKeep *k, uint32_t from, uint32_t to) {
     k->data_end = to; k->plain_end = 0;
 }
 
-/* Copies `bytes` at `a` and gives their place; 0: no room, or they are nowhere. */
-static inline uint32_t kz_keep_copy(KzKeep *k, uint32_t a, uint32_t bytes, const uint8_t *ram, uint32_t ram_base, uint32_t ram_bytes) {
+/* Copies `bytes` at `a` and gives their place; 0: no room, `reserved` bytes left alone, or they are nowhere. */
+static inline uint32_t kz_keep_copy(KzKeep *k, uint32_t a, uint32_t bytes, uint32_t reserved, const uint8_t *ram, uint32_t ram_base, uint32_t ram_bytes) {
     const uint32_t end = a + bytes;
     uint32_t to, at;
     if (k->end && a >= k->from && a <= k->end + 64u && k->to + (end - k->from) <= k->bytes) { /* goes on after the last one: neighbours stay neighbours */
         to = k->to + (a - k->from); at = k->end;
         if (end <= at) return KZ_OWN_BASE + to;
+        if (reserved && to + bytes > k->bytes - reserved) { ++k->full; return 0; }
     } else {
         to = ((k->used + 15u) & ~15u) + (a & 15u); at = a;
         if (!k->used) to += 16u; /* a copy may read a little before its place */
-        if (to > k->bytes || bytes > k->bytes - to) { ++k->full; return 0; }
+        if (to > k->bytes || bytes > k->bytes - to || k->bytes - to - bytes < reserved) { ++k->full; return 0; }
         k->from = a; k->to = to;
     }
     KZ_PHASE(KZ_AT_CAPTURE, 6);
@@ -197,10 +204,11 @@ static inline uint32_t kz_keep_run(KzKeep *k, uint32_t a, uint32_t bytes, int wo
     const uint32_t place = kz_keep_place(a);
     uint32_t len = bytes;
     const KzMoved *m;
+    int met = KZ_CHANGED;
     if (!bytes) return a;
     /* Nearly all: a strip right after one that stays in its place. */
     if (k->plain_end && place - k->plain_end <= 64u && k->unlooked + bytes <= KZ_UNLOOKED && place + bytes <= k->plain_free && !worked_out && !k->waited) {
-        k->unlooked += bytes; k->plain_end = place + bytes;
+        k->unlooked += bytes; k->plain_end = k->row_end = place + bytes;
         return place;
     }
     if (k->waited) { kz_keep_again(k, ram, ram_base); k->plain_end = 0; }
@@ -224,8 +232,12 @@ static inline uint32_t kz_keep_run(KzKeep *k, uint32_t a, uint32_t bytes, int wo
              * changes it changes as a whole: of such a row one strip in KZ_UNLOOKED bytes is looked
              * at. Each look waits for memory that isn't cached. */
             const int goes_on = k->plain_end && place - k->plain_end <= 64u && k->unlooked + bytes <= KZ_UNLOOKED;
-            if (goes_on || kz_keep_same(k, place, p, bytes, 3u)) {
-                k->unlooked = goes_on ? k->unlooked + bytes : 0u; k->plain_end = place + bytes;
+            /* Which of a row are looked at changes with every stall. One never looked at that goes on
+             * after one that stays is no news: else a whole row of them would be copied, and leave no
+             * room for what the game draws last (Daxter's black layer behind its save list). */
+            if (!goes_on) met = kz_keep_look(k, place, p, bytes, 3u);
+            if (goes_on || met == KZ_SAME || (met == KZ_NEW && k->row_end && place - k->row_end <= 64u)) {
+                k->unlooked = goes_on ? k->unlooked + bytes : 0u; k->plain_end = k->row_end = place + bytes;
                 uint32_t free = ram_base + ram_bytes;
                 if (place < k->high) free = place < k->low ? k->low : place;
                 if (place < k->data_end && k->data_start < free) free = k->data_start; /* behind `place` or not: then every run asks */
@@ -235,12 +247,13 @@ static inline uint32_t kz_keep_run(KzKeep *k, uint32_t a, uint32_t bytes, int wo
             }
         }
     }
-    k->plain_end = 0;
+    if (p && len == bytes && m) met = m->met; /* a source met for the first time */
+    k->plain_end = k->row_end = 0;
     const uint32_t before = k->copied;
-    const uint32_t copy = kz_keep_copy(k, place, bytes, ram, ram_base, ram_bytes);
+    const uint32_t copy = kz_keep_copy(k, place, bytes, met == KZ_NEW ? KZ_RESERVED : 0u, ram, ram_base, ram_bytes);
 #ifdef KZ_PHASES
     if (k->copied != before && p && len == bytes)
-        k->why[place < k->data_end && place + bytes > k->data_start ? 0 : !worked_out ? 3 : kz_keep_same(k, place, p, bytes, 3u) ? 1 : 2] += k->copied - before;
+        k->why[place < k->data_end && place + bytes > k->data_start ? 0 : !worked_out ? 3 : kz_keep_look(k, place, p, bytes, 3u) == KZ_SAME ? 1 : 2] += k->copied - before;
 #else
     (void)before;
 #endif
