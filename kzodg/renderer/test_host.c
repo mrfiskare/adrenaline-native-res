@@ -521,7 +521,7 @@ static void keeps(void) {
         KzList list;
         f.keep = &keep;
         kz_keep_frame(&keep, room, ROOM);
-        kz_flat_start(&f, flat, 60000);
+        kz_flat_start(&f, flat, 60000); kz_ge_words(&ge, &f);
         kz_list_start(&list, 0x08000000u, 0);
         assert(kz_walk(&list, &f, ram, 0x08000000u, BYTES, 100000u) == KZ_FINISHED && !keep.lost && !keep.full);
         memset(ram, 0xee, n * 4u); /* the next frame's list */
@@ -550,7 +550,7 @@ static void keeps(void) {
         uint32_t *const at = (uint32_t *)(void *)(ram + 0x200000u), n = 0;
         uint32_t *q = (uint32_t *)(void *)ram;
         KzList list;
-        kz_keep_frame(&keep, room, ROOM); kz_flat_start(&f, flat, 60000); kz_list_start(&list, 0x08000000u, 0x08000004u);
+        kz_keep_frame(&keep, room, ROOM); kz_flat_start(&f, flat, 60000); kz_ge_words(&ge, &f); kz_list_start(&list, 0x08000000u, 0x08000004u);
         q[n++] = 0x9c000000u; q[n++] = 0x9d040200u; q[n++] = 0x50000001u; q[n++] = 0x120001fcu; /* 8888, float normals and positions */
         for (uint32_t wall = 0; wall < 3u; ++wall) {
             const uint32_t verts = 3u + 3u * wall;
@@ -580,13 +580,13 @@ static void keeps(void) {
     uint32_t *l = (uint32_t *)(void *)ram;
     KzList boxed;
     l[0] = 0x1200031eu; l[1] = 0x10080000u; l[2] = 0x01200000u; l[3] = 0x07000008u; l[4] = 0x04040005u; l[5] = 0x0f000000u; l[6] = 0x0c000000u;
-    kz_keep_frame(&keep, room, ROOM); kz_flat_start(&f, flat, 60000); kz_list_start(&boxed, 0x08000000u, 0);
+    kz_keep_frame(&keep, room, ROOM); kz_flat_start(&f, flat, 60000); kz_ge_words(&ge, &f); kz_list_start(&boxed, 0x08000000u, 0);
     f.vaddr = f.iaddr = 0;
     assert(kz_walk(&boxed, &f, ram, 0x08000000u, BYTES, 1000u) == KZ_FINISHED && f.vaddr == 0x08200000u + 13u * 20u);
     /* A list in video memory that nothing brought there: asked for, and left out. */
     l[0] = 0x10040000u; l[1] = 0x0a100000u; l[2] = 0x0f000000u; l[3] = 0x0c000000u;
     KzList list;
-    kz_keep_frame(&keep, room, ROOM); kz_flat_start(&f, flat, 60000); kz_list_start(&list, 0x08000000u, 0);
+    kz_keep_frame(&keep, room, ROOM); kz_flat_start(&f, flat, 60000); kz_ge_words(&ge, &f); kz_list_start(&list, 0x08000000u, 0);
     assert(kz_walk(&list, &f, ram, 0x08000000u, BYTES, 1000u) == KZ_FINISHED && k_asked == 1);
     printf("keeps: %u bytes taken, %u of %u models drawn from where they are\n", taken, sources, (unsigned)MODELS);
 }

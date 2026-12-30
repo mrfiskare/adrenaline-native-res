@@ -201,6 +201,22 @@ static void vram_read(const Slot *s) {
     }
     for (uint32_t i = 0; i < 64u; ++i) if (used[i]) __atomic_fetch_or(&S.vram_used[i], used[i], __ATOMIC_RELAXED);
 }
+/* The indices that are left, to where the GPU reads them, while this core still has them near:
+ * the memory there isn't cached, and Need for Speed makes 360,000 of them. */
+static void hand_over(const Slot *s, uint32_t at, uint32_t to) {
+    uint32_t from = 0, end = 0; /* one run, of groups that follow each other closely */
+    for (;; ++at) {
+        const KzGroup *const g = at < to ? &s->groups[at] : NULL;
+        if (g && !g->count) continue;
+        if (g && end && g->first >= end && g->first - end <= 32u) { end = g->first + g->count; continue; }
+        if (end) {
+            from &= ~3u; /* both begin at a multiple of 8 bytes */
+            kz_fetch((uint8_t *)(s->index + from), (const uint8_t *)(S.scratch + from), (end - from) * 2u);
+        }
+        if (!g) return;
+        from = g->first; end = from + g->count;
+    }
+}
 static int culling(SceSize bytes, void *data) {
     (void)bytes; (void)data;
     for (;;) {
@@ -215,6 +231,7 @@ static int culling(SceSize bytes, void *data) {
             if (to - at >= BATCH || (to > at && (have & KZ_ALL_DONE))) { /* each time costs its view anew, and each wait a turn of the core */
                 const uint32_t a = now();
                 kz_cull_part_of(&out, at, to, S.m.ram, S.m.ram_bytes, KZ_RAM_BASE, S.boxes, &c);
+                hand_over(s, at, to);
                 busy += now() - a;
                 at = to;
             } else if (have & KZ_ALL_DONE) break;
@@ -314,7 +331,7 @@ static int grouping(SceSize bytes, void *data) {
         __atomic_store_n(&S.done, S.done | KZ_ALL_DONE, __ATOMIC_RELEASE); /* also when it gave up */
         sceKernelWaitSema(S.looked, 1, NULL);
         s->out.done = NULL;
-        memcpy(s->index, S.scratch, s->stats.indices * 2u); memcpy(s->corner, S.corners, s->stats.corner_bytes);
+        memcpy(s->corner, S.corners, s->stats.corner_bytes);
         s->out.index = s->index; s->out.corner = s->corner;
         s->number = f->number; s->at = f->at;
         uint32_t drawn = 0;

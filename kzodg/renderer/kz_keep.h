@@ -29,6 +29,7 @@ typedef struct {
     int waited;                     /* the list has stalled since, or another began: the game may have written there */
     const uint8_t *vram; int (*vram_ready)(uint32_t address); /* video memory as it was, and whether a KiB of it is there (asks for it if not) */
     uint32_t copied, full, lost, sources; /* since the frame began: bytes, runs without room, reads of nothing, runs drawn from a copy's source */
+    uint32_t plain_free;            /* up to where a run after `plain_end` needs no other question */
     uint32_t plain_end, unlooked;   /* where the last run that stays in its place ended, and how much went by since one was looked at */
     uint8_t index[16384 + 8] __attribute__((aligned(8)));
 } KzKeep;
@@ -127,7 +128,7 @@ static inline void kz_keep_transfer(KzKeep *k, const uint32_t *r, uint32_t word,
     const int whole = rows == 1u || (from_pitch == row && to_pitch == row);
     const uint32_t size = whole ? row * rows : to_pitch * (rows - 1u) + row, end = to + size;
     KzMoved n = { to, end, 0, 0 };
-    k->end = 0; /* what was copied for a draw may be something else now */
+    k->end = k->plain_end = 0; /* what was copied for a draw may be something else now */
     if (whole) {
         uint32_t len = size;
         const KzMoved *m;
@@ -145,7 +146,7 @@ static inline void kz_keep_transfer(KzKeep *k, const uint32_t *r, uint32_t word,
 static inline void kz_keep_jump(KzKeep *k, uint32_t from, uint32_t to) {
     if (to <= from || to - from > KZ_LIST_DATA) return;
     if (!k->data_end || from < k->data_end || from - k->data_end > KZ_LIST_DATA) k->data_start = from;
-    k->data_end = to;
+    k->data_end = to; k->plain_end = 0;
 }
 
 /* Copies `bytes` at `a` and gives their place; 0: no room, or they are nowhere. */
@@ -185,6 +186,11 @@ static inline uint32_t kz_keep_run(KzKeep *k, uint32_t a, uint32_t bytes, int wo
     uint32_t len = bytes;
     const KzMoved *m;
     if (!bytes) return a;
+    /* Nearly all: a strip right after one that stays in its place. */
+    if (k->plain_end && place - k->plain_end <= 64u && k->unlooked + bytes <= KZ_UNLOOKED && place + bytes <= k->plain_free && !worked_out && !k->waited) {
+        k->unlooked += bytes; k->plain_end = place + bytes;
+        return place;
+    }
     if (k->waited) { kz_keep_again(k, ram, ram_base); k->plain_end = 0; }
     if (k->end && place >= k->from && place + bytes <= k->end) return KZ_OWN_BASE + k->to + (place - k->from);
     const uint8_t *p = kz_keep_view(k, ram, ram_base, ram_bytes, place, &len, &m);
@@ -197,6 +203,11 @@ static inline uint32_t kz_keep_run(KzKeep *k, uint32_t a, uint32_t bytes, int wo
             const int goes_on = k->plain_end && place - k->plain_end <= 64u && k->unlooked + bytes <= KZ_UNLOOKED;
             if (goes_on || kz_keep_same(k, place, p, bytes, 3u)) {
                 k->unlooked = goes_on ? k->unlooked + bytes : 0u; k->plain_end = place + bytes;
+                uint32_t free = ram_base + ram_bytes;
+                if (place < k->high) free = place < k->low ? k->low : place;
+                if (place < k->data_end && k->data_start < free) free = k->data_start; /* behind `place` or not: then every run asks */
+                if (place < k->end && k->from < free) free = k->from;
+                k->plain_free = free;
                 return place;
             }
         }

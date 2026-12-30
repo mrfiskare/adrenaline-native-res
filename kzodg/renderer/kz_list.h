@@ -57,6 +57,13 @@ static inline const uint32_t *kz_list_words(uint32_t at, uint32_t n, const uint8
     return at < ram_base || (at & 3u) || off > ram_bytes || n * 4u > ram_bytes - off ? NULL : (const uint32_t *)(const void *)(ram + off);
 }
 
+static inline uint32_t kz_ge_size(uint32_t op) { return op == 0x2bu ? 96u : op == 0x3fu ? 16u : 12u; }
+/* Where the numbers of a matrix's data command go, and `at` which of them is next. */
+static inline uint32_t *kz_ge_place(KzGe *g, uint32_t op, uint32_t **at) {
+    const uint32_t k = op == 0x2bu ? 4u : (op - 0x3bu) >> 1;
+    *at = &g->at[k];
+    return k == 4u ? g->bone : k == 0u ? g->world : k == 1u ? g->view : k == 2u ? g->proj : g->tgen;
+}
 static inline void kz_ge_matrix(KzGe *g, uint32_t op, uint32_t word) {
     if (op == 0xc4u) { g->clut[0] = g->regs[0xb0]; g->clut[1] = g->regs[0xb1]; g->regs[op] = word; return; }
     static const uint8_t which[] = { 4, 4, 0, 0, 1, 1, 2, 2, 3, 3 }, sizes[] = { 12, 12, 16, 12, 96 }, mask[] = { 15, 15, 31, 15, 127 };
@@ -168,6 +175,7 @@ static inline KzWalk kz_walk(KzList *l, KzFlat *f, const uint8_t *ram, uint32_t 
     KzGe *const ge = f->ge ? f->ge : &nobody;
     uint32_t near[KZ_LOOK + 2] __attribute__((aligned(8)));
     uint32_t *out = f->out, n = f->words;
+    const uint32_t said = f->ge == NULL; /* every word, where no state was given before the list */
     if (l->paused) return KZ_PAUSED;
     if (f->keep) f->keep->waited = 1;
 #define KZ_WALK_END(why) do { f->words = n; return (why); } while (0)
@@ -194,9 +202,30 @@ static inline KzWalk kz_walk(KzList *l, KzFlat *f, const uint8_t *ram, uint32_t 
         }
         uint32_t next = l->pc + count * 4u;
         for (uint32_t i = 0; i < count; ++i) {
-            const uint32_t word = w[i], op = word >> 24, val = word & 0xffffffu, pc = l->pc + i * 4u;
-            if (kinds[op] == KEEP) { ge->regs[op] = out[n++] = word; continue; }
-            if (kinds[op] == MATRIX) { out[n++] = word; kz_ge_matrix(ge, op, word); continue; }
+            uint32_t word = w[i], op = word >> 24;
+            if (kinds[op] == KEEP) { /* what a register holds already needn't be said again: half of some games' lists */
+                do {
+                    const uint32_t held = ge->regs[op];
+                    ge->regs[op] = out[n] = word;
+                    n += (uint32_t)(held != word) | said;
+                    if (++i == count) goto looked;
+                    word = w[i]; op = word >> 24;
+                } while (kinds[op] == KEEP);
+            }
+            if (kinds[op] == MATRIX) {
+                out[n++] = word;
+                if ((op & 1u) && op != 0xc4u) { /* a matrix comes in a row */
+                    uint32_t *at, *const to = kz_ge_place(ge, op, &at), size = kz_ge_size(op), k = *at;
+                    for (;;) {
+                        if (k < size) to[k++] = word & 0xffffffu;
+                        if (i + 1u == count || w[i + 1u] >> 24 != op) break;
+                        out[n++] = word = w[++i];
+                    }
+                    *at = k;
+                } else kz_ge_matrix(ge, op, word);
+                continue;
+            }
+            const uint32_t val = word & 0xffffffu, pc = l->pc + i * 4u;
             if (kinds[op] == DRAW) {
                 if (f->keep) n = kz_flat_draw(f, out, n, word, ge->regs, ram, ram_base, ram_bytes);
                 else ge->regs[op] = out[n++] = word;
@@ -268,6 +297,7 @@ static inline KzWalk kz_walk(KzList *l, KzFlat *f, const uint8_t *ram, uint32_t 
             }
             count = i + 1u; /* went somewhere else */
         }
+    looked:
         done += count;
         l->pc = next;
     }

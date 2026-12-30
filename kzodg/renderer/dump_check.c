@@ -30,11 +30,11 @@ static void recording(const char *path) {
     FILE *f = fopen(path, "wb");
     if (!f) { printf("can't write %s\n", path); return; }
     const uint32_t memory = h[1] > 0x480000u ? h[1] : 0x480000u;
-    const uint32_t head[8] = { 0x314d5a4bu, memory, 272u, h[2], 0, 0, h[3], h[3] };
+    const uint32_t head[8] = { 0x314d5a4bu, memory, 272u, h[2] + 2u, 0, 0, h[3], h[3] };
     uint8_t *m = calloc(1, memory);
     uint32_t *const l = (uint32_t *)(void *)m;
     uint32_t own = 0;
-    memcpy(m, ram, h[1]); memcpy(m, list, h[2] * 4u); memcpy(m + 0x400000u, kept, h[8]);
+    memcpy(m, ram, h[1]); memcpy(m, list, h[2] * 4u); l[h[2]] = 0x0f000000u; l[h[2] + 1u] = 0x0c000000u; memcpy(m + 0x400000u, kept, h[8]);
     for (uint32_t i = 0; i < h[2]; ++i) {
         const uint32_t op = l[i] >> 24;
         if (op == 0x10u) { own = (l[i] >> 16 & 15u) == 12u; if (own) l[i] = 0x10080000u; }
@@ -80,6 +80,31 @@ int main(int n, char **a) {
     }
     printf("groups that differ: %u\n", differ);
 
+    /* How the picture is put together: each run of draws into one place, and what it reads. */
+    for (uint32_t i = 0; i < plan.passes; ++i) {
+        const KzPass *p = &plan.pass[i];
+        printf("PASS %u words %u..%u into %06x width %u format %u reach %ux%u deep %u main %u wanted %u canvas %u x %u keeps %u early %u:", i, p->begin, p->end, p->target, p->stride, p->psm, p->w, p->h, p->deep, p->main, p->wanted, p->canvas, p->x, p->keeps, p->early);
+        for (uint32_t k = 0; k < p->reads; ++k) printf(" %06x format %u width %u across %u from %u,", p->read[k].address, p->read[k].format, p->read[k].width, p->read[k].across, p->read[k].from);
+        printf("\n");
+    }
+    for (uint32_t i = 0, shown = 0, last = ~0u; i < s.groups; ++i) { /* every draw with a picture in video memory as its texture, and the first two after it */
+        const uint32_t *r = my_pool + mine[i].state;
+        const int reads = (r[0x1e] & 1u) && !(r[0xd3] & 1u) && (r[0xa8] & 0x0f0000u) == 0x040000u;
+        if (reads) last = i;
+        if (last == ~0u || i - last > 2u || shown++ > 60u) continue;
+        printf("STATE group %u at %u kind %u vtype %06x count %u of %u aux %u:", i, mine[i].at, mine[i].kind, mine[i].vtype, mine[i].count, given[i], mine[i].aux);
+        static const uint8_t names[] = { 0x1e, 0xa0, 0xa8, 0xb8, 0xc0, 0xc2, 0xc3, 0xc6, 0xc7, 0xc9, 0xca, 0x55, 0x58, 0x21, 0xdf, 0xe0, 0xe1, 0x22, 0xdb, 0x23, 0xde, 0xe7, 0x24, 0xdc, 0xdd, 0x1f, 0x9c, 0x9d, 0xd2, 0xd4, 0xd5, 0xd3, 0xe8, 0xe9 };
+        for (uint32_t k = 0; k < sizeof names; ++k) printf(" %02x=%06x", names[k], r[names[k]]);
+        printf("\n");
+        if (mine[i].kind == KZ_TRIANGLES) continue;
+        KzFormat f1; kz_format(mine[i].vtype, &f1);
+        for (uint32_t k = 0; k < 6u && k < given[i]; ++k) {
+            const uint8_t *q = my_corner + mine[i].base + my_index[mine[i].first + k] * mine[i].step;
+            printf("   ");
+            for (uint32_t b = 0; b < mine[i].size; ++b) printf("%02x", q[b]);
+            printf("\n");
+        }
+    }
     /* The list around the first draws of each vertex type: the commands, without the matrices' numbers. */
     {
         uint32_t vt = ~0u, seen[64], kinds = 0;
