@@ -469,9 +469,11 @@ static inline void kz_vertex(const uint32_t *r, const uint32_t *m, const KzPixel
         }
         /* The PSP compares 16 bit depths: a surface drawn once more, through another
          * matrix, is the same there. Ours would differ by its last bits, so what comes
-         * later is ahead by up to half of one of the PSP's steps. */
+         * later is ahead by up to half of one of the PSP's steps. In sixteenths: less than
+         * a depth buffer's bits would only be rounding, and set neighbours apart that are
+         * exactly the same without it. */
         const uint32_t func = kz_depth_func(r, p, vt);
-        const float lead = func != 5u && func != 7u ? 0.0f : (func == 5u ? -v->late : v->late) / 131070.0f;
+        const float lead = func != 5u && func != 7u ? 0.0f : (func == 5u ? -1.0f : 1.0f) * floorf(v->late * 16.0f) / (16.0f * 131070.0f);
         for (unsigned c = 0; c < 4u; ++c) screen[2][c] += lead / range[1] * proj[3][c];
         kz_rows3(world, m); kz_rows3(view, m + 12);
         kz_rows(vw, (const float (*)[4])view, 3u, (const float (*)[4])world);
