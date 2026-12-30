@@ -193,7 +193,7 @@ static inline void kz_box(const float low[3], const float high[3], KzBox *b) {
     b->middle[3] = 1.0f; b->half[3] = 0.0f;
 }
 /* Vertices are read three numbers at once, and may be read past their end: this much. */
-enum { KZ_VERTEX_ROOM = 112 };
+enum { KZ_VERTEX_ROOM = 112, KZ_MESH_WINDOW = 16 * 1024 };
 static inline void kz_index_range(const uint16_t *index, uint32_t count, uint32_t *lowest, uint32_t *highest) {
     uint32_t low = 65535u, high = 0u, k = 0;
 #ifdef __ARM_NEON
@@ -264,20 +264,20 @@ static inline int kz_mesh_read(KzMeshes *all, KzMesh *m, const KzGroup *g, const
     /* At most: no vertex shared. */
     const uint32_t most = (count / (KZ_PART * 3u) + 1u) * head + count * stride;
     float low[3] = { 1e30f, 1e30f, 1e30f }, high[3] = { -1e30f, -1e30f, -1e30f };
-    int good = count && most <= KZ_MESH_WORDS;
+    int good = count && most + KZ_MESH_WINDOW / 4u <= KZ_MESH_WORDS;
     KZ_PHASE(KZ_AT_CULL, g->base < KZ_OWN_BASE ? 3 : 6);
     m->usable = 0; m->round = KZ_NO_PLACE;
     if (!good) return 0;
-    /* All its vertices at once, in bursts, where they lie close together: to the end of the parts'
-     * memory, for as long as this takes. */
+    /* Its vertices in bursts, a window of them at a time, to the end of the parts' memory for as long
+     * as this takes. Of those that lie far apart only a part's own, or one by one. */
     uint32_t lowest, highest;
     kz_index_range(index, count, &lowest, &highest);
-    const uint32_t skipped = lowest * step, span = (highest - lowest) * step + g->size;
-    const uint32_t near = span <= 65536u && span <= 2u * count * step && skipped + span <= room && most + span / 4u + 8u <= KZ_MESH_WORDS ? span / 4u + 8u : 0u;
-    if (all->used + most + near > KZ_MESH_WORDS) { ++all->round; all->used = 0; }
-    if (near) base = kz_near_copy((uint8_t *)(((uintptr_t)(all->words + KZ_MESH_WORDS - near) + 7u) & ~(uintptr_t)7u), near * 4u - 8u, base + skipped, span) - skipped;
+    const uint32_t end = highest * step + g->size < room ? highest * step + g->size : room, spare = KZ_MESH_WINDOW / 4u;
+    if (all->used + most + spare > KZ_MESH_WORDS) { ++all->round; all->used = 0; }
+    uint8_t *const window = (uint8_t *)(((uintptr_t)(all->words + KZ_MESH_WORDS - spare) + 7u) & ~(uintptr_t)7u);
+    const uint8_t *seen = NULL; /* where `base` would be, in the window */
+    uint32_t seen_from = 0, seen_to = 0, fetched = 0;
     uint32_t at_word = all->used;
-    const uint32_t safe = near ? skipped + span : 0u; /* up to here `base` may be read past a vertex's end */
     KzWatch watch = kz_watch();
     for (uint32_t k = 0; good && k < count; k += KZ_PART * 3u) {
         KzPart *const part = (KzPart *)(void *)(all->words + at_word);
@@ -285,14 +285,23 @@ static inline int kz_mesh_read(KzMeshes *all, KzMesh *m, const KzGroup *g, const
         float *to = (float *)(void *)(part + 1), a[4], b[4];
         KzFour least = kz4_all(1e30f), most_of = kz4_all(-1e30f);
         uint16_t mine[KZ_PART * 3];
-        uint32_t n = 0;
+        uint32_t n = 0, first, last;
+        kz_index_range(index + k, corners, &first, &last);
+        const uint32_t from = first * step, to_byte = last * step + g->size < room ? last * step + g->size : room;
+        if ((from < seen_from || to_byte > seen_to) && from < to_byte && to_byte - from <= KZ_MESH_WINDOW - 16u && to_byte - from <= 4u * corners * step + g->size) {
+            const uint32_t ahead = end - from < KZ_MESH_WINDOW - 16u ? end - from : KZ_MESH_WINDOW - 16u;
+            const uint32_t bytes = from >= seen_from && fetched + ahead <= 2u * count * step ? ahead : to_byte - from;
+            seen = kz_near_copy(window, KZ_MESH_WINDOW - 8u, base + from, bytes) - from;
+            seen_from = from; seen_to = from + bytes; fetched += bytes;
+        }
+        const int near = seen && from >= seen_from && to_byte <= seen_to;
         for (uint32_t j = 0; j < corners; ++j) {
             const uint32_t id = index[k + j], at = id * step;
             if (all->name[id]) { part->corner[j] = (uint8_t)(all->name[id] - 1u); continue; }
             if (at + g->size > room) { good = 0; break; }
             uint8_t raw[KZ_VERTEX_ROOM] __attribute__((aligned(8)));
-            const uint8_t *p = base + at;
-            if (at + KZ_VERTEX_ROOM > safe) { /* only what is needed of it */
+            const uint8_t *p = (near ? seen : base) + at;
+            if (!near || at + KZ_VERTEX_ROOM > seen_to) { /* only what is needed of it */
                 memcpy(raw + v->f.position, p + v->f.position, 3u * unit);
                 if (v->bones) memcpy(raw + v->f.weight, p + v->f.weight, v->bones * v->f.unit[0]);
                 p = raw;
