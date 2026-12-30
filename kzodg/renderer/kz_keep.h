@@ -147,6 +147,7 @@ static inline void kz_keep_again(KzKeep *k, const uint8_t *ram, uint32_t ram_bas
 /* The frame is whole: does what was left in its place still stand there? */
 static inline void kz_keep_over(KzKeep *k, const uint8_t *ram, uint32_t ram_base) {
     for (uint32_t i = 0; i < k->checks; ++i) {
+        if (k->checked[i].a < ram_base) continue;
         if (kz_keep_sample(ram + (k->checked[i].a - ram_base), k->checked[i].bytes, 3u) == k->checked[i].sample) continue;
         k->restless[k->checked[i].at] = KZ_RESTLESS; ++k->rewritten;
     }

@@ -1,6 +1,7 @@
 /* SPDX-License-Identifier: GPL-3.0-or-later */
 /* PC tests of the renderer's parts that need no GPU. With recordings (GEPF) as
  * arguments: what their main pictures need, and that it all can be made. */
+#define KZ_PHASES /* as the plugin is built: with what it counts */
 #include "kz_state.h"
 #include "kz_cull.h"
 #include "kz_texfast.h"
@@ -15,6 +16,7 @@ static uint32_t pool[1u << 22];
 static uint8_t corner[1u << 20];
 static KzWork work;
 static KzTransfer transfers[4096];
+volatile uint8_t kz_phase_now[KZ_THREADS];
 static KzClears clears;
 static const KzOut out = { transfers, 4096, groups, 16384, indices, 1u << 20, pool, 1u << 22, corner, sizeof corner, NULL, NULL, 0, NULL, &clears };
 
