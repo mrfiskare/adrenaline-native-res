@@ -584,8 +584,26 @@ static inline void kz_group(const uint32_t *list, uint32_t words, const uint8_t 
 #undef KZ_FROM
             corner += made * size;
         } else if (it == 0u && type == 4u) { /* nearly all there is: no multiplication for each corner */
-            uint32_t a = start, b = start + times, c = b + times;
-            for (uint32_t k = 0; k < tris; ++k, to += 3) {
+#ifdef __ARM_NEON
+            /* Four triangles preserve the alternating winding and fit a single
+             * interleaving store. The scalar tail starts on an even triangle. */
+            uint32_t pairs = tris & ~3u;
+            if (pairs) {
+                static const uint16_t order[3][4] = { {0, 1, 2, 3}, {1, 3, 3, 5}, {2, 2, 4, 4} };
+                const uint16x4_t base = vdup_n_u16((uint16_t)start), delta = vdup_n_u16((uint16_t)(4u * times));
+                uint16x4x3_t row;
+                for (uint32_t j = 0; j < 3u; ++j) row.val[j] = vadd_u16(base, vmul_n_u16(vld1_u16(order[j]), (uint16_t)times));
+                for (uint32_t k = 0; k < pairs; k += 4u, to += 12u) {
+                    vst3_u16(to, row);
+                    for (uint32_t j = 0; j < 3u; ++j) row.val[j] = vadd_u16(row.val[j], delta);
+                }
+            }
+            /* Do not change `start`: it contributes to the mesh key below. */
+#else
+            const uint32_t pairs = 0;
+#endif
+            uint32_t a = start + pairs * times, b = a + times, c = b + times;
+            for (uint32_t k = pairs; k < tris; ++k, to += 3) {
                 to[0] = (uint16_t)a;
                 to[1] = (uint16_t)(k & 1u ? c : b);
                 to[2] = (uint16_t)(k & 1u ? b : c);

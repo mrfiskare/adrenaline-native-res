@@ -92,6 +92,17 @@ static inline void kz_plan_place(KzPlan *p, const KzUploads *u) {
 }
 
 static inline void kz_plan(KzPlan *p, KzUploads *u, const uint32_t *list, uint32_t words, uint32_t target) {
+    /* Only these commands affect this scan. The separate grouping interpreter
+     * still receives every word, and i is still the original word offset. */
+    enum { TRACK = 1, TARGET = 2, TEXTURE = 4, DRAW = 8, UPLOAD = 16 };
+    static const uint8_t uses[256] = {
+        [4] = DRAW, [5] = DRAW, [6] = DRAW, [0xea] = UPLOAD,
+        [0x9c] = TARGET, [0x9d] = TARGET, [0xd2] = TARGET,
+        [0x1e] = TEXTURE, [0xd3] = TEXTURE, [0xa0] = TEXTURE,
+        [0xa8] = TEXTURE, [0xc3] = TEXTURE, [0xb8] = TEXTURE,
+        [0xb4] = TRACK, [0xb5] = TRACK, [0xee] = TRACK, [0xec] = TRACK,
+        [0xd5] = TRACK, [0x24] = TRACK, [0x23] = TRACK, [0xde] = TRACK, [0xc2] = TRACK,
+    };
     uint32_t r[256];
     memset(r, 0, sizeof r);
     memset(p, 0, sizeof *p); u->uploads = 0;
@@ -100,8 +111,10 @@ static inline void kz_plan(KzPlan *p, KzUploads *u, const uint32_t *list, uint32
     int new_target = 1, new_texture = 1;
     for (uint32_t i = 0; i < words; ++i) {
         const uint32_t op = list[i] >> 24, val = list[i] & 0xffffffu;
-        if (op < 4u || op > 6u) {
-            if (op == 0xeau) {
+        const uint32_t use = uses[op];
+        if (!use) continue;
+        if (use != DRAW) {
+            if (use == UPLOAD) {
                 const uint32_t bytes = val & 1u ? 4u : 2u, pitch = (r[0xb5] & 0x7ffu) * bytes, row = ((r[0xee] & 1023u) + 1u) * bytes, rows = (r[0xee] >> 10 & 1023u) + 1u;
                 if ((r[0xb5] & 0x0f0000u) != 0x040000u) continue;
                 if (u->uploads == KZ_UPLOADS) { p->passes = 0; return; }
@@ -111,8 +124,8 @@ static inline void kz_plan(KzPlan *p, KzUploads *u, const uint32_t *list, uint32
             }
             if (r[op] == val) continue;
             r[op] = val;
-            if (op == 0x9cu || op == 0x9du || op == 0xd2u) new_target = 1;
-            if (op == 0x1eu || op == 0xd3u || op == 0xa0u || op == 0xa8u || op == 0xc3u || op == 0xb8u) new_texture = 1;
+            new_target |= use == TARGET;
+            new_texture |= use == TEXTURE;
             continue;
         }
         if (new_target) {
