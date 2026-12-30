@@ -16,7 +16,7 @@ python3 "$PROBE/gen_shaders.py" "$DIR/../../vita/shaders" "$GXM/shaders" "$PROBE
 sed 's/__real_//g' "$PROBE/probe_pipe.c" > "$OUT/hunt.c"
 export VITASDK="${VITASDK:-/usr/local/vitasdk}"
 export PATH="$VITASDK/bin:$PATH"
-if [ "${FOR_VITA3K:-0}" = 1 ]; then NAME=kzodg_m1_vita3k; DEFS="-DFOR_VITA3K_BUILD=1 -DPROBE_HEAP_BYTES=0x3800000"; else NAME=kzodg_m1; DEFS=; [ "${LIVE_TEST:-0}" = 1 ] && DEFS="-DPROBE_HEAP_BYTES=0x3800000"; fi
+if [ "${FOR_VITA3K:-0}" = 1 ]; then NAME=kzodg_m1_vita3k; DEFS="-DFOR_VITA3K_BUILD=1 -DPROBE_HEAP_BYTES=0x4800000"; else NAME=kzodg_m1; DEFS=; [ "${LIVE_TEST:-0}" = 1 ] && DEFS="-DPROBE_HEAP_BYTES=0x4800000"; fi
 MAIN="$DIR/main.c"
 if [ "${LIVE_TEST:-0}" = 1 ]; then MAIN="$DIR/live_test.c $DIR/kz_live.c"; NAME="${NAME}_live"; DEFS="$DEFS -DKZ_LIVE_LIBC"; fi
 # Codex's texture converter, with the flags its instruction counts were made with. It is ARM
