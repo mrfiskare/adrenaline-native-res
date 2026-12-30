@@ -30,6 +30,7 @@ typedef struct {
     uint32_t passes, texels;            /* pictures drawn beside the last one, bytes of textures kept */
     uint32_t alive;                     /* 100 * the drawing's place + the group */
     int32_t group_thread, cull_thread;  /* for their CPU time */
+    uint32_t us_plan, scanned, looked, known, near; /* of the last one: planning, and kz_cull.h: meshes read anew, triangles looked at, groups their box was enough for */
 } KzLiveNumbers;
 
 void kz_live_bytes(uint32_t *surfaces, uint32_t *slots, uint32_t *cached);

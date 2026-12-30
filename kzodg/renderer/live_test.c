@@ -151,9 +151,9 @@ static int live(const char *tag, uint32_t picture) {
         }
         KzLiveNumbers n;
         kz_live_numbers(&n);
-        probe_log("LIVE_FRAME tag=%s frame=%u rc=%d number=%u bad_lists=%u dropped=%u overflowed=%u words=%u groups=%u draws=%u skipped=%u missing=%04x indices=%u pool=%u corners=%u uniforms=%u kept=%u sources=%u lost=%u full=%u gathered=%u us_walk=%u passes=%u texels=%u mains=%u deep=%u us_gpu=%u\n", tag, (unsigned)f, rc, (unsigned)number,
+        probe_log("LIVE_FRAME tag=%s frame=%u rc=%d number=%u bad_lists=%u dropped=%u overflowed=%u words=%u groups=%u draws=%u skipped=%u missing=%04x indices=%u pool=%u corners=%u uniforms=%u kept=%u sources=%u lost=%u full=%u gathered=%u us_walk=%u passes=%u texels=%u mains=%u deep=%u us_gpu=%u us_plan=%u us_group=%u us_cull=%u us_issue=%u scanned=%u looked=%u known=%u\n", tag, (unsigned)f, rc, (unsigned)number,
             (unsigned)n.bad_lists, (unsigned)n.dropped, (unsigned)n.overflowed, (unsigned)n.words, (unsigned)n.groups, (unsigned)n.draws, (unsigned)n.skipped, (unsigned)n.missing, (unsigned)n.indices, (unsigned)n.pool, (unsigned)n.corners, (unsigned)n.uniforms,
-            (unsigned)n.kept, (unsigned)n.sources, (unsigned)n.lost, (unsigned)n.full, (unsigned)n.gathered, (unsigned)n.us_walk, (unsigned)n.passes, (unsigned)n.texels, (unsigned)n.mains, (unsigned)n.deep, (unsigned)n.us_gpu);
+            (unsigned)n.kept, (unsigned)n.sources, (unsigned)n.lost, (unsigned)n.full, (unsigned)n.gathered, (unsigned)n.us_walk, (unsigned)n.passes, (unsigned)n.texels, (unsigned)n.mains, (unsigned)n.deep, (unsigned)n.us_gpu, (unsigned)n.us_plan, (unsigned)n.us_group, (unsigned)n.us_cull, (unsigned)n.us_issue, (unsigned)n.scanned, (unsigned)n.looked, (unsigned)n.known);
         probe_log("LIVE_SCENES tag=%s n=%u alphas=%u first=%u us\n", tag, (unsigned)n.scenes, (unsigned)n.alphas, (unsigned)n.scene_us[0]);
         if (rc != 1) return n.overflowed ? 1 : -21;
         if (probe_wait_notify(m.notify + 1, f + 1u, PATIENCE) < 0) give_up("live picture");

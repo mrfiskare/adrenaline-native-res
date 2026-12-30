@@ -8,7 +8,7 @@
 
 enum { CANVAS = KZ_CANVAS_W * KZ_CANVAS_H * 4, CANVAS_DEPTH = KZ_CANVAS_W * 288 * 4, GROUPS = 4096, POOL = 400 * 1024, GATHER = 1024 * 1024 + 4096, INDICES = 448 * 1024, CORNERS = 512 * 1024, UNIFORMS = 768 * 1024, TRANSFERS = 2048,
        LIST = 160 * 1024 /* words */, TEXELS = 10 * 1024 * 1024 - KZ_CANVASES * CANVAS - CANVAS_DEPTH - 256 * 1024 /* the plans */ - 1792 * 1024 /* larger pools and uniforms */, COLOR = KZ_PITCH * KZ_H * 4, STAGE = 1536 * 1024,
-       LISTS = 3, SLOTS = 4, KEPT = 512 * 1024, CONTEXTS = 8, QUEUE = 32, CALLED = 16, BEHIND = 2 /* pictures the GPU may still have to do */, MOST = 400000 };
+       LISTS = 3, SLOTS = 4, KEPT = 512 * 1024, CONTEXTS = 8, QUEUE = 32, CALLED = 16, BEHIND = 2 /* pictures the GPU may still have to do */, MOST = 400000, BATCH = 48 /* groups */ };
 
 typedef struct { uint32_t *words; uint8_t *kept; uint32_t count, target, number, bad, us, at; } Flat; /* `kept` goes on with the frame into its slot, whose old one comes back */
 typedef struct {
@@ -210,16 +210,16 @@ static int culling(SceSize bytes, void *data) {
         ++S.boxes->picture;
         for (;;) {
             const uint32_t have = __atomic_load_n(&S.done, __ATOMIC_ACQUIRE), to = have & ~KZ_ALL_DONE;
-            if (to > at) {
+            if (to - at >= BATCH || (to > at && (have & KZ_ALL_DONE))) { /* each time costs its view anew, and each wait a turn of the core */
                 const uint32_t a = now();
                 kz_cull_part_of(&out, at, to, S.m.ram, S.m.ram_bytes, KZ_RAM_BASE, S.boxes, &c);
                 busy += now() - a;
                 at = to;
             } else if (have & KZ_ALL_DONE) break;
-            else sceKernelDelayThread(100);
+            else sceKernelDelayThread(500);
         }
         s->cull = c;
-        S.n.us_cull = busy;
+        S.n.us_cull = busy; S.n.scanned = c.scanned; S.n.looked = c.looked; S.n.known = c.known; S.n.near = c.near;
         sceKernelSignalSema(S.looked, 1);
     }
 }
@@ -239,6 +239,7 @@ static int grouping(SceSize bytes, void *data) {
         S.done = 0; S.looking = s;
         sceKernelSignalSema(S.look, 1);
         kz_plan(&s->plan, &S.uploads, f->words, f->count, f->target);
+        S.n.us_plan = now() - a;
         kz_group(f->words, f->count, S.m.ram, S.m.ram_bytes, KZ_RAM_BASE, f->target, 1, &S.work, &s->out, &s->stats);
         __atomic_store_n(&S.done, S.done | KZ_ALL_DONE, __ATOMIC_RELEASE); /* also when it gave up */
         sceKernelWaitSema(S.looked, 1, NULL);

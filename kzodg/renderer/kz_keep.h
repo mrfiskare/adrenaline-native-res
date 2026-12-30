@@ -10,7 +10,7 @@
 
 #include "kz_group.h"
 
-enum { KZ_MOVES = 384, KZ_SEEN = 16384 /* 2048 times 8 */, KZ_LIST_DATA = 256 * 1024, KZ_WORKED_OUT = 64 * 1024 };
+enum { KZ_MOVES = 384, KZ_SEEN = 16384 /* 2048 times 8 */, KZ_LIST_DATA = 256 * 1024, KZ_WORKED_OUT = 64 * 1024, KZ_UNLOOKED = 1024 };
 
 typedef struct { uint32_t start, end, source; uint8_t steady; } KzMoved; /* source 0: not known */
 
@@ -22,13 +22,14 @@ typedef struct {
     uint32_t from, end, to;         /* the last copy: guest addresses, and its place */
     const uint8_t *vram; int (*vram_ready)(uint32_t address); /* video memory as it was, and whether a KiB of it is there (asks for it if not) */
     uint32_t copied, full, lost, sources; /* since the frame began: bytes, runs without room, reads of nothing, runs drawn from a copy's source */
+    uint32_t plain_end, unlooked;   /* where the last run that stays in its place ended, and how much went by since one was looked at */
     uint8_t index[16384 + 8] __attribute__((aligned(8)));
 } KzKeep;
 
 static inline void kz_keep_frame(KzKeep *k, uint8_t *room, uint32_t bytes) {
     k->moves = 0; k->low = ~0u; k->high = 0;
     k->room = room; k->bytes = bytes; k->used = 0;
-    k->from = k->end = k->to = 0;
+    k->from = k->end = k->to = k->plain_end = 0;
     k->copied = k->full = k->lost = k->sources = 0;
 }
 static inline uint32_t kz_keep_place(uint32_t a) { return a >= 0x04000000u && a < 0x04800000u ? 0x04000000u | (a & 0x1fffffu) : a; }
@@ -156,8 +157,18 @@ static inline uint32_t kz_keep_run(KzKeep *k, uint32_t a, uint32_t bytes, int wo
     const uint8_t *p = kz_keep_view(k, ram, ram_base, ram_bytes, place, &len, &m);
     if (p && len == bytes) {
         if (m && m->steady) { ++k->sources; return m->source + (place - m->start); }
-        if (!m && place >= ram_base && !worked_out && !(place < k->data_end && place + bytes > k->data_start) && kz_keep_same(k, place, p, bytes, 3u)) return place;
+        if (!m && place >= ram_base && !worked_out && !(place < k->data_end && place + bytes > k->data_start)) {
+            /* Models come as thousands of short strips, one behind the other in memory, some with a few words between. What a game
+             * changes it changes as a whole: of such a row one strip in KZ_UNLOOKED bytes is looked
+             * at. Each look waits for memory that isn't cached. */
+            const int goes_on = k->plain_end && place - k->plain_end <= 64u && k->unlooked + bytes <= KZ_UNLOOKED;
+            if (goes_on || kz_keep_same(k, place, p, bytes, 3u)) {
+                k->unlooked = goes_on ? k->unlooked + bytes : 0u; k->plain_end = place + bytes;
+                return place;
+            }
+        }
     }
+    k->plain_end = 0;
     const uint32_t copy = kz_keep_copy(k, place, bytes, ram, ram_base, ram_bytes);
     if (copy) return copy;
     return p && len == bytes && m ? m->source + (place - m->start) : a;
