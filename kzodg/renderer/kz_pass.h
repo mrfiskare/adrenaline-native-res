@@ -17,11 +17,14 @@ typedef struct {
     uint32_t target, stride, psm;
     KzRead read[KZ_READS]; uint32_t reads;
     uint16_t x;                 /* where its own column 0 lies in the canvas */
+    uint16_t w, h;              /* how far its draws may reach */
+    uint8_t deep;               /* some of them test depth or stencil */
     uint8_t main, wanted, canvas, keeps, early; /* keeps: the canvas holds something already; early: drawn before the main picture */
 } KzPass;
 typedef struct {
     KzPass pass[KZ_PASSES]; uint32_t passes;
     uint32_t more;              /* passes that had no canvas */
+    uint32_t wide[KZ_CANVASES], high[KZ_CANVASES]; /* what is used of each */
 } KzPlan;
 typedef struct { struct { uint32_t at, from, to; } upload[KZ_UPLOADS]; uint32_t uploads; } KzUploads; /* only while planning */
 
@@ -123,6 +126,12 @@ static inline void kz_plan(KzPlan *p, KzUploads *u, const uint32_t *list, uint32
                 new_texture = 1;
             }
         }
+        {
+            const uint32_t w = (r[0xd5] & 1023u) + 1u, h = (r[0xd5] >> 10 & 1023u) + 1u;
+            if (w > now->w) now->w = (uint16_t)w;
+            if (h > now->h) now->h = (uint16_t)h;
+            if (!(r[0xd3] & 1u) && ((r[0x24] & 1u) || ((r[0x23] & 1u) && (r[0xde] & 7u) != 1u))) now->deep = 1;
+        }
         now->end = i + 1u; /* what comes between two passes is before the second */
         if (new_texture) {
             new_texture = 0;
@@ -198,6 +207,12 @@ static inline void kz_plan(KzPlan *p, KzUploads *u, const uint32_t *list, uint32
         }
     }
     if (!any_early) kz_plan_place(p, u);
+    for (uint32_t i = 0; i < p->passes; ++i) if (p->pass[i].canvas < KZ_CANVASES) {
+        const KzPass *q = &p->pass[i];
+        uint32_t *w = &p->wide[q->canvas], *h = &p->high[q->canvas];
+        if (q->x + q->w > *w) *w = q->x + q->w < KZ_CANVAS_W ? (uint32_t)q->x + q->w : KZ_CANVAS_W;
+        if (q->h > *h) *h = q->h < KZ_CANVAS_H ? q->h : KZ_CANVAS_H;
+    }
     for (uint32_t i = 0; i < p->passes; ++i) for (uint32_t k = 0; k < p->pass[i].reads; ++k) {
         KzRead *d = &p->pass[i].read[k];
         if (d->from < KZ_PASSES && p->pass[d->from].canvas == KZ_CANVASES) d->from = KZ_FROM_NONE;

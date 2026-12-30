@@ -746,6 +746,13 @@ static int asks_deep(const KzOut *out, uint32_t i) {
     const uint32_t *r = out->pool + out->groups[i].state;
     return (out->groups[i].asks & KZ_ASKS_ALPHA) || (!(r[0xd3] & 1u) && ((r[0x24] & 1u) || ((r[0x23] & 1u) && (r[0xde] & 7u) != 1u)));
 }
+/* Ends one that isn't the last. */
+static int end_scene(const KzTarget *to, KzCounts *c, uint32_t scene) {
+    SceGxmNotification n = { to->scene_note, to->scene_note ? ++*to->scene_value : 0u };
+    if (c->scenes < KZ_SCENES) c->scene_is[c->scenes] = (uint8_t)scene;
+    ++c->scenes;
+    return sceGxmEndScene(to->ctx, NULL, to->scene_note ? &n : NULL);
+}
 int kz_render_scene(const KzTarget *to, const KzMemory *mem, const KzOut *out, const KzStats *stats, KzCounts *c) {
     static const SceGxmDepthFunc depth[8] = {
         SCE_GXM_DEPTH_FUNC_NEVER, SCE_GXM_DEPTH_FUNC_ALWAYS, SCE_GXM_DEPTH_FUNC_EQUAL, SCE_GXM_DEPTH_FUNC_NOT_EQUAL,
@@ -908,12 +915,16 @@ int kz_render_scene(const KzTarget *to, const KzMemory *mem, const KzOut *out, c
             }
             const uint32_t full = main_psm == 3u ? 255u : main_psm == 2u ? 15u : main_psm;
             if (alpha_there && full && (rc = store_alpha(to, &held, full, &used)) != 0) goto end;
+            if (alpha_there && full) for (uint32_t k = 0; k <= full; ++k) c->alphas += held.can[k];
             if (!full) alpha_there = 0;
         }
         const KzPass *const canvas = side ? &plan->pass[g->aux - 1u] : NULL;
         if (wanted != scene) {
-            if (scene != ~0u) {
-                if ((rc = sceGxmEndScene(ctx, NULL, NULL)) != 0) return rc;
+            /* Beside each other in one canvas, without depth: one scene. */
+            const KzPass *const before = scene && scene != ~0u ? &plan->pass[scene - 1u] : NULL;
+            const int joined = side && before && canvas->keeps && before->canvas == canvas->canvas && !before->deep && !canvas->deep;
+            if (scene != ~0u && !joined) {
+                if ((rc = end_scene(to, c, scene)) != 0) return rc;
 #ifdef FOR_VITA3K_BUILD
                 sceGxmFinish(ctx);
 #endif
@@ -921,7 +932,8 @@ int kz_render_scene(const KzTarget *to, const KzMemory *mem, const KzOut *out, c
             scene = wanted;
             place[0] = side ? KZ_CANVAS_W / 2.0f : KZ_W / 2.0f; place[1] = side ? KZ_CANVAS_H / 2.0f : KZ_H / 2.0f;
             used = (used + 15u) & ~15u;
-            if (side) {
+            if (joined) ++c->passes;
+            else if (side) {
                 float d = 0.0f;
                 for (uint32_t k = i; k < stats->groups && out->groups[k].aux == g->aux; ++k) {
                     const uint32_t *q = out->pool + out->groups[k].state;
@@ -930,8 +942,11 @@ int kz_render_scene(const KzTarget *to, const KzMemory *mem, const KzOut *out, c
                     break;
                 }
                 canvas_depth = to->canvases->depth;
+                const uint32_t valid_w = (plan->wide[canvas->canvas] + 31u) & ~31u, valid_h = (plan->high[canvas->canvas] + 31u) & ~31u; /* whole tiles */
+                const SceGxmValidRegion valid = { (valid_w < KZ_CANVAS_W ? valid_w : KZ_CANVAS_W) - 1u, (valid_h < KZ_CANVAS_H ? valid_h : KZ_CANVAS_H) - 1u };
                 sceGxmDepthStencilSurfaceSetBackgroundDepth(&canvas_depth, 0.5f * d + (turned ? 0.5f : 0.0f));
-                if ((rc = sceGxmBeginScene(ctx, 0, to->canvases->rt, NULL, NULL, NULL, &to->canvases->surface[canvas->canvas], &canvas_depth)) != 0) return rc;
+                if (sceGxmBeginScene(ctx, 0, to->canvases->rt, &valid, NULL, NULL, &to->canvases->surface[canvas->canvas], &canvas_depth) != 0
+                    && (rc = sceGxmBeginScene(ctx, 0, to->canvases->rt, NULL, NULL, NULL, &to->canvases->surface[canvas->canvas], &canvas_depth)) != 0) return rc;
                 sceGxmSetViewport(ctx, place[0], place[0], place[1], -place[1], 0.5f, 0.5f);
                 if (!canvas->keeps && (rc = fill(to, 0, 0, -1, NULL, &used)) != 0) goto end;
                 memset(&other_held, 0, sizeof other_held); other_held.can[0] = 1;
@@ -962,7 +977,7 @@ int kz_render_scene(const KzTarget *to, const KzMemory *mem, const KzOut *out, c
         if (side && (own > 1u || (own && !alpha_there && asks_stored(r)))) { ++c->skipped; continue; }
         if (cuts && !side && !again && new_scene(r, own, &dirty, made)) {
             ++made;
-            if ((rc = sceGxmEndScene(ctx, NULL, NULL)) != 0) return rc;
+            if ((rc = end_scene(to, c, scene)) != 0) return rc;
 #ifdef FOR_VITA3K_BUILD /* it reads textures from memory while the GPU still draws them */
             sceGxmFinish(ctx);
 #endif
@@ -1219,12 +1234,14 @@ int kz_render_scene(const KzTarget *to, const KzMemory *mem, const KzOut *out, c
     }
 end:;
     if (!begun && !rc) { /* nothing of the main picture could be drawn */
-        if (scene != ~0u && (rc = sceGxmEndScene(ctx, NULL, NULL)) != 0) return rc;
+        if (scene != ~0u && (rc = end_scene(to, c, scene)) != 0) return rc;
         if ((rc = sceGxmBeginScene(ctx, 0, to->rt, NULL, NULL, NULL, surface[target], &deep)) != 0) return rc;
         sceGxmSetViewport(ctx, KZ_W / 2.0f, KZ_W / 2.0f, KZ_H / 2.0f, -(KZ_H / 2.0f), 0.5f, 0.5f);
         rc = fill(to, to->fill_color, 255u, -1, NULL, &used);
     }
     kz_render_at[1] = 4;
+    if (c->scenes < KZ_SCENES) c->scene_is[c->scenes] = 0;
+    ++c->scenes;
     const int ended = sceGxmEndScene(ctx, to->vertex_note, to->fragment_note);
     c->uniform_bytes = used;
     kz_render_at[1] = 0;

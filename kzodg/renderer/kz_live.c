@@ -39,7 +39,7 @@ static struct {
     uint32_t slot_box;            /* group -> draw */
     uint32_t vram_used[64];
     SceUID given, look, looked, gave;
-    volatile uint32_t gave_at, gave_picture;
+    volatile uint32_t gave_at, gave_picture, peek, peek_from, peek_last; uint32_t scene_value; KzCounts peek_counts;
     /* "draw" */
     uint32_t spare[2];            /* slots drawn last, the older one first */
     SceGxmRenderTarget *rt; SceGxmColorSurface surface[3]; SceGxmDepthStencilSurface ds; KzCanvases canvases;
@@ -267,6 +267,23 @@ static int timing(SceSize bytes, void *data) {
     uint32_t last = now();
     for (;;) {
         if (sceKernelWaitSema(S.gave, 1, NULL) < 0) return 0;
+        if (S.peek) { /* one picture closely, from its beginning */
+            const uint32_t picture = S.gave_picture;
+            uint32_t before = S.peek_from, at = S.gave_at, k = 0, us[24];
+            if ((int32_t)(last - at) > 0) at = last;
+            for (int done = 0; !done; ) {
+                done = !gpu_behind(picture);
+                const uint32_t have = S.m.notify[2], t = now();
+                for (; before != have && k < 24u; ++before) { us[k++] = t - at; at = t; }
+                if (done && k < 24u) us[k++] = t - at;
+                if (!done) sceKernelDelayThread(100);
+            }
+            sceKernelWaitSema(S.gave, 1, NULL); /* now it is all given, and counted */
+            memcpy(S.n.scene_us, us, k * 4u);
+            S.n.scenes = k; S.n.alphas = S.peek_counts.alphas; memcpy(S.n.scene_is, S.peek_counts.scene_is, 24);
+            last = now(); S.peek_last = last; S.peek = 0;
+            continue;
+        }
         const uint32_t given = S.gave_at, picture = S.gave_picture;
         while (gpu_behind(picture)) sceKernelDelayThread(500);
         const uint32_t done = now();
@@ -309,7 +326,7 @@ int kz_live_open(const KzLiveMemory *m) {
     S.given = sceKernelCreateSema("kz-given", 0, 0, 4, NULL);
     S.look = sceKernelCreateSema("kz-look", 0, 0, 1, NULL);
     S.looked = sceKernelCreateSema("kz-looked", 0, 0, 1, NULL);
-    S.gave = sceKernelCreateSema("kz-gave", 0, 0, 1, NULL);
+    S.gave = sceKernelCreateSema("kz-gave", 0, 0, 2, NULL);
     if (S.gave < 0 || S.given < 0 || S.look < 0 || S.looked < 0) return -1;
     /* Just below Adrenaline's display thread (0xa0), which would wait for them otherwise; on whichever
      * of the three cores is free, as the game's own threads take turns on all of them. */
@@ -337,7 +354,7 @@ int kz_live_draw_open(SceGxmShaderPatcher *patcher) {
     rt.width = KZ_W; rt.height = KZ_H; rt.scenesPerFrame = 8; rt.driverMemBlock = -1; rt.multisampleMode = SCE_GXM_MULTISAMPLE_NONE;
     if ((rc = sceGxmCreateRenderTarget(&rt, &S.rt)) != 0) return rc;
     if ((rc = kz_canvases_open(&S.canvases, S.canvas, S.canvas + KZ_CANVASES * CANVAS)) != 0) return rc;
-    S.m.notify[0] = S.m.notify[1] = 0;
+    S.m.notify[0] = S.m.notify[1] = S.m.notify[2] = 0;
     if ((rc = kz_render_open(patcher, S.texels, TEXELS)) != 0) return rc;
     S.opened = 1;
     return 0;
@@ -357,10 +374,12 @@ int kz_live_draw(SceGxmContext *ctx, const void **pixels, uint32_t *number) {
     ++S.pictures;
     const SceGxmNotification v = { &S.m.notify[0], S.pictures }, f = { &S.m.notify[1], S.pictures };
     const uint32_t to = S.shown ^ 1u;
-    const KzTarget t = { ctx, S.rt, &S.surface[to], &S.surface[2], (const uint32_t *)(const void *)S.color[to], (const uint32_t *)(const void *)S.color[2], &S.ds, s->uniforms, UNIFORMS, 1, 0, s->fill, 0, &v, &f, &S.canvases };
+    const KzTarget t = { ctx, S.rt, &S.surface[to], &S.surface[2], (const uint32_t *)(const void *)S.color[to], (const uint32_t *)(const void *)S.color[2], &S.ds, s->uniforms, UNIFORMS, 1, 0, s->fill, 0, &v, &f, &S.canvases, &S.m.notify[2], &S.scene_value };
     KzCounts c;
     const uint32_t a = now();
     s->issued = S.pictures;
+    const int peek = !S.peek && a - S.peek_last > 4000000u;
+    if (peek) { S.gave_at = a; S.gave_picture = S.pictures; S.peek_from = S.scene_value; S.peek = 1; sceKernelSignalSema(S.gave, 1); }
     int rc = kz_render_scene(&t, &m, &s->out, &s->stats, &c);
     if (rc == -33) { /* no room for another texture: once more, with none kept (films fill it in a few pictures) */
         sceGxmFinish(ctx); kz_render_forget(); ++S.n.forgot;
@@ -369,6 +388,7 @@ int kz_live_draw(SceGxmContext *ctx, const void **pixels, uint32_t *number) {
     S.n.us_issue = now() - a; S.n.us_age = now() - s->at;
     S.n.no_vertices = c.no_vertices; S.n.no_texture = c.no_texture; S.n.no_corners = c.no_corners; S.n.gathered = c.gathered; memcpy(S.n.tex, c.tex, sizeof c.tex);
     S.n.draws = c.draws; S.n.skipped = c.skipped; S.n.missing |= c.missing; S.n.passes = c.passes; S.n.mains = c.mains; S.n.deep = c.deep; S.n.texels = kz_render_texel_bytes(); S.n.uniforms = c.uniform_bytes;
+    if (peek) { S.peek_counts = c; sceKernelSignalSema(S.gave, 1); }
     /* As the display's own scenes expect it. */
     sceGxmSetFrontStencilFunc(ctx, SCE_GXM_STENCIL_FUNC_ALWAYS, SCE_GXM_STENCIL_OP_KEEP, SCE_GXM_STENCIL_OP_KEEP, SCE_GXM_STENCIL_OP_KEEP, 0xffu, 0xffu);
     if (rc) {
@@ -379,8 +399,7 @@ int kz_live_draw(SceGxmContext *ctx, const void **pixels, uint32_t *number) {
     }
     if (!c.draws) return ++S.others < 4u ? 0 : 2; /* nothing of it could be drawn: no picture of ours */
     S.others = 0;
-    S.gave_at = now(); S.gave_picture = S.pictures;
-    sceKernelSignalSema(S.gave, 1);
+    if (!S.peek) { S.gave_at = now(); S.gave_picture = S.pictures; sceKernelSignalSema(S.gave, 1); }
     ++S.n.drawn; S.crowded = 0;
     S.shown = to;
     *pixels = S.color[to];

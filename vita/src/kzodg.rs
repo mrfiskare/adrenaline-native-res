@@ -76,6 +76,10 @@ struct Numbers {
     deep: u32,
     us_gpu: u32,
     behind: u32,
+    scenes: u32,
+    alphas: u32,
+    scene_us: [u32; 24],
+    scene_is: [u8; 24],
     passes: u32,
     texels: u32,
     alive: u32,
@@ -523,6 +527,22 @@ unsafe extern "C" fn report_thread(_args: u32, _argp: *mut c_void) -> i32 {
                     ms(0), ms(1), ms(2), ms(3), ms(4), ms(5), ms(6), ms(7), ms(8), ms(9)
                 ));
                 clocks_before = c;
+                let mut bytes = [0u8; 400];
+                let mut line = TextBuffer::new(&mut bytes);
+                for k in 0..(n.scenes as usize).min(24) {
+                    let _ = line.write_fmt(format_args!(" {}:{}", n.scene_is[k], n.scene_us[k]));
+                }
+                let length = line.len();
+                let xbar = sys::scePowerGetGpuXbarClockFrequency();
+                append(format_args!(
+                    "  gpu scenes (pass:us){} | alphas={} | mhz cpu={} gpu={} bus={} xbar={}",
+                    core::str::from_utf8(&bytes[..length]).unwrap_or(""), n.alphas,
+                    sys::scePowerGetArmClockFrequency(), sys::scePowerGetGpuClockFrequency(), sys::scePowerGetBusClockFrequency(), xbar
+                ));
+                // Adrenaline asks for it at its start; a game's start may take it back.
+                if xbar < 166 {
+                    sys::scePowerSetGpuXbarClockFrequency(166);
+                }
                 lines += 1;
             }
             before = n;
