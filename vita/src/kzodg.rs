@@ -1,0 +1,568 @@
+//! KZODG in this plugin (feature `kzodg`): the renderer of `kzodg/renderer`
+//! in place of ge-gxm's. It draws from the game's own memory: the lists are
+//! followed here, on the capture thread, while the game waits in its GE
+//! syncs; groups are made on two cores of their own (`kz_live.c`), and the
+//! newest finished frame is drawn before Adrenaline's own scene, on its GXM
+//! context, by a thread with the stack for it.
+//!
+//! The PSP's chip still draws everything. What it makes in video memory and
+//! a frame reads (effects) comes from the PSP plugin's copy.
+
+use core::ffi::c_void;
+use core::fmt::Write;
+use core::ptr::{addr_of, addr_of_mut, null, null_mut, read_volatile, write_volatile};
+use core::sync::atomic::{AtomicBool, AtomicI32, AtomicU32, Ordering};
+
+use nativeres_core::event_ring::{self, Next, RawEvent, Ring, RingHeader, RingReader, RingSource, GE_STATE_WORDS};
+use nativeres_core::report::TextBuffer;
+use nativeres_core::psp_link::{VramRequestTable, VRAM_COPY_PHYSICAL, VRAM_REQUESTS_ADDRESS};
+use nativeres_core::vram_requests::{VramRange, VramRequests, VRAM_START};
+
+use crate::{arenas, basic_programs, frame_loop, gxm, options, platform, sys, targets, user_log, SingleThreaded};
+
+#[repr(C)]
+struct LiveMemory {
+    ram: *mut u8,
+    ram_bytes: u32,
+    vram: *mut u8,
+    surfaces: *mut u8,
+    slots: *mut u8,
+    cached: *mut u8,
+    notify: *mut u32,
+}
+
+/// `KzLiveNumbers`.
+#[repr(C)]
+#[derive(Default)]
+struct Numbers {
+    frames: u32,
+    dropped: u32,
+    no_picture: u32,
+    overflowed: u32,
+    drawn: u32,
+    failed: u32,
+    last_error: u32,
+    bad_lists: u32,
+    words: u32,
+    groups: u32,
+    draws: u32,
+    skipped: u32,
+    missing: u32,
+    indices: u32,
+    pool: u32,
+    corners: u32,
+    uniforms: u32,
+    us_walk: u32,
+    us_group: u32,
+    us_cull: u32,
+    us_issue: u32,
+    alive: u32,
+}
+
+extern "C" {
+    fn kz_live_bytes(surfaces: *mut u32, slots: *mut u32, cached: *mut u32);
+    fn kz_live_open(memory: *const LiveMemory) -> i32;
+    fn kz_live_reset();
+    fn kz_live_state(words: *const u32);
+    fn kz_live_enqueue(address: u32, stall: u32, id: i32, head: i32);
+    fn kz_live_stall(id: i32, stall: u32);
+    fn kz_live_called(address: u32, words: *const u32);
+    fn kz_live_flip(address: u32);
+    fn kz_live_vram(used: *mut u32);
+    fn kz_live_draw_open(patcher: *mut gxm::ShaderPatcher) -> i32;
+    fn kz_live_draw(context: *mut gxm::Context, pixels: *mut *const c_void, number: *mut u32) -> i32;
+    fn kz_live_numbers(numbers: *mut Numbers);
+}
+
+const SCE_O_APPEND: i32 = 0x0100;
+/// Two notification words, away from the frame pool's (496) and ge-gxm's (497).
+const NOTIFICATION_SLOT: usize = 498;
+const CAPTURE_POLL_US: u32 = 1000;
+const CAPTURE_IDLE_US: u32 = 200 * 1000;
+const CAPTURE_PRIORITY: i32 = 0x70;
+const DRAW_PRIORITY: i32 = 0xA0;
+/// Errors in a row after which the PSP's picture stays for this session.
+const MOST_ERRORS: u32 = 10;
+
+/// The memory is there and the threads run.
+static OPEN: AtomicBool = AtomicBool::new(false);
+/// Drawing gave up (0: no). Kept: a renderer that fails so often doesn't recover.
+static GAVE_UP: AtomicBool = AtomicBool::new(false);
+static SESSION: AtomicU32 = AtomicU32::new(0);
+static SHOWN: AtomicU32 = AtomicU32::new(0);
+
+// ------------------------------------------------------------ memory
+
+struct Block {
+    id: sys::SceUID,
+    base: *mut u8,
+    mapped: bool,
+}
+const NO_BLOCK: Block = Block { id: -1, base: null_mut(), mapped: false };
+
+impl Block {
+    unsafe fn free(self) {
+        if self.mapped {
+            gxm::sceGxmUnmapMemory(self.base.cast());
+        }
+        if self.id >= 0 {
+            sys::free_block(self.id);
+        }
+    }
+}
+
+/// Main memory Adrenaline must still have after ours is taken: savestates,
+/// its menu and movies take some later.
+const LEAVE_USER_KIB: i32 = 4 * 1024;
+
+/// A block mapped for the GPU, physically contiguous memory first: it is a pool of its own.
+unsafe fn gpu_block(name: &'static [u8], bytes: u32) -> Block {
+    let rw = gxm::MEMORY_ATTRIB_READ | gxm::MEMORY_ATTRIB_WRITE;
+    for (block_type, unit) in [
+        (sys::SCE_KERNEL_MEMBLOCK_TYPE_USER_MAIN_PHYCONT_NC_RW, 1024 * 1024),
+        (sys::SCE_KERNEL_MEMBLOCK_TYPE_USER_RW_UNCACHE, 4096),
+    ] {
+        let bytes = bytes.next_multiple_of(unit);
+        let block = sys::alloc_block(name.as_ptr(), block_type, bytes, null_mut());
+        if block < 0 {
+            continue;
+        }
+        let mut base: *mut c_void = null_mut();
+        sys::sceKernelGetMemBlockBase(block, &mut base);
+        if !base.is_null() && gxm::sceGxmMapMemory(base, bytes, rw) >= 0 {
+            return Block { id: block, base: base.cast(), mapped: true };
+        }
+        sys::free_block(block);
+    }
+    NO_BLOCK
+}
+
+unsafe fn plain_block(name: &'static [u8], bytes: u32) -> Block {
+    let block = sys::alloc_block(name.as_ptr(), sys::SCE_KERNEL_MEMBLOCK_TYPE_USER_RW, bytes.next_multiple_of(4096), null_mut());
+    let mut base: *mut c_void = null_mut();
+    if block < 0 {
+        return NO_BLOCK;
+    }
+    sys::sceKernelGetMemBlockBase(block, &mut base);
+    Block { id: block, base: base.cast(), mapped: false }
+}
+
+fn free_memory() -> (i32, i32) {
+    // Safe: all zeroes is valid, and the size is set.
+    unsafe {
+        let mut info: sys::SceKernelFreeMemorySizeInfo = core::mem::zeroed();
+        info.size = core::mem::size_of::<sys::SceKernelFreeMemorySizeInfo>() as i32;
+        sys::sceKernelGetFreeMemorySize(&mut info);
+        (info.size_user / 1024, info.size_phycont / 1024)
+    }
+}
+
+/// Once, by the capture thread, when a game runs and GXM is there (Adrenaline
+/// has drawn: `display_hooks::context`).
+unsafe fn open_memory() -> bool {
+    let (mut surfaces, mut slots, mut cached) = (0, 0, 0);
+    kz_live_bytes(&mut surfaces, &mut slots, &mut cached);
+    let before = free_memory();
+    let mapped = arenas::map_psp_ram_for_gpu() != 0;
+    let (a, b, c) = if mapped {
+        (gpu_block(b"KzodgSurfaces\0", surfaces), gpu_block(b"KzodgSlots\0", slots), plain_block(b"KzodgCached\0", cached))
+    } else {
+        (NO_BLOCK, NO_BLOCK, NO_BLOCK)
+    };
+    let memory = LiveMemory {
+        ram: arenas::PSP_RAM_FOR_GPU.load(Ordering::Acquire),
+        ram_bytes: arenas::PSP_RAM_FOR_GPU_BYTES.load(Ordering::Acquire),
+        vram: sys::psp_to_vita(VRAM_COPY_PHYSICAL) as *mut u8,
+        surfaces: a.base,
+        slots: b.base,
+        cached: c.base,
+        notify: gxm::sceGxmGetNotificationRegion().add(NOTIFICATION_SLOT),
+    };
+    let there = mapped && !memory.surfaces.is_null() && !memory.slots.is_null() && !memory.cached.is_null();
+    let after = free_memory();
+    let rc = match there {
+        false => -1,
+        true if after.0 < LEAVE_USER_KIB => -2,
+        true => kz_live_open(&memory),
+    };
+    user_log::line(format_args!(
+        "{}: KZODG memory: psp ram mapped {} ({} KiB), surfaces {} KiB, slots {} KiB, cached {} KiB, rc {:08x}; free user {} -> {} KiB, phycont {} -> {} KiB",
+        if rc >= 0 { "OK" } else { "ERROR" },
+        mapped,
+        memory.ram_bytes / 1024,
+        if memory.surfaces.is_null() { 0 } else { surfaces / 1024 },
+        if memory.slots.is_null() { 0 } else { slots / 1024 },
+        if memory.cached.is_null() { 0 } else { cached / 1024 },
+        rc,
+        before.0,
+        after.0,
+        before.1,
+        after.1
+    ));
+    if rc == -1 || rc == -2 {
+        // Nobody has used them yet.
+        a.free();
+        b.free();
+        c.free();
+    }
+    rc >= 0
+}
+
+// ------------------------------------------------------------ the game's side
+
+struct SharedRing(*const Ring);
+
+impl SharedRing {
+    fn set_handled(&self, count: u32) {
+        // Safe: the ring's page is always mapped.
+        unsafe { write_volatile(addr_of!((*self.0).header.vita_handled) as *mut u32, count) };
+    }
+
+    fn request_ge_state(&self) {
+        // Safe: as above.
+        unsafe {
+            let answered = read_volatile(addr_of!((*self.0).header.state_answered));
+            write_volatile(addr_of!((*self.0).header.vita_state_request) as *mut u32, answered.wrapping_add(1));
+        }
+    }
+
+    fn set_sync_wanted(&self, wanted: bool) {
+        let value = if wanted { event_ring::SYNC_WANTED } else { 0 };
+        // Safe: as above.
+        unsafe { write_volatile(addr_of!((*self.0).header.vita_sync_wanted) as *mut u32, value) };
+    }
+}
+
+impl RingSource for SharedRing {
+    fn header(&self) -> RingHeader {
+        // Safe: as above.
+        unsafe { read_volatile(addr_of!((*self.0).header)) }
+    }
+
+    fn event(&self, index: u32) -> RawEvent {
+        // Safe: as above; the reader keeps `index` below the capacity.
+        unsafe { read_volatile((addr_of!((*self.0).events) as *const RawEvent).add(index as usize)) }
+    }
+}
+
+/// Asks the PSP plugin for the parts of video memory the frames read (as
+/// `ge_gxm::publish_vram_requests`).
+unsafe fn request_vram(vram: &mut VramRequests) {
+    let mut used = [0u32; 64];
+    kz_live_vram(used.as_mut_ptr());
+    let table = sys::psp_to_vita(VRAM_REQUESTS_ADDRESS) as *mut VramRequestTable;
+    for (word, bits) in used.iter().enumerate() {
+        let mut bits = *bits;
+        while bits != 0 {
+            let bit = bits.trailing_zeros();
+            bits &= bits - 1;
+            let _ = vram.block_ready(VRAM_START + (32 * word as u32 + bit) * 1024);
+        }
+    }
+    let mut none = core::iter::empty::<VramRange>();
+    let plan = vram.plan(Some(&mut none), read_volatile(addr_of!((*table).copied_generation)));
+    let ranges = addr_of_mut!((*table).ranges) as *mut VramRange;
+    let mut changed = read_volatile(addr_of!((*table).range_count)) != plan.count as u32;
+    for (i, range) in plan.ranges().iter().enumerate() {
+        changed |= read_volatile(ranges.add(i)) != *range;
+    }
+    if !changed {
+        return;
+    }
+    write_volatile(addr_of_mut!((*table).range_count), 0);
+    for (i, range) in plan.ranges().iter().enumerate() {
+        write_volatile(ranges.add(i), *range);
+    }
+    let generation = read_volatile(addr_of!((*table).generation)).wrapping_add(1);
+    write_volatile(addr_of_mut!((*table).generation), generation);
+    write_volatile(addr_of_mut!((*table).range_count), plan.count as u32);
+    crate::adrenaline::writeback(table.cast(), core::mem::size_of::<VramRequestTable>() as u32);
+    vram.published(generation);
+}
+
+static VRAM: SingleThreaded<VramRequests> = SingleThreaded::new(VramRequests::new());
+static READER: SingleThreaded<RingReader> = SingleThreaded::new(RingReader::new());
+
+unsafe extern "C" fn capture_thread(_args: u32, _argp: *mut c_void) -> i32 {
+    user_log::line(format_args!("OK: KZODG ready, waiting for the PSP side (nativeres.prx) to start with a game"));
+    let (vram, reader) = (VRAM.get(), READER.get());
+    let ring = SharedRing(sys::psp_to_vita(event_ring::RING_ADDRESS) as *const Ring);
+    let mut session = 0;
+    let mut capturing = false;
+    let mut bad_lists = 0;
+    let mut tried = false;
+    loop {
+        let header = ring.header();
+        if header.magic != event_ring::MAGIC || header.version != event_ring::VERSION {
+            capturing = false;
+            sys::sceKernelDelayThread(CAPTURE_IDLE_US);
+            continue;
+        }
+        if !OPEN.load(Ordering::Acquire) {
+            if !tried && !gxm::context().is_null() && crate::adrenaline::psp_game() {
+                tried = true;
+                OPEN.store(open_memory(), Ordering::Release);
+            }
+            if !OPEN.load(Ordering::Acquire) {
+                sys::sceKernelDelayThread(10 * CAPTURE_POLL_US);
+                continue;
+            }
+        }
+        if !capturing || header.session != session {
+            session = header.session;
+            let title = crate::adrenaline::title_id();
+            let length = title.iter().position(|&b| b == 0).unwrap_or(title.len());
+            user_log::line(format_args!("OK: PSP side running, game {}", core::str::from_utf8(&title[..length]).unwrap_or("?")));
+            reader.restart();
+            kz_live_reset();
+            vram.reset();
+            ring.request_ge_state();
+            SESSION.fetch_add(1, Ordering::Release);
+            capturing = true;
+        }
+        let wanted = options::renderer_enabled() != 0 && !GAVE_UP.load(Ordering::Relaxed);
+        ring.set_sync_wanted(wanted);
+        let mut lost = reader.catch_up(header.write_count) > 0;
+        loop {
+            let event = match reader.next(&ring) {
+                Next::Empty => break,
+                Next::Lost(_) => {
+                    lost = true;
+                    continue;
+                }
+                Next::Event(event) => event,
+            };
+            let args = event.args;
+            match event.event_type {
+                event_ring::EVENT_LIST_ENQUEUE => kz_live_enqueue(args[0], args[1], args[2] as i32, 0),
+                event_ring::EVENT_LIST_ENQUEUE_HEAD => kz_live_enqueue(args[0], args[1], args[2] as i32, 1),
+                event_ring::EVENT_STALL_UPDATE => kz_live_stall(args[0] as i32, args[1]),
+                event_ring::EVENT_CALLED_LIST => kz_live_called(args[0], args[1..].as_ptr()),
+                event_ring::EVENT_GE_STATE if args[2] == 0 && args[0] != 0 => {
+                    let bytes = 4 * GE_STATE_WORDS as u32;
+                    let source = platform::psp_memory(args[0], bytes);
+                    if !source.is_null() {
+                        let mut block = [0u32; GE_STATE_WORDS];
+                        platform::psp_copy(block.as_mut_ptr().cast(), source, bytes);
+                        kz_live_state(block.as_ptr());
+                    }
+                }
+                event_ring::EVENT_FRAMEBUFFER_FLIP => {
+                    kz_live_flip(args[0]);
+                    request_vram(vram);
+                }
+                _ => {}
+            }
+            ring.set_handled(reader.consumed());
+        }
+        let mut numbers = Numbers::default();
+        kz_live_numbers(&mut numbers);
+        if lost || numbers.bad_lists != bad_lists {
+            // What the GE did meanwhile is unknown: its state is asked for again.
+            bad_lists = numbers.bad_lists;
+            if lost {
+                kz_live_reset();
+            }
+            ring.request_ge_state();
+        }
+        sys::sceKernelDelayThread(CAPTURE_POLL_US);
+    }
+}
+
+const NUMBERS_FILE: &[u8] = b"ux0:data/nativeres/kzodg.txt\0";
+
+/// Appends a line to the numbers' file. Report thread only.
+unsafe fn append(text: core::fmt::Arguments) {
+    let mut bytes = [0u8; 640];
+    let mut line = TextBuffer::new(&mut bytes);
+    let _ = line.write_fmt(text);
+    let _ = line.write_str("\n");
+    let length = line.len();
+    let fd = sys::sceIoOpen(NUMBERS_FILE.as_ptr(), sys::SCE_O_WRONLY | sys::SCE_O_CREAT | SCE_O_APPEND, 0o777);
+    if fd >= 0 {
+        sys::sceIoWrite(fd, bytes.as_ptr().cast(), length as u32);
+        sys::sceIoClose(fd);
+    }
+}
+
+/// Every few seconds a line of numbers, written to the card by this thread
+/// alone: nobody who draws or follows lists waits for the card. The first
+/// lines come every 5 seconds, later ones every 30.
+unsafe extern "C" fn report_thread(_args: u32, _argp: *mut c_void) -> i32 {
+    let mut before = Numbers::default();
+    let mut shown = 0;
+    let mut lines = 0u32;
+    let mut last_us = 0u64;
+    loop {
+        sys::sceKernelDelayThread(if lines < 60 { 5_000_000 } else { 30_000_000 });
+        if OPEN.load(Ordering::Acquire) {
+            let mut n = Numbers::default();
+            kz_live_numbers(&mut n);
+            let now = sys::now_us() as u64;
+            let shown_now = SHOWN.load(Ordering::Relaxed);
+            if last_us == 0 {
+                append(format_args!("KZODG {} starts", user_log::VERSION));
+            }
+            if n.frames != before.frames || lines < 4 {
+                append(format_args!(
+                    "t={} ms={} frames={} drawn={} shown={} dropped={} none={} full={} failed={} err={:08x} badlists={} words={} groups={} draws={} skipped={} missing={:04x} idx={} pool={} corn={} unif={} us_walk={} us_group={} us_cull={} us_issue={} at={} gaveup={}",
+                    now / 1000,
+                    if last_us == 0 { 0 } else { (now - last_us) / 1000 },
+                    n.frames.wrapping_sub(before.frames),
+                    n.drawn.wrapping_sub(before.drawn),
+                    shown_now.wrapping_sub(shown),
+                    n.dropped.wrapping_sub(before.dropped),
+                    n.no_picture.wrapping_sub(before.no_picture),
+                    n.overflowed, n.failed, n.last_error, n.bad_lists,
+                    n.words, n.groups, n.draws, n.skipped, n.missing, n.indices, n.pool, n.corners, n.uniforms,
+                    n.us_walk, n.us_group, n.us_cull, n.us_issue, n.alive,
+                    GAVE_UP.load(Ordering::Relaxed) as u32
+                ));
+                lines += 1;
+            }
+            before = n;
+            shown = shown_now;
+            last_us = now;
+        }
+        user_log::save();
+    }
+}
+
+fn start_thread(name: &'static [u8], entry: sys::ThreadEntry, priority: i32, stack: u32) -> bool {
+    // Safe: plain system calls with valid arguments.
+    unsafe {
+        let thread = sys::sceKernelCreateThread(name.as_ptr(), entry, priority, stack, 0, 0, null_mut());
+        sys::note_thread(thread);
+        thread >= 0 && sys::sceKernelStartThread(thread, 0, null_mut()) >= 0
+    }
+}
+
+pub(crate) fn start_capture() {
+    start_thread(b"KzodgCapture\0", capture_thread, CAPTURE_PRIORITY, 0x10000);
+    start_thread(b"KzodgReport\0", report_thread, 0xB0, 0x4000);
+}
+
+// ------------------------------------------------------------ the display's side
+
+struct Drawing {
+    patcher: *mut gxm::ShaderPatcher,
+    context: *mut gxm::Context,
+    rc: i32,
+    pixels: *const c_void,
+    number: u32,
+}
+
+static DRAWING: SingleThreaded<Drawing> =
+    SingleThreaded::new(Drawing { patcher: null_mut(), context: null_mut(), rc: 0, pixels: null(), number: 0 });
+static ASK: AtomicI32 = AtomicI32::new(-1);
+static DONE: AtomicI32 = AtomicI32::new(-1);
+
+/// Draws while the display thread waits for it (`call`): the GXM context has
+/// one user at a time.
+unsafe extern "C" fn draw_thread(_args: u32, _argp: *mut c_void) -> i32 {
+    loop {
+        if sys::sceKernelWaitSema(ASK.load(Ordering::Acquire), 1, null_mut()) < 0 {
+            return 0;
+        }
+        let drawing = DRAWING.get();
+        drawing.rc = if !drawing.patcher.is_null() {
+            kz_live_draw_open(drawing.patcher)
+        } else {
+            kz_live_draw(drawing.context, &mut drawing.pixels, &mut drawing.number)
+        };
+        core::sync::atomic::fence(Ordering::Release);
+        sys::sceKernelSignalSema(DONE.load(Ordering::Acquire), 1);
+    }
+}
+
+struct Display {
+    /// 0: not tried, 1: it draws, 2: no.
+    state: u32,
+    session: u32,
+    errors: u32,
+}
+static DISPLAY: SingleThreaded<Display> = SingleThreaded::new(Display { state: 0, session: 0, errors: 0 });
+
+unsafe fn call(patcher: *mut gxm::ShaderPatcher) -> i32 {
+    let drawing = DRAWING.get();
+    drawing.patcher = patcher;
+    drawing.context = gxm::context();
+    core::sync::atomic::fence(Ordering::Release);
+    if sys::sceKernelSignalSema(ASK.load(Ordering::Acquire), 1) < 0 || sys::sceKernelWaitSema(DONE.load(Ordering::Acquire), 1, null_mut()) < 0 {
+        return -100;
+    }
+    core::sync::atomic::fence(Ordering::Acquire);
+    drawing.rc
+}
+
+unsafe fn open_drawing() -> bool {
+    let patcher = basic_programs::patcher();
+    if patcher.is_null() {
+        user_log::line(format_args!("ERROR: KZODG: no shader patcher"));
+        return false;
+    }
+    ASK.store(sys::sceKernelCreateSema(b"KzodgAsk\0".as_ptr(), 0, 0, 1, null_mut()), Ordering::Release);
+    DONE.store(sys::sceKernelCreateSema(b"KzodgDone\0".as_ptr(), 0, 0, 1, null_mut()), Ordering::Release);
+    if ASK.load(Ordering::Relaxed) < 0 || DONE.load(Ordering::Relaxed) < 0 || !start_thread(b"KzodgDraw\0", draw_thread, DRAW_PRIORITY, 0x20000) {
+        user_log::line(format_args!("ERROR: KZODG: no drawing thread"));
+        return false;
+    }
+    let rc = call(patcher);
+    user_log::line(format_args!("{}: KZODG draws, rc {:08x}", if rc == 0 { "OK" } else { "ERROR" }, rc));
+    rc == 0
+}
+
+/// The game was quit. Display thread only.
+pub(crate) fn leave_game() {
+    targets::clear_ge_shown();
+}
+
+/// Display thread, before Adrenaline's scene: true if our picture is shown.
+#[inline(never)]
+pub(crate) fn render() -> bool {
+    // Safe: display thread only.
+    let display = unsafe { DISPLAY.get() };
+    let session = SESSION.load(Ordering::Acquire);
+    if session != display.session {
+        display.session = session;
+        targets::clear_ge_shown();
+    }
+    if options::renderer_enabled() == 0 || !OPEN.load(Ordering::Acquire) || GAVE_UP.load(Ordering::Relaxed) {
+        targets::clear_ge_shown();
+        return false;
+    }
+    if display.state == 0 {
+        display.state = if unsafe { open_drawing() } { 1 } else { 2 };
+    }
+    if display.state != 1 {
+        return false;
+    }
+    match unsafe { call(null_mut()) } {
+        1 => {
+            display.errors = 0;
+            // Safe: the draw thread waits for the next call.
+            let (pixels, number) = unsafe { (DRAWING.get().pixels, DRAWING.get().number) };
+            let shown = unsafe { targets::targets().present_ge_surface(0, number, pixels, 960, 544, 960) };
+            if shown {
+                SHOWN.fetch_add(1, Ordering::Relaxed);
+                frame_loop::RENDER_END_US.store(sys::now_us() as u32, Ordering::Relaxed);
+            }
+            shown
+        }
+        0 => targets::hold_ge_shown(),
+        2 => {
+            targets::clear_ge_shown();
+            false
+        }
+        rc => {
+            display.errors += 1;
+            if display.errors == MOST_ERRORS {
+                GAVE_UP.store(true, Ordering::Relaxed);
+                user_log::line(format_args!("ERROR: KZODG gave up after {} errors in a row, rc {:08x}", MOST_ERRORS, rc));
+                targets::clear_ge_shown();
+                return false;
+            }
+            targets::hold_ge_shown()
+        }
+    }
+}

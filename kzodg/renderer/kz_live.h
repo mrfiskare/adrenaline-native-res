@@ -1,0 +1,42 @@
+/* SPDX-License-Identifier: GPL-3.0-or-later */
+/* KZODG with a running game: takes what the game tells the GE, makes groups of it on
+ * two cores and draws the newest finished frame. vita/src/kzodg.rs calls it. Three
+ * callers, each always the same thread: "list", "draw", and anyone for the numbers. */
+#ifndef KZODG_LIVE_H
+#define KZODG_LIVE_H
+#include <psp2/gxm.h>
+#include <stdint.h>
+
+typedef struct {
+    uint8_t *ram; uint32_t ram_bytes;   /* the PSP's from 0x08000000 on, mapped for the GPU */
+    uint8_t *vram;                      /* the PSP plugin's copy of video memory, 2 MiB */
+    uint8_t *surfaces, *slots;          /* mapped for the GPU, kz_live_bytes() each */
+    uint8_t *cached;                    /* for the CPU alone */
+    volatile uint32_t *notify;          /* two notification words */
+} KzLiveMemory;
+typedef struct {
+    uint32_t frames, dropped, no_picture, overflowed, drawn, failed, last_error, bad_lists; /* since the start */
+    uint32_t words, groups, draws, skipped, missing, indices, pool, corners, uniforms;    /* of the last one */
+    uint32_t us_walk, us_group, us_cull, us_issue;
+    uint32_t alive;                     /* 100 * the drawing's place + the group */
+} KzLiveNumbers;
+
+void kz_live_bytes(uint32_t *surfaces, uint32_t *slots, uint32_t *cached);
+int kz_live_open(const KzLiveMemory *m);           /* starts the two threads */
+
+/* "list" */
+void kz_live_reset(void);                          /* another game, or a state was loaded */
+void kz_live_state(const uint32_t *words);         /* what the GE itself holds: core's event_ring.rs, GE_STATE_* */
+void kz_live_enqueue(uint32_t address, uint32_t stall, int32_t id, int head);
+void kz_live_stall(int32_t id, uint32_t stall);
+void kz_live_called(uint32_t address, const uint32_t words[3]);
+void kz_live_flip(uint32_t address);               /* the frame that is shown now is complete */
+void kz_live_vram(uint32_t used[64]);              /* the KiB of video memory frames have read since the last call */
+
+/* "draw". 1: `pixels` is a new picture, 960x544, 960 wide in memory; 0: nothing new, the last one stays;
+ * 2: this frame is not one for us, show the PSP's; below 0: an error, the last one stays. */
+int kz_live_draw_open(SceGxmShaderPatcher *patcher);
+int kz_live_draw(SceGxmContext *ctx, const void **pixels, uint32_t *number);
+
+void kz_live_numbers(KzLiveNumbers *n);
+#endif

@@ -590,6 +590,9 @@ pub fn open_from_settings() {
 /// After our frame of a game was shown (display thread, BeginScene): the
 /// chooser, once, while the look was never chosen.
 pub fn first_start(savestate_screen: bool) {
+    if cfg!(feature = "kzodg") {
+        return; // a test build asks nothing and saves nothing
+    }
     if FIRST_START_DONE.load(Relaxed) || is_open() || savestate_screen || ADRENALINE_PAUSED.load(Relaxed) {
         return;
     }

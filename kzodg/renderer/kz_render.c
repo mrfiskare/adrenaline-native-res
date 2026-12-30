@@ -98,6 +98,7 @@ static const uint8_t *source(Events *e, uint32_t address, uint32_t bytes, uint32
                 *origin = (t->from & 0x3fffffffu) + (a - to);
                 return guest(e->mem, *origin, left);
             }
+            if (e->mem->live) break;
             const uint64_t before = sceKernelGetProcessTimeWide();
             settle(e, e->transfer);
             e->counts->us_replay += (uint32_t)(sceKernelGetProcessTimeWide() - before);

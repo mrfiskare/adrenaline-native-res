@@ -3,17 +3,17 @@
 """Runs build/kzodg_m1_vita3k.vpk in the pinned official Vita3K 4691 (8041ef142):
 run_vita3k.py VITA3K [GOW.kzm] [RACE.kzm] [RACE.gep]   ("-" leaves one out)
 Pictures and log go to build/run. Vita3K's times say nothing about a Vita."""
-import pathlib, re, shutil, struct, subprocess, sys, time, zlib
+import os, pathlib, re, shutil, struct, subprocess, sys, time, zlib
 HERE = pathlib.Path(__file__).resolve().parent
 sys.path.insert(0, str(HERE.parent/"probes"/"app"))
 import run_vita3k as probe
 exe = pathlib.Path(sys.argv[1]).resolve()
-vpk = HERE/"build"/"kzodg_m1_vita3k.vpk"
+vpk = HERE/"build"/("kzodg_m1_vita3k_live.vpk" if os.environ.get("KZODG_LIVE") else "kzodg_m1_vita3k.vpk")
 version = subprocess.run([str(exe), "--version"], cwd=exe.parent, capture_output=True, text=True, errors="replace").stdout
 if probe.EXPECTED_VITA3K not in version.split():
     sys.exit(f"not the pinned Vita3K: {version}")
 # Each choice of recordings has its own folders, so that runs can go side by side.
-kind = "_".join(n for n, p in zip(("gow", "nfs", "hunt"), sys.argv[2:]) if p != "-") or "none"
+kind = os.environ.get("KZODG_LIVE", "") + "_".join(n for n, p in zip(("gow", "nfs", "hunt"), sys.argv[2:]) if p != "-") or "none"
 profile, run = HERE/"build"/f"profile_{kind}", HERE/"build"/f"run_{kind}"
 data = profile/"ux0"/"data"
 data.mkdir(parents=True, exist_ok=True)

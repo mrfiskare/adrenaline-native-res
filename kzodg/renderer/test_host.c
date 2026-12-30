@@ -458,6 +458,23 @@ static void lists(void) {
             ++k;
         }
         if (end != KZ_TOO_LONG) assert(k == n);
+        /* Its commands once more, then those of the state they left: that state again. */
+        if (turn < 2000u) {
+            static KzGe one, two;
+            static uint32_t again[KZ_GE_WORDS + 8] __attribute__((aligned(8)));
+            memset(&one, 0, sizeof one); memset(&two, 0, sizeof two);
+            KzFlat g = { .ge = &one }, h = { .ge = &two }, w = { 0 };
+            static uint32_t dump[L_OUT];
+            KzList m;
+            kz_flat_start(&g, dump, L_OUT); kz_list_start(&m, L_BASE, 0);
+            (void)kz_walk(&m, &g, (const uint8_t *)l_ram, L_BASE, 4u * L_WORDS, 4000u);
+            kz_flat_start(&w, again, KZ_GE_WORDS + 8); kz_ge_words(&one, &w);
+            again[w.words] = 0x0f000000u; again[w.words + 1u] = 0x0c000000u;
+            kz_flat_start(&h, dump, L_OUT); kz_list_start(&m, L_BASE, 0);
+            assert(kz_walk(&m, &h, (const uint8_t *)again, L_BASE, sizeof again, 4000u) == KZ_FINISHED);
+            for (uint32_t op = 0; op < 256u; ++op) if (kz_ge_plain(op) || op == 0xc4u) assert(one.regs[op] == two.regs[op]);
+            assert(!memcmp(one.clut, two.clut, sizeof one - offsetof(KzGe, clut)) || !one.regs[0xc4]);
+        }
         ++ends[end]; all += k;
     }
     assert(ends[KZ_FINISHED] > 100u && ends[KZ_PAUSED] && ends[KZ_BAD_ADDRESS]);

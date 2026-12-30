@@ -72,6 +72,7 @@ pub mod frame_pool;
 pub mod frames;
 pub mod gpu_memory;
 #[cfg(feature = "ge-gxm")]
+#[cfg_attr(feature = "kzodg", path = "kzodg.rs")]
 pub mod ge_gxm;
 pub mod gpu_textures;
 pub mod gxm;

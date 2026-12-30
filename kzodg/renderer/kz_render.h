@@ -16,6 +16,7 @@ typedef struct {
     uint8_t *vram;                          /* 2 MiB, for the CPU only */
     const KzWrite *writes; uint32_t write_count;
     const uint8_t *blobs; uint32_t blob_bytes;
+    int live;                     /* the PSP draws along: its video memory is only read, and holds the frame's end */
 } KzMemory;
 
 typedef struct {

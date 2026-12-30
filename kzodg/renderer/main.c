@@ -153,7 +153,7 @@ static int looking(SceSize bytes, void *data) {
     }
 }
 static int issue(Slot *s, unsigned color, int check, int timed, KzCounts *c) {
-    const KzMemory m = { S.ram.ptr, S.h.memory, S.vram, S.writes, S.h.writes, S.blobs, S.h.blobs };
+    const KzMemory m = { S.ram.ptr, S.h.memory, S.vram, S.writes, S.h.writes, S.blobs, S.h.blobs, 0 };
     ++S.pictures;
     const SceGxmNotification v = { .address = S.nv, .value = S.pictures }, f = { .address = S.nf, .value = S.pictures };
     const KzTarget t = { g_gpu.ctx, S.rt, &S.surface[color], &S.surface[2], S.color[color].ptr, S.color[2].ptr, &S.ds, s->uniforms.ptr, UNIFORMS, check, timed, S.fill, 0, &v, &f };

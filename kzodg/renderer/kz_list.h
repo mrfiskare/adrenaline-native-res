@@ -19,7 +19,19 @@ typedef struct {
     uint8_t pausing, paused;
 } KzList;
 
+/* What the GE holds when a list goes on from the one before. A flat list starts with it,
+ * so that it can be read by itself, whatever lists were left out before it. */
+typedef struct {
+    uint32_t regs[256];          /* the last command word of each kind, 0: none yet */
+    uint32_t clut[2];            /* the CLUT address commands when it was last loaded */
+    uint32_t at[5], world[12], view[12], proj[16], tgen[12], bone[96]; /* at: where matrix data goes next, in that order */
+} KzGe;
+
+typedef struct { uint32_t address, words[3]; } KzCalled; /* a list on the game's stack, as it was */
+
 typedef struct {                 /* belongs to the GE, not to one list */
+    KzGe *ge;                    /* or NULL: nobody asks for it */
+    const KzCalled *called; uint32_t calleds;
     uint32_t base;
     uint32_t told;               /* the BASE that is in the flat list; ~0: none */
     uint32_t *out, words, room;
@@ -40,11 +52,57 @@ static inline const uint32_t *kz_list_words(uint32_t at, uint32_t n, const uint8
     return at < ram_base || (at & 3u) || off > ram_bytes || n * 4u > ram_bytes - off ? NULL : (const uint32_t *)(const void *)(ram + off);
 }
 
+static inline void kz_ge_matrix(KzGe *g, uint32_t op, uint32_t word) {
+    if (op == 0xc4u) { g->clut[0] = g->regs[0xb0]; g->clut[1] = g->regs[0xb1]; g->regs[op] = word; return; }
+    static const uint8_t which[] = { 4, 4, 0, 0, 1, 1, 2, 2, 3, 3 }, sizes[] = { 12, 12, 16, 12, 96 }, mask[] = { 15, 15, 31, 15, 127 };
+    const uint32_t k = which[op < 0x3au ? op - 0x2au : op - 0x38u];
+    uint32_t *const m[] = { g->world, g->view, g->proj, g->tgen, g->bone };
+    if (!(op & 1u)) { g->at[k] = word & mask[k]; if (g->at[k] > sizes[k]) g->at[k] = sizes[k]; } /* behind the end nothing is written */
+    else if (g->at[k] < sizes[k]) m[k][g->at[k]++] = word & 0xffffffu;
+}
+/* Whether a register's command may simply be given again. */
+static inline int kz_ge_plain(uint32_t op) {
+    return op > 0x14u && op != 0x2au && op != 0x2bu && (op < 0x3au || op > 0x41u) && op != 0xc4u && op != 0xcbu && op != 0xccu && op != 0xeau && op < 0xf0u;
+}
+enum { KZ_GE_WORDS = 256 + 160 };
+/* The commands that bring the GE to `g`. */
+static inline void kz_ge_words(const KzGe *g, KzFlat *f) {
+    if (f->words + KZ_GE_WORDS > f->room) return;
+    uint32_t *out = f->out + f->words, n = 0;
+#define KZ_GE_MATRIX(m, op) do { out[n++] = (uint32_t)(op) << 24; for (uint32_t i = 0; i < sizeof (m) / 4u; ++i) out[n++] = (uint32_t)(op + 1) << 24 | (m)[i]; \
+        if (g->at[k] < sizeof (m) / 4u) { out[n++] = (uint32_t)(op) << 24 | g->at[k]; } \
+        ++k; } while (0)
+    if (g->clut[0]) out[n++] = g->clut[0];
+    if (g->clut[1]) out[n++] = g->clut[1];
+    if (g->regs[0xc4]) out[n++] = g->regs[0xc4];
+    for (uint32_t op = 0; op < 256u; ++op) if (kz_ge_plain(op) && g->regs[op]) out[n++] = g->regs[op];
+    uint32_t k = 0;
+    KZ_GE_MATRIX(g->world, 0x3a); KZ_GE_MATRIX(g->view, 0x3c); KZ_GE_MATRIX(g->proj, 0x3e); KZ_GE_MATRIX(g->tgen, 0x40); KZ_GE_MATRIX(g->bone, 0x2a);
+#undef KZ_GE_MATRIX
+    f->words += n;
+}
+/* As the PSP plugin reads the GE itself: 256 registers, then bones, world, view, projection and texture matrix. */
+static inline void kz_ge_from(KzGe *g, KzFlat *f, const uint32_t *w) {
+    memset(g, 0, sizeof *g);
+    for (uint32_t op = 0; op < 256u; ++op) if (kz_ge_plain(op) || op == 0xc4u) g->regs[op] = op << 24 | (w[op] & 0xffffffu);
+    g->clut[0] = g->regs[0xb0]; g->clut[1] = g->regs[0xb1];
+    f->base = (w[0x10] & 0x0f0000u) << 8;
+    const uint32_t *m = w + 256;
+    for (uint32_t i = 0; i < 96u; ++i) g->bone[i] = *m++ & 0xffffffu;
+    for (uint32_t i = 0; i < 12u; ++i) g->world[i] = *m++ & 0xffffffu;
+    for (uint32_t i = 0; i < 12u; ++i) g->view[i] = *m++ & 0xffffffu;
+    for (uint32_t i = 0; i < 16u; ++i) g->proj[i] = *m++ & 0xffffffu;
+    for (uint32_t i = 0; i < 12u; ++i) g->tgen[i] = *m++ & 0xffffffu;
+}
+
 /* Until the list stalls or ends. It can go on later, with another stall. */
 static inline KzWalk kz_walk(KzList *l, KzFlat *f, const uint8_t *ram, uint32_t ram_base, uint32_t ram_bytes, uint32_t most) {
-    enum { KEEP = 0, SPECIAL = 1 };
+    enum { KEEP = 0, SPECIAL = 1, MATRIX = 2 };
     static const uint8_t kinds[256] = { [0x01] = SPECIAL, [0x02] = SPECIAL, [0x07] = SPECIAL, [0x08] = SPECIAL, [0x09] = SPECIAL, [0x0a] = SPECIAL, [0x0b] = SPECIAL,
-        [0x0c] = SPECIAL, [0x0e] = SPECIAL, [0x0f] = SPECIAL, [0x10] = SPECIAL, [0x13] = SPECIAL, [0x14] = SPECIAL };
+        [0x0c] = SPECIAL, [0x0e] = SPECIAL, [0x0f] = SPECIAL, [0x10] = SPECIAL, [0x13] = SPECIAL, [0x14] = SPECIAL,
+        [0x2a] = MATRIX, [0x2b] = MATRIX, [0x3a] = MATRIX, [0x3b] = MATRIX, [0x3c] = MATRIX, [0x3d] = MATRIX, [0x3e] = MATRIX, [0x3f] = MATRIX, [0x40] = MATRIX, [0x41] = MATRIX, [0xc4] = MATRIX };
+    static KzGe nobody;
+    KzGe *const ge = f->ge ? f->ge : &nobody;
     uint32_t near[KZ_LOOK + 2] __attribute__((aligned(8)));
     uint32_t *out = f->out, n = f->words;
     if (l->paused) return KZ_PAUSED;
@@ -59,10 +117,15 @@ static inline KzWalk kz_walk(KzList *l, KzFlat *f, const uint8_t *ram, uint32_t 
         if (left < count) count = left;
         if (n + 2u * count > f->room) KZ_WALK_END(KZ_NO_ROOM); /* an address may need a BASE before it */
         const uint32_t *w = (const uint32_t *)(const void *)kz_near_copy((uint8_t *)near, sizeof near, (const uint8_t *)from, count * 4u);
+        for (uint32_t k = 0; k < f->calleds; ++k) if (f->called[k].address == l->pc) {
+            w = memcpy(near, f->called[k].words, 12);
+            if (count > 3u) count = 3u;
+        }
         uint32_t next = l->pc + count * 4u;
         for (uint32_t i = 0; i < count; ++i) {
             const uint32_t word = w[i], op = word >> 24, val = word & 0xffffffu, pc = l->pc + i * 4u;
-            if (kinds[op] == KEEP) { out[n++] = word; continue; }
+            if (kinds[op] == KEEP) { ge->regs[op] = out[n++] = word; continue; }
+            if (kinds[op] == MATRIX) { out[n++] = word; kz_ge_matrix(ge, op, word); continue; }
             uint32_t to = 0;
             switch (op) {
             case 0x01: case 0x02: {
