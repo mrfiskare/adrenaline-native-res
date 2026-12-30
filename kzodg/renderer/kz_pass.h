@@ -20,6 +20,7 @@ typedef struct {
     uint16_t w, h;              /* how far its draws may reach */
     uint8_t deep;               /* some of them test depth or stencil */
     uint8_t main, wanted, canvas, keeps, early; /* keeps: the canvas holds something already; early: drawn before the main picture */
+    uint8_t stencil, store_alpha; /* side pass writes stencil with alpha bits unmasked; a wanted reader expects alpha */
 } KzPass;
 typedef struct {
     KzPass pass[KZ_PASSES]; uint32_t passes;
@@ -101,7 +102,7 @@ static inline void kz_plan(KzPlan *p, KzUploads *u, const uint32_t *list, uint32
         [0x1e] = TEXTURE, [0xd3] = TEXTURE, [0xa0] = TEXTURE,
         [0xa8] = TEXTURE, [0xc3] = TEXTURE, [0xb8] = TEXTURE,
         [0xb4] = TRACK, [0xb5] = TRACK, [0xee] = TRACK, [0xec] = TRACK,
-        [0xd5] = TRACK, [0x24] = TRACK, [0x23] = TRACK, [0xde] = TRACK, [0xc2] = TRACK,
+        [0xd5] = TRACK, [0x24] = TRACK, [0x23] = TRACK, [0xde] = TRACK, [0xc2] = TRACK, [0xdd] = TRACK, [0xe9] = TRACK,
     };
     uint32_t r[256];
     memset(r, 0, sizeof r);
@@ -144,6 +145,7 @@ static inline void kz_plan(KzPlan *p, KzUploads *u, const uint32_t *list, uint32
             if (w > now->w) now->w = (uint16_t)w;
             if (h > now->h) now->h = (uint16_t)h;
             if (!(r[0xd3] & 1u) && ((r[0x24] & 1u) || ((r[0x23] & 1u) && (r[0xde] & 7u) != 1u))) now->deep = 1;
+            if (!now->main && now->psm && !(r[0xd3] & 1u) && (r[0x24] & 1u) && (r[0xdd] & 0x070707u) && (r[0xe9] & 255u) != 255u) now->stencil = 1;
         }
         now->end = i + 1u; /* what comes between two passes is before the second */
         if (new_texture) {
@@ -190,7 +192,10 @@ static inline void kz_plan(KzPlan *p, KzUploads *u, const uint32_t *list, uint32
             for (uint32_t j = 0; j <= q->read[k].from; ++j) { /* and all it was drawn on, or beside it in the same texture */
                 KzPass *o = &p->pass[j];
                 const uint32_t wide = kz_pass_wide(w->psm), low = q->read[k].address < w->target ? q->read[k].address : w->target;
-                if (!o->main && o->psm == w->psm && o->stride == w->stride && o->target >= low && o->target < q->read[k].address + q->read[k].across * wide) o->wanted = 1;
+                if (!o->main && o->psm == w->psm && o->stride == w->stride && o->target >= low && o->target < q->read[k].address + q->read[k].across * wide) {
+                    o->wanted = 1;
+                    if (q->read[k].format && o->stencil) o->store_alpha = 1;
+                }
             }
         }
     }

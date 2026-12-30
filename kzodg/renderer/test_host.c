@@ -610,8 +610,57 @@ static void passes(void) {
     assert(p.pass[5].read[0].from == KZ_FROM_NONE && !p.pass[2].wanted && u.uploads == 1u);
 }
 
+static void side_stencil(void) {
+    static KzPlan p; static KzUploads u;
+    uint32_t l[64], n;
+    /* psm=3 (8888) side pass with non-KEEP stencil op and unmasked alpha, read by main as psm=3. */
+    n = 0;
+    l[n++] = 0x9c000000u | 0x088000u; l[n++] = 0x9d040200u; l[n++] = 0xd2000003u; l[n++] = 0x04060002u;
+    l[n++] = 0x9c000000u | 0x15e000u; l[n++] = 0x9d040100u; l[n++] = 0xd2000003u;
+    l[n++] = 0x24000001u; l[n++] = 0xdd020000u; l[n++] = 0xe9000000u; l[n++] = 0x04060002u;
+    l[n++] = 0x24000000u; l[n++] = 0x9c000000u | 0x088000u; l[n++] = 0x9d040200u; l[n++] = 0xd2000003u;
+    l[n++] = 0x1e000001u; l[n++] = 0xa015e000u; l[n++] = 0xa8040100u; l[n++] = 0xc3000003u; l[n++] = 0xb8000808u; l[n++] = 0x04060002u;
+    kz_plan(&p, &u, l, n, 0x088000u);
+    assert(p.passes == 3u && p.pass[1].stencil && p.pass[1].store_alpha);
+    /* psm=1 (5551) side pass with stencil REPLACE, read by main as psm=1. */
+    n = 0;
+    l[n++] = 0x9c000000u | 0x088000u; l[n++] = 0x9d040200u; l[n++] = 0xd2000001u; l[n++] = 0x04060002u;
+    l[n++] = 0x9c000000u | 0x0cc000u; l[n++] = 0x9d040100u; l[n++] = 0xd2000001u;
+    l[n++] = 0x24000001u; l[n++] = 0xdd020202u; l[n++] = 0xe9000000u; l[n++] = 0x04060002u;
+    l[n++] = 0x24000000u; l[n++] = 0x9c000000u | 0x088000u; l[n++] = 0x9d040200u; l[n++] = 0xd2000001u;
+    l[n++] = 0x1e000001u; l[n++] = 0xa00cc000u; l[n++] = 0xa8040100u; l[n++] = 0xc3000001u; l[n++] = 0xb8000808u; l[n++] = 0x04060002u;
+    kz_plan(&p, &u, l, n, 0x088000u);
+    assert(p.passes == 3u && p.pass[1].stencil && p.pass[1].store_alpha);
+    /* psm=0 (565, no alpha) side pass: never marks stencil/store_alpha. */
+    n = 0;
+    l[n++] = 0x9c000000u | 0x088000u; l[n++] = 0x9d040200u; l[n++] = 0xd2000000u; l[n++] = 0x04060002u;
+    l[n++] = 0x9c000000u | 0x0cc000u; l[n++] = 0x9d040100u; l[n++] = 0xd2000000u;
+    l[n++] = 0x24000001u; l[n++] = 0xdd020000u; l[n++] = 0xe9000000u; l[n++] = 0x04060002u;
+    l[n++] = 0x24000000u; l[n++] = 0x9c000000u | 0x088000u; l[n++] = 0x9d040200u; l[n++] = 0xd2000000u;
+    l[n++] = 0x1e000001u; l[n++] = 0xa00cc000u; l[n++] = 0xa8040100u; l[n++] = 0xc3000000u; l[n++] = 0xb8000808u; l[n++] = 0x04060002u;
+    kz_plan(&p, &u, l, n, 0x088000u);
+    assert(p.passes == 3u && !p.pass[1].stencil && !p.pass[1].store_alpha);
+    /* psm=3 with KEEP ops or alpha mask 0xff: must not set store_alpha. */
+    n = 0;
+    l[n++] = 0x9c000000u | 0x088000u; l[n++] = 0x9d040200u; l[n++] = 0xd2000003u; l[n++] = 0x04060002u;
+    l[n++] = 0x9c000000u | 0x15e000u; l[n++] = 0x9d040100u; l[n++] = 0xd2000003u;
+    l[n++] = 0x24000001u; l[n++] = 0xdd000000u; l[n++] = 0xe9000000u; l[n++] = 0x04060002u;
+    l[n++] = 0x24000000u; l[n++] = 0x9c000000u | 0x088000u; l[n++] = 0x9d040200u; l[n++] = 0xd2000003u;
+    l[n++] = 0x1e000001u; l[n++] = 0xa015e000u; l[n++] = 0xa8040100u; l[n++] = 0xc3000003u; l[n++] = 0xb8000808u; l[n++] = 0x04060002u;
+    kz_plan(&p, &u, l, n, 0x088000u);
+    assert(p.passes == 3u && !p.pass[1].store_alpha);
+    n = 0;
+    l[n++] = 0x9c000000u | 0x088000u; l[n++] = 0x9d040200u; l[n++] = 0xd2000003u; l[n++] = 0x04060002u;
+    l[n++] = 0x9c000000u | 0x15e000u; l[n++] = 0x9d040100u; l[n++] = 0xd2000003u;
+    l[n++] = 0x24000001u; l[n++] = 0xdd000200u; l[n++] = 0xe90000ffu; l[n++] = 0x04060002u;
+    l[n++] = 0x24000000u; l[n++] = 0x9c000000u | 0x088000u; l[n++] = 0x9d040200u; l[n++] = 0xd2000003u;
+    l[n++] = 0x1e000001u; l[n++] = 0xa015e000u; l[n++] = 0xa8040100u; l[n++] = 0xc3000003u; l[n++] = 0xb8000808u; l[n++] = 0x04060002u;
+    kz_plan(&p, &u, l, n, 0x088000u);
+    assert(p.passes == 3u && !p.pass[1].store_alpha);
+}
+
 int main(int n, char **a) {
-    textures(); fast(); sprites(); blends(); places(); parts(); steps(); curves(); lists(); keeps(); passes(); turns();
+    textures(); fast(); sprites(); blends(); places(); parts(); steps(); curves(); lists(); keeps(); passes(); side_stencil(); turns();
     for (int i = 1; i < n; ++i) recording(a[i]);
     puts("kzodg renderer host tests pass");
     return 0;
