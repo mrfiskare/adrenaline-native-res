@@ -71,6 +71,7 @@ static void settle(Events *e, uint32_t upto) {
 static void events_until(Events *e, uint32_t at) {
     while (e->write < e->mem->write_count && e->mem->writes[e->write].at / 4u <= at) {
         const KzWrite *w = &e->mem->writes[e->write++];
+        while (e->transfer < e->stats->transfers && e->out->transfers[e->transfer].at < w->at / 4u) ++e->transfer; /* the list's order */
         settle(e, e->transfer);
         for (uint32_t y = 0; y < w->rows; ++y) {
             const uint32_t to = (w->to & (KZ_VRAM - 1u)) + y * w->pitch, from = w->from + y * w->pitch;
@@ -436,6 +437,7 @@ static void picture_coordinates(const uint32_t *r, KzVertex *v) {
     const uint32_t deep = kz_own_depth(r), shift = (r[0xd2] & 3u) == 3u && !deep ? 2u : 1u, width = r[deep ? 0x9f : 0x9d] & 0x7fcu, off = (((r[0xa0] & 0xfffff0u) - (r[deep ? 0x9e : 0x9c] & 0x1ffff0u)) & 0x1fffffu) >> shift;
     const float w = (float)(1u << kz_texture_log(r[0xb8])) / 480.0f, h = (float)(1u << kz_texture_log(r[0xb8] >> 8)) / 272.0f;
     float *d = v->draw[6];
+    if (kz_own_bytes(r)) { d[0] *= 0.5f; d[2] = d[2] * 0.5f - 0.5f / (float)(1u << kz_texture_log(r[0xb8])); } /* two to a pixel, of which it is the second */
     d[0] *= w; d[1] *= h;
     d[2] = d[2] * w + (float)(width ? off % width : 0u) / 480.0f;
     d[3] = d[3] * h + (float)(width ? off / width : 0u) / 272.0f;

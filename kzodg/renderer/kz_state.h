@@ -128,11 +128,32 @@ static inline void kz_blend(uint32_t mode, uint32_t fix_a, uint32_t fix_b, float
     if (p->op == KZ_OP_ADD && src_hw == KZ_F_ONE && dst_hw == KZ_F_ZERO && !p->fix) p->op = KZ_OP_NONE;
 }
 
+/* Logic operations the GPU's blending can do. `plain`: the draw's color is `color` all
+ * over, which can be made white: white times one minus what is there inverts it. */
+static inline void kz_logic(uint32_t op, uint32_t color, int plain, KzPixel *p) {
+    if (op == 5u) { p->write_r = p->write_g = p->write_b = 0; return; } /* leaves what is there */
+    if (op == 10u && plain && (color & 255u) && (color >> 8 & 255u) && (color >> 16 & 255u)) {
+        for (int i = 0; i < 3; ++i) p->uniform[2][i] = 255.0f / (float)(color >> 8 * i & 255u);
+        p->uniform[2][3] = 0.0f; p->uniform[3][0] = 1.0f; p->uniform[3][1] = p->uniform[3][2] = 0.0f;
+        p->fix = 1; p->op = KZ_OP_ADD; p->src = KZ_F_INV_DST_COLOR; p->dst = KZ_F_ZERO;
+        return;
+    }
+    p->missing |= KZ_MISS_LOGIC;
+}
+
 /* Is the texture the depth of the picture, for a palette of 256 out of a run of its bits? */
 static inline int kz_own_depth(const uint32_t *r) {
     const uint32_t stride = r[0x9f] & 0x7fcu, off = ((r[0xa0] & 0xfffff0u) - (r[0x9e] & 0x1ffff0u)) & 0x1fffffu;
     return stride && off < stride * 272u * 2u && (r[0xa8] & 0x7ffu) == stride && (r[0xc3] & 15u) == 6u && !(r[0xc2] & 1u) && !(r[0xc0] & 3u)
         && (r[0xc5] >> 8 & 255u) == 255u && (r[0xc5] >> 2 & 31u) <= 8u && ((r[0x9e] ^ r[0x9c]) & 0x1ffff0u);
+}
+
+/* The bytes of a picture of 16 bits as an indexed texture of twice the width. Games take the
+ * upper ones that way (one of two, by the coordinates): mostly blue, a little green under it. */
+static inline int kz_own_bytes(const uint32_t *r) {
+    const uint32_t stride = r[0x9d] & 0x7fcu;
+    return (r[0xd2] & 3u) < 2u && (r[0xc3] & 15u) == 5u && stride && (r[0xa8] & 0x7ffu) == 2u * stride && !(r[0xc2] & 1u) && !(r[0xc0] & 3u)
+        && (((r[0xa0] & 0xfffff0u) - (r[0x9c] & 0x1ffff0u)) & 0x1fffffu) < stride * 272u * 2u && (r[0xc5] >> 2 & 31u) == 0u && (r[0xc5] >> 8 & 255u) == 255u;
 }
 
 /* Is the texture the picture that is being drawn? 1: as it is, 2: a palette
@@ -144,6 +165,11 @@ static inline uint32_t kz_own_picture(const uint32_t *r, float *look) {
         /* depth 0..1 to 256ths of the palette, which repeats; the caller adds what our buffer has the depth moved by. */
         if (look) { look[0] = 65535.0f / 256.0f / (float)(1u << (r[0xc5] >> 2 & 31u)); look[1] = look[2] = look[3] = 0.0f; }
         return 3;
+    }
+    if (kz_own_bytes(r)) {
+        const float top = (r[0xd2] & 3u) == 0u ? 2.0f : 1.0f; /* 565: 8 blue + green / 8; 5551: 4 blue + green / 8, and a bit of the stencil, which is left out */
+        if (look) { look[0] = 0.0f; look[1] = top * 3.98f / 256.0f; look[2] = top * 127.5f / 256.0f; look[3] = 0.0f; }
+        return 2;
     }
     const uint32_t psm = r[0xd2] & 3u, format = r[0xc3] & 15u, stride = r[0x9d] & 0x7fcu;
     const uint32_t off = ((r[0xa0] & 0xfffff0u) - (r[0x9c] & 0x1ffff0u)) & 0x1fffffu;
@@ -250,7 +276,6 @@ static inline void kz_pixel_held(const uint32_t *r, uint32_t kind, float held, K
     const uint32_t mask = r[0xe8] & 0xffffffu;
     p->write_r = (mask & 255u) != 255u; p->write_g = (mask >> 8 & 255u) != 255u; p->write_b = (mask >> 16 & 255u) != 255u;
     for (int i = 0; i < 24; i += 8) if ((mask >> i & 255u) && (mask >> i & 255u) != 255u) p->missing |= KZ_MISS_MASK;
-    if ((r[0x28] & 1u) && (r[0xe6] & 15u) != 3u) p->missing |= KZ_MISS_LOGIC;
     if (r[0x27] & 1u) {
         const uint32_t f = r[0xd8] & 3u;
         if (f == 0u) p->nothing = 1;
@@ -313,6 +338,7 @@ static inline void kz_pixel_held(const uint32_t *r, uint32_t kind, float held, K
         p->uniform[0][0] = lo; p->uniform[0][1] = hi; p->uniform[0][2] = in;
     }
     if (r[0x21] & 1u) kz_blend(r[0xdf], r[0xe0], r[0xe1], held, p);
+    if ((r[0x28] & 1u) && (r[0xe6] & 15u) != 3u) kz_logic(r[0xe6] & 15u, r[0x55], !p->textured && !(vt >> 2 & 7u) && !(r[0x17] & 1u) && !(r[0x21] & 1u), p);
     /* Once the color itself, once twice the alpha: up to three times what is there. For
      * a color that is the same for the whole draw: games brighten their picture with it. */
     if (p->uniform[3][2] > 0.0f && !p->textured && !(vt >> 2 & 7u) && !(r[0x17] & 1u) && !p->held) {
