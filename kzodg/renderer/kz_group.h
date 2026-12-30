@@ -45,6 +45,7 @@ typedef struct {
     uint32_t matrices;      /* place of its matrices in the pool */
     uint32_t bone;          /* place of its bones in the pool, 12 words each */
     uint32_t at;            /* its first PRIM, in words of the list */
+    uint32_t mesh;          /* KZ_TRIANGLES: a hash of which vertices and indices its draws take */
 } KzGroup;
 
 typedef struct {
@@ -389,7 +390,7 @@ static inline void kz_group(const uint32_t *list, uint32_t words, const uint8_t 
             KzGroup *n = &out->groups[stats->groups++];
             const int first = g == NULL;
             const uint32_t bones = !curve && (vt >> 9) & 3u ? ((vt >> 14) & 7u) + 1u : 0u;
-            n->first = indices; n->count = 0; n->at = i;
+            n->first = indices; n->count = 0; n->at = i; n->mesh = 0;
             n->base = kind != KZ_TRIANGLES ? corner : vaddr; n->vtype = own_vt;
             n->size = (uint16_t)size; n->step = (uint16_t)step;
             n->kind = (uint16_t)kind; n->bones = (uint16_t)bones;
@@ -497,6 +498,7 @@ static inline void kz_group(const uint32_t *list, uint32_t words, const uint8_t 
         } else for (uint32_t k = 0; k < tris; ++k, to += 3) { to[0] = KZ_AT(0u); to[1] = KZ_AT(k + 1u); to[2] = KZ_AT(k + 2u); }
 #undef KZ_INDEX
 #undef KZ_AT
+        if (kind == KZ_TRIANGLES) g->mesh = ((g->mesh ^ start) * 0x9e3779b1u + (cnt << 3 | type)) * 0x85ebca6bu + (it ? iaddr : 0u);
         indices += tris * 3u;
         g->count += tris * 3u;
         stats->tris += tris;

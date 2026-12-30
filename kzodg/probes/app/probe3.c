@@ -854,6 +854,10 @@ int run_probe_m05_bc(void) {
     return rc_gow ? rc_gow : rc_nfs;
 }
 
+#ifdef PROBE_ONLY_PREPARE
+#include "prepare_run.h"
+#endif
+
 /* `base` numbers the frame's pictures: B1, B5, B6, B7. */
 static int run_m06_one_frame(const char *tag, const char *path, uint32_t base, int is_gow) {
     SceUID fd = sceIoOpen(path, SCE_O_RDONLY, 0);
@@ -913,6 +917,10 @@ static int run_m06_one_frame(const char *tag, const char *path, uint32_t base, i
     for (uint32_t i = 0; i < g_hdr.words; ++i) {
         if (!ge_accepts(list[i])) { list[i] = 0; dropped++; }
     }
+#ifdef PROBE_ONLY_PREPARE
+    rc = prepare_recording(tag, is_gow ? "ux0:data/kzodg0001_gow.kzm" : "ux0:data/kzodg0001_nfs.kzm", list, writes, blobs, img_full1);
+    goto cleanup;
+#endif
     int prc = kzodg_analyze_passes(list, g_hdr.words, g_hdr.address, &g_plan);
     probe_log("M05_PLAN tag=%s rc=%d disp=%08x words=%u dropped=%u passes=%u main=%u effect=%u snaps=%u\n",
               tag, prc, (unsigned)g_hdr.address, (unsigned)g_hdr.words, dropped,
@@ -976,26 +984,6 @@ static int run_m06_one_frame(const char *tag, const char *path, uint32_t base, i
         probe_log("M05_VERIFY_1X tag=%s scenes=%u crc_f=%08x crc_m=%08x exact=%u/130560 max_diff=%u\n",
                   tag, g_scene_count, (unsigned)crc_f1, (unsigned)crc_m1, exact, max_diff);
     }
-#ifdef PROBE_ONLY_PREPARE
-    /* For the renderer's replay app (kzodg/renderer): the main picture's list, video memory as
-     * the effects left it, and the whole frame at the PSP's size to compare with. PC only. */
-    {
-        P3GepHeader kzm = g_hdr;
-        kzm.magic = 0x314d5a4bu; /* "KZM1" */
-        SceUID to = sceIoOpen(is_gow ? "ux0:data/kzodg0001_gow.kzm" : "ux0:data/kzodg0001_nfs.kzm", SCE_O_WRONLY | SCE_O_CREAT | SCE_O_TRUNC, 0666);
-        const struct { const void *from; uint32_t bytes; } parts[] = {
-            { &kzm, sizeof kzm }, { g_list_merged, g_guest_len }, { writes, g_hdr.writes * (uint32_t)sizeof *writes },
-            { blobs, g_hdr.blobs }, { g_vram_prep, KZODG_VRAM_SIZE }, { img_full1, 480u * 272u * 4u },
-        };
-        int ok = to >= 0;
-        for (unsigned i = 0; ok && i < sizeof parts / sizeof parts[0]; ++i)
-            ok = !parts[i].bytes || sceIoWrite(to, parts[i].from, parts[i].bytes) == (int)parts[i].bytes;
-        if (to >= 0) sceIoClose(to);
-        probe_log("PREPARED tag=%s ok=%d\n", tag, ok);
-        rc = ok ? 0 : -39;
-        goto cleanup;
-    }
-#endif
     p3_ctx_close(&ctx);
 
     /* 2. Open MAIN 32 MiB P3Ctx, record 1 live main_merged scene (scale=2, quick). */

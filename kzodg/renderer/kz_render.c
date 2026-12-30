@@ -14,14 +14,14 @@ typedef struct { uint32_t key; SceGxmFragmentProgram *fp; uint8_t uniforms; } Fr
 typedef struct { uint32_t vtype, step, variant; SceGxmVertexProgram *vp; } Vertex;
 /* A converted texture: found by where its bytes are and how they are read,
  * right as long as they hash to the same. */
+typedef struct { uint64_t hash; uint8_t *data; uint32_t bytes, drawn; } Version; /* `drawn`: the last scene that read it */
+enum { VERSIONS = 4, IN_FLIGHT = 4 /* scenes the GPU can be behind, and one more */ };
 typedef struct {
     uint32_t key[4];
-    uint64_t hash;
     uint32_t looked;      /* the scene that last looked at its bytes */
     uint32_t change;      /* video memory's changes until then */
-    uint8_t *data;
-    uint32_t bytes;
-    uint8_t levels, used;
+    uint8_t used, now;    /* `now`: the version its bytes are */
+    Version v[VERSIONS];  /* games draw several pictures at one address, and the same ones each frame */
 } Texture;
 typedef struct { uint64_t hash; uint32_t entries; uint32_t *data; } Palette;
 /* What these registers gave earlier in the same picture. */
@@ -218,14 +218,20 @@ static int texture_made(Events *e, const uint32_t *r, int check, SceGxmTexture *
             hash = look(from[i], size[i], check ? check : 1, hash, fresh ? R.stage + kept : NULL, c);
             kept += (size[i] + 63u) & ~63u;
         }
-        if (fresh || t->hash != hash) {
+        uint32_t v = 0;
+        while (v < VERSIONS && !(t->v[v].data && t->v[v].hash == hash)) ++v;
+        if (v < VERSIONS) t->now = (uint8_t)v;
+        else {
             const uint8_t *stage = R.stage;
             if (!fresh) for (uint32_t i = 0, at = 0; i < n; at += (size[i] + 63u) & ~63u, ++i) fetch(R.stage + at, from[i], size[i]);
             uint32_t bytes = 0, w = level[0].w, h = level[0].h;
             for (uint32_t i = 0; i < n; ++i) { bytes += ((w + 7u) & ~7u) * h * wide; w = w > 1u ? w / 2u : 1u; h = h > 1u ? h / 2u : 1u; }
-            /* The GPU may still read the old one: a new place each time. */
-            uint8_t *data = texels(bytes), *d = data;
+            /* The oldest goes. Its place is used again, unless the GPU may still read it. */
+            v = 0;
+            for (uint32_t i = 1; i < VERSIONS && t->v[v].data; ++i) if (!t->v[i].data || R.scene - t->v[i].drawn > R.scene - t->v[v].drawn) v = i;
+            uint8_t *data = t->v[v].data && t->v[v].bytes == bytes && R.scene - t->v[v].drawn >= IN_FLIGHT ? t->v[v].data : texels(bytes), *d = data;
             if (!data) return -3;
+            t->v[v].data = NULL;
             for (uint32_t i = 0; i < n; ++i) {
                 const KzTexLevel *l = &level[i];
                 const uint32_t pitch = ((l->w + 7u) & ~7u) * wide, out_bytes = pitch * l->h;
@@ -236,11 +242,13 @@ static int texture_made(Events *e, const uint32_t *r, int check, SceGxmTexture *
             }
             ++c->converted; c->converted_bytes += bytes;
             memcpy(t->key, key, sizeof key);
-            t->hash = hash; t->data = data; t->bytes = bytes; t->levels = (uint8_t)n; t->used = 1;
+            t->v[v] = (Version){ hash, data, bytes, R.scene };
+            t->now = (uint8_t)v; t->used = 1;
         }
         t->looked = R.scene; t->change = R.change;
     }
-    if (sceGxmTextureInitLinear(to, t->data, formats[WIDE(format) ? 3u : kz_tex_out(format)], level[0].w, level[0].h, n)) return -5;
+    t->v[t->now].drawn = R.scene;
+    if (sceGxmTextureInitLinear(to, t->v[t->now].data, formats[WIDE(format) ? 3u : kz_tex_out(format)], level[0].w, level[0].h, n)) return -5;
     if (indexed) {
         uint32_t *data = NULL;
         const int rc = palette(e, r, format, &data);

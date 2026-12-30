@@ -2,6 +2,7 @@
 /* PC host unit tests for kzodg_probe pure logic (pass_filter.h, probe_math.h).
  * Optional argv[1]: path to a GEPF file (e.g. GoW 11953) to verify real pass sorting. */
 #include "pass_filter.h"
+#include "prepare.h"
 #include "probe_cpu.h"
 #include "probe_math.h"
 #include <assert.h>
@@ -238,10 +239,41 @@ static void test_gep_file(const char *path) {
     free(mem);
 }
 
+/* What prepare.h captures, leaves out and takes from the list. */
+static void test_prepare(void) {
+    static KzpPlan p;
+    enum { MAIN = 0x0, EFFECT = 0x100000, COPY = 0x148000 };
+    uint32_t l[64], n = 0;
+    KzpWrite keep[16], out[32];
+#define W(op, v) l[n++] = (uint32_t)(op) << 24 | (uint32_t)(v)
+#define TARGET(at) W(0x9c, at), W(0x9d, 0x040200), W(0xd2, 1), W(0xd5, 271u << 10 | 479u)
+#define TEXTURE(at) W(0x1e, 1), W(0xa0, at), W(0xa8, 0x040100), W(0xb8, 0x0606), W(0xc3, 1)
+    TARGET(EFFECT); W(0x04, 6);                             /* an effect is drawn */
+    TARGET(MAIN); TEXTURE(EFFECT); const uint32_t first = n; W(0x04, 6); /* and used, twice */
+    const uint32_t second = n; W(0x04, 6);
+    W(0xb2, MAIN); W(0xb3, 0x040200); W(0xb4, COPY); W(0xb5, 0x040100); W(0xeb, 0); W(0xec, 0); W(0xee, 63u << 10 | 63u);
+    const uint32_t kick = n; W(0xea, 0);                    /* the picture so far is copied */
+    TEXTURE(COPY); const uint32_t third = n; W(0x04, 6);
+    /* The recorder: a fresh texture, the effect's old bytes before each use, and one across its first row. */
+    const KzpWrite rec[] = { { 4, 0x180000, 512, 512, 4, 0 }, { first * 4u, EFFECT, 512, 512, 64, 2048 }, { second * 4u, EFFECT, 512, 512, 64, 2048 }, { second * 4u, EFFECT - 512, 512, 512, 2, 40000 } };
+    assert(!kzp_plan(l, n, MAIN, rec, 4, keep, 16, &p));
+    assert(p.captures == 2 && p.capture[0].word == first && p.capture[0].to == EFFECT && p.capture[0].bytes == 512u * 64u);
+    assert(p.capture[1].word == third && p.capture[1].to == COPY && p.capture[1].bytes == 512u * 63u + 256u && p.copies == 1 && l[kick] == 0);
+    assert(p.writes == 2 && p.stale_rows == 129 && p.write[0].to == 0x180000 && p.write[1].to == EFFECT - 512 && p.write[1].rows == 1);
+    const uint32_t m = kzp_merge(&p, 50000, out);
+    assert(m == 4 && out[0].at == 4 && out[1].at == first * 4u && out[1].from == 50000 && out[2].at == second * 4u && out[3].from == 50000 + 512 * 64);
+    assert(out[3].at == third * 4u);
+#undef W
+#undef TARGET
+#undef TEXTURE
+    printf("test_prepare: OK\n");
+}
+
 int main(int argc, char **argv) {
     test_math();
     test_synthetic_passes();
     test_transfer_clobber();
+    test_prepare();
     if (argc > 1) test_gep_file(argv[1]);
     printf("kzodg_probe host tests: PASS\n");
     return 0;

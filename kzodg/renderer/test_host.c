@@ -2,6 +2,7 @@
 /* PC tests of the renderer's parts that need no GPU. With recordings (GEPF) as
  * arguments: what their main pictures need, and that it all can be made. */
 #include "kz_state.h"
+#include "kz_cull.h"
 #include "kz_texfast.h"
 #include <stdio.h>
 #include <stdlib.h>
@@ -203,6 +204,31 @@ static void parts(void) {
     }
 }
 
+/* Leaving out triangles by the meshes' boxes must come to the same as looking at each. */
+static void boxes(const uint8_t *mem, uint32_t bytes, const KzStats *s) {
+    static KzBoxes all;
+    memset(&all, 0, sizeof all);
+    const size_t gb = s->groups * sizeof *groups, ib = s->indices * 2u;
+    KzGroup *before = malloc(gb + 1u), *right = malloc(gb + 1u);
+    uint16_t *ibefore = malloc(ib + 1u), *iright = malloc(ib + 1u);
+    assert(before && right && ibefore && iright);
+    memcpy(before, groups, gb); memcpy(ibefore, out.index, ib);
+    KzCull exact = { 0 };
+    kz_cull(&out, s, mem, bytes, 0x08000000u, NULL, &exact);
+    memcpy(right, groups, gb); memcpy(iright, out.index, ib);
+    for (int k = 0; k < 2; ++k) {
+        KzCull c = { 0 };
+        memcpy(groups, before, gb); memcpy(out.index, ibefore, ib);
+        kz_cull(&out, s, mem, bytes, 0x08000000u, &all, &c);
+        if (k) printf("  cull groups=%u known=%u scanned=%u triangles=%u looked=%u left_out=%u\n", c.groups, c.known, c.scanned, exact.looked, c.looked, c.left_out);
+        for (uint32_t i = 0; i < s->groups; ++i)
+            if (groups[i].count != right[i].count || memcmp(out.index + groups[i].first, iright + groups[i].first, groups[i].count * 2u))
+                { printf("  BOXES differ: group %u kind %u vtype %06x count %u, not %u\n", i, groups[i].kind, groups[i].vtype, groups[i].count, right[i].count); assert(0); break; }
+    }
+    memcpy(groups, before, gb); memcpy(out.index, ibefore, ib);
+    free(before); free(right); free(ibefore); free(iright);
+}
+
 static void recording(const char *path) {
     static const char *const miss[KZ_MISS_COUNT] = { "shade_map", "dst_alpha", "fix_color", "blend_op", "scissor", "mask", "logic", "color_test", "flat", "morph", "sprite_3d", "stencil_step", "blend_mix", "lod", "own_picture" };
     FILE *f = fopen(path, "rb");
@@ -215,6 +241,7 @@ static void recording(const char *path) {
     kz_group((const uint32_t *)(void *)mem, h[3], mem, h[1], 0x08000000u, h[6], 1, &work, &out, &s);
     printf("%s prims=%u groups=%u sprites=%u other=%u bad=%u overflow=%u split state=%u matrix=%u vertex=%u barrier=%u\n", path, s.prims, s.groups, s.sprites, s.other, s.bad_index, s.overflow, s.split_state, s.split_matrix, s.split_vertex, s.split_barrier);
     assert(!s.overflow);
+    boxes(mem, h[1], &s);
     uint64_t moved = 0;
     for (uint32_t i = 0; i < s.transfers; ++i) moved += (uint64_t)transfers[i].row * transfers[i].rows;
     printf("  transfers=%u bytes=%llu\n", s.transfers, (unsigned long long)moved);
