@@ -110,6 +110,9 @@ extern "C" {
     fn kz_live_draw(context: *mut gxm::Context, pixels: *mut *const c_void, number: *mut u32) -> i32;
     fn kz_live_numbers(numbers: *mut Numbers);
     fn kz_live_dump(path: *const u8);
+    fn kz_live_phase(n: u32);
+    fn kz_live_look();
+    fn kz_live_looked(to: *mut [[u32; 10]; 4]);
 }
 
 const SCE_O_APPEND: i32 = 0x0100;
@@ -381,6 +384,7 @@ unsafe extern "C" fn capture_thread(_args: u32, _argp: *mut c_void) -> i32 {
     let (mut bad_lists, mut unsaved) = (0, 0);
     let mut tried = false;
     loop {
+        kz_live_phase(1);
         let header = ring.header();
         if header.magic != event_ring::MAGIC || header.version != event_ring::VERSION {
             capturing = false;
@@ -451,6 +455,7 @@ unsafe extern "C" fn capture_thread(_args: u32, _argp: *mut c_void) -> i32 {
             ring.set_handled(reader.consumed());
             CONSUMED.store(reader.consumed(), Ordering::Relaxed);
         }
+        kz_live_phase(1);
         let mut numbers = Numbers::default();
         kz_live_numbers(&mut numbers);
         if lost || numbers.bad_lists != bad_lists || numbers.unsaved != unsaved {
@@ -461,6 +466,7 @@ unsafe extern "C" fn capture_thread(_args: u32, _argp: *mut c_void) -> i32 {
             }
             ring.request_ge_state();
         }
+        kz_live_phase(0);
         sys::sceKernelDelayThread(CAPTURE_POLL_US);
     }
 }
@@ -569,7 +575,13 @@ unsafe extern "C" fn report_thread(_args: u32, _argp: *mut c_void) -> i32 {
     let times = dump_times();
     let mut dumped = 0;
     loop {
-        sys::sceKernelDelayThread(if lines < 40 || (dumped < 4 && times[dumped] != 0) { 5_000_000 } else { 30_000_000 });
+        let wait = if lines < 40 || (dumped < 4 && times[dumped] != 0) { 5_000_000 } else { 30_000_000 };
+        let begun = sys::now_us();
+        while sys::now_us().wrapping_sub(begun) < wait {
+            // What the others are doing, about a thousand times a second.
+            sys::sceKernelDelayThread(1000);
+            kz_live_look();
+        }
         if dumped < 4 && times[dumped] != 0 && OPEN.load(Ordering::Acquire) && sys::now_us() as u64 / 1_000_000 >= times[dumped] as u64 {
             append(format_args!("t={} dump {}", sys::now_us() / 1000, dumped));
             kz_live_dump(DUMPS[dumped].as_ptr());
@@ -611,6 +623,9 @@ unsafe extern "C" fn report_thread(_args: u32, _argp: *mut c_void) -> i32 {
                     ms(0), ms(1), ms(2), ms(3), ms(4), ms(5), ms(6), ms(7), ms(8), ms(9)
                 ));
                 clocks_before = c;
+                let mut seen = [[0u32; 10]; 4];
+                kz_live_looked(&mut seen);
+                append(format_args!("  phases capture {:?} group {:?} cull {:?} draw {:?}", seen[0], seen[1], seen[2], seen[3]));
                 let mut bytes = [0u8; 400];
                 let mut line = TextBuffer::new(&mut bytes);
                 for k in 0..(n.scenes as usize).min(24) {

@@ -20,6 +20,7 @@
 #include <stddef.h>
 #include "../probes/app/probe_cpu.h"
 #include "kz_pass.h"
+#include "kz_phase.h"
 
 enum { KZ_WORLD = 1, KZ_VIEW = 2, KZ_PROJ = 4, KZ_TGEN = 8, KZ_BONE = 16, KZ_STATE = 32,
     KZ_PIXEL = 64, KZ_TEXTURE = 128, KZ_VERTEX = 256, KZ_LIGHT = 512 /* KZ_STATE's parts, by who reads them */ };

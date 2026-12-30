@@ -1047,6 +1047,7 @@ int kz_render_scene(const KzTarget *to, const KzMemory *mem, const KzOut *out, c
         }
         const int new_pixel = (todo & KZ_PIXEL) || ((todo & KZ_TEXTURE) && (own || from || was_own || p.own)) /* which channel it takes is part of the program's numbers */ || p.clear_stencil /* its value is in the vertices */ || p.held || p.brighter || p.twice || p.apart || p.split /* their last pass was special */ || (p.material && (todo & KZ_VERTEX));
         if (new_pixel) {
+            kz_render_at[1] = 7;
             ++c->states;
             kz_pixel(r, g->kind, &p);
             if (KZ_TRYING(KZ_TRY_NO_FOG)) p.fog = 0;
@@ -1184,6 +1185,7 @@ int kz_render_scene(const KzTarget *to, const KzMemory *mem, const KzOut *out, c
             sceGxmSetFragmentTexture(ctx, 0, &t);
             todo &= ~(uint32_t)KZ_TEXTURE;
             ++c->textures;
+            kz_render_at[1] = 1;
             if (to->timed) c->us_texture += (uint32_t)(sceKernelGetProcessTimeWide() - a);
         }
         const uint32_t end = kz_depth_end(r, &p, g->vtype, base, g->step, out->index + g->first, g->count);
@@ -1191,6 +1193,7 @@ int kz_render_scene(const KzTarget *to, const KzMemory *mem, const KzOut *out, c
         was_end = end;
         if (todo & (KZ_VERTEX | KZ_WORLD | KZ_VIEW | KZ_PROJ | KZ_TGEN)) {
             const uint64_t a = to->timed ? sceKernelGetProcessTimeWide() : 0;
+            kz_render_at[1] = 5;
             v.turned = turned; v.half[0] = mid[0]; v.half[1] = mid[1]; v.late = kz_late(r, &p, g->vtype, i, stats->groups);
             kz_vertex(r, out->pool + g->matrices, &p, &v);
             v.draw[9][1] = flat ? 1.0f : 0.0f;
@@ -1239,6 +1242,7 @@ int kz_render_scene(const KzTarget *to, const KzMemory *mem, const KzOut *out, c
                 screen = 2;
             }
         }
+        kz_render_at[1] = 6;
         const Vertex *vp = vertex(vtype, step, &v, &rc);
         if (!vp) goto end;
         if (vp->vp != held_vp) { sceGxmSetVertexProgram(ctx, vp->vp); held_vp = vp->vp; ++c->vertex_programs; }

@@ -11,5 +11,5 @@ python3 "$DIR/gen_shaders.py" "$DIR/shaders" "$OUT/kz_shaders.h"
 # texconv.c: see build.sh. The plugin has no C library, so no call may turn into one it lacks.
 arm-vita-eabi-gcc -std=c11 -O3 -fno-optimize-sibling-calls -fno-tree-vectorize -mcpu=cortex-a9 -marm -mfpu=neon -Wall -Wextra -Werror -DKZ_TEX_NEON -c "$DIR/texconv.c" -o "$OUT/texconv.o"
 for f in kz_live kz_render kz_texfast; do
-    arm-vita-eabi-gcc -std=gnu11 -O2 -ftree-vectorize -mcpu=cortex-a9 -mfpu=neon -fno-math-errno -Wall -Wextra -Werror -I"$DIR" -I"$OUT" -I"$DIR/../probes/app" -c "$DIR/$f.c" -o "$OUT/$f.o"
+    arm-vita-eabi-gcc -std=gnu11 -O2 -ftree-vectorize -mcpu=cortex-a9 -mfpu=neon -fno-math-errno -Wall -Wextra -Werror -DKZ_PHASES -I"$DIR" -I"$OUT" -I"$DIR/../probes/app" -c "$DIR/$f.c" -o "$OUT/$f.o"
 done

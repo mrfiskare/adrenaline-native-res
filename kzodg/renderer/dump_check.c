@@ -91,7 +91,9 @@ int main(int n, char **a) {
     }
     for (uint32_t i = 0, shown = 0, last = ~0u; i < s.groups; ++i) { /* every draw with a picture in video memory as its texture, and the first two after it */
         const uint32_t *r = my_pool + mine[i].state;
-        const int reads = (r[0x1e] & 1u) && !(r[0xd3] & 1u) && (r[0xa8] & 0x0f0000u) == 0x040000u;
+        int reads = 0; /* a picture of this frame, not one the game has brought there */
+        for (uint32_t k = 0; k < plan.passes && (r[0x1e] & 1u) && !(r[0xd3] & 1u) && (r[0xa8] & 0x0f0000u) == 0x040000u; ++k)
+            reads |= (r[0xa0] & 0x1ffff0u) - plan.pass[k].target < plan.pass[k].stride * kz_pass_wide(plan.pass[k].psm) * plan.pass[k].h;
         if (reads) last = i;
         if (last == ~0u || i - last > 2u || shown++ > 60u) continue;
         printf("STATE group %u at %u kind %u vtype %06x count %u of %u aux %u:", i, mine[i].at, mine[i].kind, mine[i].vtype, mine[i].count, given[i], mine[i].aux);
@@ -127,6 +129,34 @@ int main(int n, char **a) {
     /* What the Vita was to draw, with its own numbers. `flat`: drawn as if all corners were in front. */
     KzOut t = o;
     t.groups = theirs; t.index = their_index; t.pool = their_pool; t.corner = their_corner; t.corner_cap = h[7];
+    /* What lies over the picture: every flat draw that spans most of it, and the frame's last draws. */
+    for (uint32_t i = 0; i < h[4]; ++i) {
+        const KzGroup *g = &theirs[i];
+        const uint32_t *const r = their_pool + g->state;
+        float lo[2] = { 1e9f, 1e9f }, hi[2] = { -1e9f, -1e9f }, depth = 0;
+        uint32_t color = 0, room = h[7] - g->base;
+        if ((g->vtype >> 23 & 1u) && g->count) {
+            const uint8_t *const base = g->kind == KZ_TRIANGLES ? kz_there(&t, ram, h[1], h[10], g->base, &room) : their_corner + g->base;
+            KzFormat f; kz_format(g->vtype, &f);
+            for (uint32_t k = 0; base && k < g->count; ++k) {
+                const uint32_t at = (uint32_t)their_index[g->first + k] * g->step;
+                if (at + g->size > room) break;
+                for (uint32_t j = 0; j < 3u; ++j) {
+                    float v = 0;
+                    if (f.unit[3] == 4u) memcpy(&v, base + at + f.position + j * 4u, 4);
+                    else if (f.unit[3] == 2u) { int16_t n1; memcpy(&n1, base + at + f.position + j * 2u, 2); v = j == 2u ? (float)(uint16_t)n1 : n1; }
+                    if (j == 2u) depth = v; else { if (v < lo[j]) lo[j] = v; if (v > hi[j]) hi[j] = v; }
+                }
+                if (f.color != 0xffffu) memcpy(&color, base + at + f.color, (g->vtype >> 2 & 7u) == 7u ? 4 : 2);
+            }
+        }
+        const int big = hi[0] - lo[0] >= 240.0f && hi[1] - lo[1] >= 136.0f;
+        if (!big && i + 24u < h[4]) continue;
+        printf("OVER group %u of %u at %u kind %u vtype %06x count %u aux %u from %.0f,%.0f to %.0f,%.0f depth %.0f color %08x:", i, h[4], g->at, g->kind, g->vtype, g->count, g->aux, lo[0], lo[1], hi[0], hi[1], depth, color);
+        static const uint8_t names[] = { 0xd3, 0x1e, 0xa0, 0xa8, 0xc3, 0xc9, 0x55, 0x58, 0x21, 0xdf, 0xe0, 0xe1, 0x22, 0xdb, 0x23, 0xde, 0xe7, 0x24, 0xdc, 0x1f, 0x9c, 0xd2, 0xd4, 0xd5, 0xe8, 0xe9 };
+        for (uint32_t k = 0; k < sizeof names; ++k) printf(" %02x=%06x", names[k], r[names[k]]);
+        printf("\n");
+    }
     uint32_t bad = 0, near = 0, wide = 0;
     listed = 0;
     for (uint32_t i = 0; i < h[4]; ++i) {

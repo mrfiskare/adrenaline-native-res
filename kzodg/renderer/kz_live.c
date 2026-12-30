@@ -99,6 +99,7 @@ void kz_live_save(uint32_t context) { save(context); }
 void kz_live_restore(uint32_t context) { restore(context); }
 static void walk(void) {
     const uint32_t a = now();
+    KZ_PHASE(KZ_AT_CAPTURE, 2);
     while (S.queued) {
         S.flat.calleds = S.calleds;
         KzList *const l = &S.queue[0].l;
@@ -113,6 +114,7 @@ static void walk(void) {
         memmove(&S.queue[0], &S.queue[1], S.queued * sizeof S.queue[0]);
     }
     S.us_walk += now() - a;
+    KZ_PHASE(KZ_AT_CAPTURE, 1);
 }
 void kz_live_reset(void) {
     memset(&S.ge, 0, sizeof S.ge);
@@ -153,6 +155,7 @@ void kz_live_flip(uint32_t address) {
     for (uint32_t i = 0; i < S.queued; ++i) S.queue[i].l.paused = 0;
     walk();
     if (!S.walked) return; /* the same picture once more */
+    KZ_PHASE(KZ_AT_CAPTURE, 8);
     kz_keep_over(S.keep, S.m.ram, KZ_RAM_BASE); S.n.rewritten = S.keep->rewritten;
     Flat *f = &S.lists[S.walking];
     f->count = S.flat.words; f->target = address & 0x1fffffu; f->number = ++S.number; f->bad = S.list_bad; f->us = S.us_walk; f->at = now();
@@ -164,6 +167,7 @@ void kz_live_flip(uint32_t address) {
     S.walking = old & 0xffu;
     S.calleds = 0;
     next_flat();
+    KZ_PHASE(KZ_AT_CAPTURE, 1);
 }
 void kz_live_vram(uint32_t used[64]) {
     for (uint32_t i = 0; i < 64u; ++i) used[i] = __atomic_exchange_n(&S.vram_used[i], 0u, __ATOMIC_RELAXED);
@@ -230,8 +234,11 @@ static int culling(SceSize bytes, void *data) {
             const uint32_t have = __atomic_load_n(&S.done, __ATOMIC_ACQUIRE), to = have & ~KZ_ALL_DONE;
             if (to - at >= BATCH || (to > at && (have & KZ_ALL_DONE))) { /* each time costs its view anew, and each wait a turn of the core */
                 const uint32_t a = now();
+                KZ_PHASE(KZ_AT_CULL, 1);
                 kz_cull_part_of(&out, at, to, S.m.ram, S.m.ram_bytes, KZ_RAM_BASE, S.boxes, &c);
+                KZ_PHASE(KZ_AT_CULL, 5);
                 hand_over(s, at, to);
+                KZ_PHASE(KZ_AT_CULL, 0);
                 busy += now() - a;
                 at = to;
             } else if (have & KZ_ALL_DONE) break;
@@ -326,13 +333,18 @@ static int grouping(SceSize bytes, void *data) {
         S.done = 0; S.looking = s;
         sceKernelSignalSema(S.look, 1);
         const KzVertices memory = { S.m.ram, s->kept, KZ_RAM_BASE, S.m.ram_bytes, KZ_OWN_BASE, KEPT };
+        KZ_PHASE(KZ_AT_GROUP, 1);
         kz_plan(&s->plan, &S.uploads, f->words, f->count, f->target, &memory);
         S.n.us_plan = now() - a;
+        KZ_PHASE(KZ_AT_GROUP, 2);
         kz_group(f->words, f->count, S.m.ram, S.m.ram_bytes, KZ_RAM_BASE, f->target, 1, &S.work, &s->out, &s->stats);
         __atomic_store_n(&S.done, S.done | KZ_ALL_DONE, __ATOMIC_RELEASE); /* also when it gave up */
+        KZ_PHASE(KZ_AT_GROUP, 0);
         sceKernelWaitSema(S.looked, 1, NULL);
         s->out.done = NULL;
+        KZ_PHASE(KZ_AT_GROUP, 4);
         memcpy(s->corner, S.corners, s->stats.corner_bytes);
+        KZ_PHASE(KZ_AT_GROUP, 5);
         s->out.index = s->index; s->out.corner = s->corner;
         s->number = f->number; s->at = f->at;
         uint32_t drawn = 0;
@@ -348,6 +360,7 @@ static int grouping(SceSize bytes, void *data) {
         if (__atomic_load_n(&D.wanted, __ATOMIC_ACQUIRE) && s->ours) { dump(f, s); __atomic_store_n(&D.wanted, 0u, __ATOMIC_RELEASE); }
         S.n.words = f->count; S.n.groups = s->stats.groups; S.n.indices = s->stats.indices; S.n.pool = s->stats.pool_words; S.n.corners = s->stats.corner_bytes;
         S.n.us_walk = f->us; S.n.us_group = now() - a;
+        KZ_PHASE(KZ_AT_GROUP, 0);
         const uint32_t old = __atomic_exchange_n(&S.slot_box, S.grouping_slot | FRESH, __ATOMIC_ACQ_REL);
         S.grouping_slot = old & 0xffu;
     }
@@ -460,6 +473,17 @@ int kz_live_draw_open(SceGxmShaderPatcher *patcher) {
     S.opened = 1;
     return 0;
 }
+
+#ifdef KZ_PHASES
+volatile uint8_t kz_phase_now[KZ_THREADS];
+static uint32_t phase_seen[KZ_THREADS][KZ_PHASE_KINDS]; /* the looking thread's */
+void kz_live_phase(uint32_t n) { kz_phase_now[KZ_AT_CAPTURE] = (uint8_t)n; }
+void kz_live_look(void) {
+    kz_phase_now[KZ_AT_DRAW] = (uint8_t)kz_render_at[1];
+    for (uint32_t t = 0; t < KZ_THREADS; ++t) if (kz_phase_now[t] < KZ_PHASE_KINDS) ++phase_seen[t][kz_phase_now[t]];
+}
+void kz_live_looked(uint32_t to[KZ_THREADS][KZ_PHASE_KINDS]) { memcpy(to, phase_seen, sizeof phase_seen); memset(phase_seen, 0, sizeof phase_seen); }
+#endif
 
 int kz_live_draw(SceGxmContext *ctx, const void **pixels, uint32_t *number) {
     if (!S.opened) return -1;

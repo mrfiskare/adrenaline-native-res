@@ -83,7 +83,9 @@ static inline uint32_t kz_keep_sample(const uint8_t *p, uint32_t bytes, uint32_t
 }
 /* Whether a place read the same the last time it was asked about; notes what it reads now. */
 static inline int kz_keep_same(KzKeep *k, uint32_t a, const uint8_t *p, uint32_t bytes, uint32_t looks) {
+    KZ_PHASE(KZ_AT_CAPTURE, 5);
     const uint32_t sample = kz_keep_sample(p, bytes, looks);
+    KZ_PHASE(KZ_AT_CAPTURE, 2);
     const uint32_t what = a ^ bytes * 0x85ebca6bu; /* one draw may take more of the same vertices than another */
     /* Eight places to choose from: draws that share one would push each other out in every frame. */
     const uint32_t mixed = (what ^ what >> 15) * 0x9e3779b1u, set = (((mixed ^ mixed >> 13) * 0xc2b2ae35u) >> 21) * 8u;
@@ -108,7 +110,9 @@ static inline void kz_keep_again(KzKeep *k, const uint8_t *ram, uint32_t ram_bas
     k->waited = 0;
     if (!k->end || k->from < ram_base) return;
     const uint32_t bytes = k->end - k->from, looks = bytes >= 256u ? 16u : 8u;
+    KZ_PHASE(KZ_AT_CAPTURE, 4);
     if (kz_keep_sample(ram + (k->from - ram_base), bytes, looks) != kz_keep_sample(k->room + k->to, bytes, looks)) { k->end = 0; ++k->rewritten; }
+    KZ_PHASE(KZ_AT_CAPTURE, 2);
 }
 /* The frame is whole: does what was left in its place still stand there? */
 static inline void kz_keep_over(KzKeep *k, const uint8_t *ram, uint32_t ram_base) {
@@ -162,6 +166,7 @@ static inline uint32_t kz_keep_copy(KzKeep *k, uint32_t a, uint32_t bytes, const
         if (to > k->bytes || bytes > k->bytes - to) { ++k->full; return 0; }
         k->from = a; k->to = to;
     }
+    KZ_PHASE(KZ_AT_CAPTURE, 6);
     while (at < end) {
         uint32_t len = end - at;
         const KzMoved *m;
@@ -175,6 +180,7 @@ static inline uint32_t kz_keep_copy(KzKeep *k, uint32_t a, uint32_t bytes, const
         k->copied += len;
         at += len;
     }
+    KZ_PHASE(KZ_AT_CAPTURE, 2);
     k->end = end;
     k->used = k->to + (end - k->from);
     return KZ_OWN_BASE + to;

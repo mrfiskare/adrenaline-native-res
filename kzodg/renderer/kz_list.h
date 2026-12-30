@@ -195,7 +195,9 @@ static inline KzWalk kz_walk(KzList *l, KzFlat *f, const uint8_t *ram, uint32_t 
         if (!from || bytes < 4u) KZ_WALK_END(KZ_BAD_ADDRESS);
         count = bytes / 4u;
         if (n + 5u * count > f->room) KZ_WALK_END(KZ_NO_ROOM); /* an address may need a BASE before it */
+        KZ_PHASE(KZ_AT_CAPTURE, 3);
         const uint32_t *w = (const uint32_t *)(const void *)kz_near_copy((uint8_t *)near, sizeof near, from, count * 4u);
+        KZ_PHASE(KZ_AT_CAPTURE, 2);
         for (uint32_t k = 0; k < f->calleds; ++k) if (f->called[k].address == l->pc) {
             w = memcpy(near, f->called[k].words, 12);
             if (count > 3u) count = 3u;
@@ -234,7 +236,9 @@ static inline KzWalk kz_walk(KzList *l, KzFlat *f, const uint8_t *ram, uint32_t 
             if (kinds[op] == COPY) {
                 ge->regs[op] = out[n++] = word;
                 if (!f->keep) continue;
+                KZ_PHASE(KZ_AT_CAPTURE, 7);
                 kz_keep_transfer(f->keep, ge->regs, word, ram, ram_base, ram_bytes);
+                KZ_PHASE(KZ_AT_CAPTURE, 2);
                 count = i + 1u; next = pc + 4u; /* what comes next may be what was copied */
                 break;
             }

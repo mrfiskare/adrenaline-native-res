@@ -194,6 +194,7 @@ static inline int kz_mesh_read(KzMeshes *all, KzMesh *m, const KzGroup *g, const
     const uint32_t most = (count / (KZ_PART * 3u) + 1u) * head + count * stride;
     float low[3] = { 1e30f, 1e30f, 1e30f }, high[3] = { -1e30f, -1e30f, -1e30f };
     int good = count && most <= KZ_MESH_WORDS;
+    KZ_PHASE(KZ_AT_CULL, g->base < KZ_OWN_BASE ? 3 : 6);
     m->usable = 0; m->round = KZ_NO_PLACE;
     if (!good) return 0;
     if (all->used + most > KZ_MESH_WORDS) { ++all->round; all->used = 0; }
@@ -371,6 +372,7 @@ static inline void kz_cull_part_of(const KzOut *out, uint32_t from, uint32_t to,
         const uint32_t *r = out->pool + g->state;
         const int clips = (int)(r[0x1c] & 1u);
         uint16_t *index = out->index + g->first;
+        KZ_PHASE(KZ_AT_CULL, 1);
         uint32_t n = 0;
         ++c->groups;
         if (!meshes || g->kind == KZ_SPRITES || g->kind == KZ_LINES) {
@@ -434,8 +436,10 @@ static inline void kz_cull_part_of(const KzOut *out, uint32_t from, uint32_t to,
             const uint32_t used = meshes->used;
             const float add = v.bones ? 0.03001f : 1e-5f;
             KzMesh made = { 0 }, *mesh = &made; /* triangles made for this picture alone are not kept */
+            KZ_PHASE(KZ_AT_CULL, 2);
             if (g->kind == KZ_TRIANGLES && g->base < KZ_OWN_BASE) mesh = kz_mesh(meshes, g, &v, base, room, index, c);
             else if (kz_mesh_read(meshes, &made, g, &v, base, room, index) && meshes->used >= used) meshes->used = made.parts;
+            KZ_PHASE(KZ_AT_CULL, 1);
             int fits = 0;
             if (mesh->usable && (fits = kz_box_fits(&mesh->box, side, bones, add, clips)) != 0) {
                 ++c->known;
@@ -444,6 +448,7 @@ static inline void kz_cull_part_of(const KzOut *out, uint32_t from, uint32_t to,
                 continue;
             }
             if (mesh->usable && mesh->round != meshes->round) kz_mesh_read(meshes, mesh, g, &v, base, room, index); /* its parts are gone */
+            KZ_PHASE(KZ_AT_CULL, 4);
             if (mesh->usable) {
                 const uint32_t stride = 3u + v.bones;
                 uint8_t code[KZ_PART * 3];
@@ -502,9 +507,11 @@ static inline void kz_cull_part_of(const KzOut *out, uint32_t from, uint32_t to,
                 }
                 g->count = n;
                 g->near = near == ~0u ? 0u : near; g->near_end = near_end;
+                KZ_PHASE(KZ_AT_CULL, 1);
                 continue;
             }
         }
+        KZ_PHASE(KZ_AT_CULL, 7);
         KzCullCorner kept[64];
         uint32_t name[64];
         memset(name, 255, sizeof name);

@@ -54,5 +54,9 @@ int kz_live_draw_open(SceGxmShaderPatcher *patcher);
 int kz_live_draw(SceGxmContext *ctx, const void **pixels, uint32_t *number);
 
 void kz_live_numbers(KzLiveNumbers *n);
+/* Where the time goes (kz_phase.h). One thread looks, about once a millisecond, and asks for what it has seen. */
+void kz_live_phase(uint32_t n);                     /* "list": 1 between two calls, 0 while it waits */
+void kz_live_look(void);
+void kz_live_looked(uint32_t to[4][10]);
 void kz_live_dump(const char *path);                /* the next whole frame, its memory and its groups go to this file, once */
 #endif
