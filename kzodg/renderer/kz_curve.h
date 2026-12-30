@@ -4,6 +4,10 @@
  * divisions[1] pieces. Included by kz_group.h. */
 #pragma once
 
+#ifdef __ARM_NEON
+#include <arm_neon.h>
+#endif
+
 enum { KZ_CURVE_SIDE = 1024, KZ_CURVE_POINTS = 1024 }; /* most rows or columns of corners; most control points */
 
 typedef struct { uint16_t at; float w[4], d[4], u; } KzBasis; /* the first of its four control points, their shares, those of the slope, the place in patches */
@@ -105,6 +109,19 @@ static inline void kz_curve_corners(const KzCurve *s, uint32_t points_across, ui
         for (uint32_t x = 0; x < points_across; ++x) {
             const KzControl *p = &s->point[v->at * points_across + x];
             float *o = (float *)&row[x];
+#ifdef __ARM_NEON
+            float32x4_t uv_color = vdupq_n_f32(0.0f), color_place = vdupq_n_f32(0.0f);
+            float place2 = 0.0f;
+            slope[x][0] = slope[x][1] = slope[x][2] = 0.0f;
+            for (uint32_t j = 0; j < 4u; ++j, p += points_across) {
+                const float *in = (const float *)p;
+                uv_color = vmlaq_n_f32(uv_color, vld1q_f32(in), v->w[j]);
+                color_place = vmlaq_n_f32(color_place, vld1q_f32(in + 4), v->w[j]);
+                place2 += v->w[j] * in[8];
+                for (int k = 0; k < 3; ++k) slope[x][k] += v->d[j] * p->place[k];
+            }
+            vst1q_f32(o, uv_color); vst1q_f32(o + 4, color_place); o[8] = place2;
+#else
             for (int k = 0; k < 9; ++k) o[k] = 0.0f;
             slope[x][0] = slope[x][1] = slope[x][2] = 0.0f;
             for (uint32_t j = 0; j < 4u; ++j, p += points_across) {
@@ -112,11 +129,24 @@ static inline void kz_curve_corners(const KzCurve *s, uint32_t points_across, ui
                 for (int k = 0; k < 9; ++k) o[k] += v->w[j] * in[k];
                 for (int k = 0; k < 3; ++k) slope[x][k] += v->d[j] * p->place[k];
             }
+#endif
         }
         for (uint32_t x = 0; x < across; ++x, to += size) {
             const KzBasis *u = &s->across[x];
             float o[9] = { 0 };
+#ifdef __ARM_NEON
+            float32x4_t uv_color = vdupq_n_f32(0.0f), color_place = vdupq_n_f32(0.0f);
+            float place2 = 0.0f;
+            for (uint32_t j = 0; j < 4u; ++j) {
+                const float *in = (const float *)&row[u->at + j];
+                uv_color = vmlaq_n_f32(uv_color, vld1q_f32(in), u->w[j]);
+                color_place = vmlaq_n_f32(color_place, vld1q_f32(in + 4), u->w[j]);
+                place2 += u->w[j] * in[8];
+            }
+            vst1q_f32(o, uv_color); vst1q_f32(o + 4, color_place); o[8] = place2;
+#else
             for (uint32_t j = 0; j < 4u; ++j) { const float *in = (const float *)&row[u->at + j]; for (int k = 0; k < 9; ++k) o[k] += u->w[j] * in[k]; }
+#endif
             if (!(vt & 3u)) { o[0] = u->u; o[1] = v->u; }
             if (f.texcoord != 0xffffu) memcpy(to + f.texcoord, o, 8);
             if (f.color != 0xffffu) for (int k = 0; k < 4; ++k) to[f.color + k] = (uint8_t)(o[2 + k] <= 0.0f ? 0.0f : o[2 + k] >= 255.0f ? 255.0f : o[2 + k] + 0.5f);

@@ -7,6 +7,7 @@
 #include "../probes/app/probe_common.h"
 #include "kz_cull.h"
 #include "kz_render.h"
+#include <malloc.h>
 #include <psp2/io/fcntl.h>
 #include <psp2/kernel/processmgr.h>
 #include <psp2/kernel/threadmgr.h>
@@ -50,6 +51,7 @@ static struct {
     uint32_t done;                /* KzOut.done */
     uint32_t cull_us[128];
     uint16_t *scratch;            /* the grouping thread's indices */
+    uint8_t *corners;             /* and the vertices it makes: both read back, so in memory that is cached */
     KzMeshes *boxes;               /* the grouping thread's */
     int fill;                     /* the list never clears the color: starts from black, as recorded */
 } S;
@@ -91,10 +93,11 @@ static void cull(Slot *s) {
 /* The indices are made in memory that is cached, and copied to the GPU's once. */
 static void copy_indices(Slot *s) {
     memcpy(s->index.ptr, S.scratch, s->stats.indices * 2u);
+    memcpy(s->corner.ptr, S.corners, s->stats.corner_bytes); s->out.corner = s->corner.ptr;
     s->out.index = s->index.ptr;
 }
 static void group(Slot *s) {
-    s->out.index = S.scratch;
+    s->out.index = S.scratch; s->out.corner = S.corners;
     memcpy(s->list, S.ram.ptr, S.h.words * 4u); /* the PSP's memory is not cached: read once */
     kz_group(s->list, S.h.words, S.ram.ptr, S.h.memory, KZ_RAM_BASE, S.h.address, 1, &s->work, &s->out, &s->stats);
     cull(s);
@@ -102,7 +105,7 @@ static void group(Slot *s) {
 }
 /* The same with the third core, which goes through the groups while they are made. */
 static void group_on_two(Slot *s) {
-    s->out.index = S.scratch;
+    s->out.index = S.scratch; s->out.corner = S.corners;
     S.done = 0; s->out.done = &S.done; S.looking = s;
     sceKernelSignalSema(S.look, 1);
     memcpy(s->list, S.ram.ptr, S.h.words * 4u);
@@ -186,12 +189,12 @@ static int load(const char *path) {
     rc = probe_alloc_block("kz-ram", S.h.memory + 256u, PROBE_MEM_MAIN_RW, &S.ram, NULL);
     if (rc) goto done;
     rc = -3;
-    S.scratch = malloc(INDICES * 2u);
+    S.scratch = malloc(INDICES * 2u); S.corners = memalign(64, CORNERS);
     S.boxes = calloc(1, sizeof *S.boxes);
     S.vram = malloc(KZ_VRAM); S.vram_start = malloc(KZ_VRAM);
     S.writes = malloc(S.h.writes * sizeof(KzWrite) + 1u); S.blobs = malloc(S.h.blobs + 1u);
     S.reference = malloc(480u * 272u * 4u); S.picture = malloc(KZ_W * KZ_H * 4u);
-    if (!S.scratch || !S.boxes || !S.vram || !S.vram_start || !S.writes || !S.blobs || !S.reference || !S.picture) goto done;
+    if (!S.scratch || !S.corners || !S.boxes || !S.vram || !S.vram_start || !S.writes || !S.blobs || !S.reference || !S.picture) goto done;
     if (part(fd, S.ram.ptr, S.h.memory) || part(fd, S.writes, S.h.writes * (uint32_t)sizeof(KzWrite)) || part(fd, S.blobs, S.h.blobs)
         || part(fd, S.vram_start, KZ_VRAM) || part(fd, S.reference, 480u * 272u * 4u)) goto done;
     memcpy(S.vram, S.vram_start, KZ_VRAM);
@@ -244,7 +247,7 @@ static void close_all(void) {
         if (s->uniforms.ptr) probe_free_block(&s->uniforms);
         free(s->groups); free(s->pool); free(s->transfers); free(s->list);
     }
-    free(S.scratch); free(S.boxes); free(S.vram); free(S.vram_start); free(S.writes); free(S.blobs); free(S.reference); free(S.picture);
+    free(S.scratch); free(S.corners); free(S.boxes); free(S.vram); free(S.vram_start); free(S.writes); free(S.blobs); free(S.reference); free(S.picture);
     memset(&S, 0, sizeof S);
 }
 
@@ -426,7 +429,7 @@ static int run(const char *tag, const char *path, uint32_t picture, int once) {
         for (unsigned k = 0; k < reps; ++k) {
             W.check = (uint32_t)check; W.rep = k; STEP_AT(1);
             a = now(); memcpy(s->list, S.ram.ptr, S.h.words * 4u); us[0][k] = now() - a;
-            s->out.index = S.scratch;
+            s->out.index = S.scratch; s->out.corner = S.corners;
             a = now(); kz_group(s->list, S.h.words, S.ram.ptr, S.h.memory, KZ_RAM_BASE, S.h.address, 1, &s->work, &s->out, &s->stats); us[1][k] = now() - a;
             STEP_AT(2);
             KzCull left = { 0 };

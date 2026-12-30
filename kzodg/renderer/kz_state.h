@@ -45,6 +45,7 @@ typedef struct {
     uint32_t missing;
 } KzPixel;
 
+enum { KZ_LIT_BY = 92 };
 typedef struct {
     uint8_t lights, bones, narrow, texgen, clip; /* the vertex program */
     uint8_t draw_vectors, light_vectors;
@@ -52,6 +53,8 @@ typedef struct {
     uint8_t turned;                      /* set before kz_vertex(): the frame's near plane is the depth 65535 */
     uint8_t cut;                         /* set before kz_vertex(): some triangle has a corner behind the near plane */
     float late;                          /* set before kz_vertex(), by kz_late() */
+    uint8_t same_light;                  /* `light` is what the last kz_vertex() left */
+    uint32_t lit_by[KZ_LIT_BY];          /* what it was made of, but the world matrix; all 0: nothing yet */
     float depth[2];                      /* GXM's viewport: depth = depth[0] + depth[1] * z / w */
     float draw[20][4], light[37][4];
 } KzVertex;
@@ -511,7 +514,7 @@ static inline void kz_vertex(const uint32_t *r, const uint32_t *m, const KzPixel
     v->draw_vectors = v->texgen ? 20u : v->clip ? 19u : 14u;
     v->depth[0] = v->turned ? 0.75f : 0.25f; v->depth[1] = 0.25f;
     d[12][3] = KZ_FAR_OFF; d[11][3] = -KZ_FAR_OFF; /* no end of the depth range within reach */
-    v->light_vectors = 0;
+    v->same_light = 0;
 
     float world[3][4], view[3][4], vw[3][4];
     if (through) {
@@ -636,6 +639,19 @@ static inline void kz_vertex(const uint32_t *r, const uint32_t *m, const KzPixel
 
     if (through || !(r[0x17] & 1u) || p->clear) return;
     float (*l)[4] = v->light;
+    /* Most draws only move the model, or its texture: the lights shine as they did. */
+    uint32_t by[KZ_LIT_BY] = { 1u | (uint32_t)(ct != 0u) << 1 | (uint32_t)p->textured << 2 };
+    memcpy(&by[1], &p->uniform[1][3], 4);
+    memcpy(by + 2, r + 0x17, 5u * 4u); by[7] = r[0x51];
+    memcpy(by + 8, r + 0x53, 72u * 4u); /* up to 0x9a */
+    memcpy(by + 80, m + 12, 48);
+    if (!memcmp(by, v->lit_by, sizeof by)) {
+        v->same_light = !memcmp(l, world, sizeof world);
+        if (!v->same_light) memcpy(l, world, sizeof world);
+        v->lights = v->light_vectors == 37u ? 2u : 1u;
+        return;
+    }
+    memcpy(v->lit_by, by, sizeof by);
     memset(l, 0, sizeof v->light);
     memcpy(l, world, sizeof world);
     uint32_t kinds[4], far = 0;

@@ -256,3 +256,36 @@ vertex stream +3.5, texture +0.4; all of them 21.4, with a precomputed draw 16.9
   Dominator frame gave no picture twice with others running beside it, and drew the
   same as before in four runs on its own.
 - The race's check value in the cloud is ee062842 (4,889 far pixels) since 8901e5b.
+
+### Eleventh build, 30 December: shared vertex streams
+
+326b496 (`50004476`), 333/222/222/111, finished cleanly. In brackets run 10, for God
+of War run 8.
+
+| ms | God of War | Race | Ridge Racer | God Eater 2 | Driver |
+|---|---|---|---|---|---|
+| Two cores, per picture | 43.2 (43.9) | 31.3 (33.7) | 16.6 (15.2) | 26.9 (27.2) | 75.1 (75.4) |
+| Three cores, per picture | 43.6 (44.2) | 31.9 (34.2) | 16.6 (15.2) | 16.0 (16.2) | 61.7 (62.1) |
+| Group alone | 17.9 | 13.3 | 3.4 | 12.1 | 43.2 |
+| Triangle check alone | 11.7 | 8.7 | 3.0 | 11.1 | 24.0 |
+| Issue alone, textures trusted | 38.5 (39.1) | 24.5 (26.5) | 4.3 (4.6) | 6.4 (6.8) | 39.7 (42.6) |
+| GPU | 21.8 | 22.8 | 18.1 (16.7) | 16.6 | 26.6 |
+
+- Ridge Racer's HUD is there: 8,131 far pixels, 18,033 before. It costs 1.4 ms of GPU.
+- No other picture changed, but 18 pixels in Driver.
+
+After this run, NOT measured yet:
+- Curves weighted with NEON (Codex, 5287c76).
+- Vertices we make ourselves are kept in cached memory while they are checked, and
+  copied to the GPU's once.
+- Lights are worked out and sent only when they change: God of War 390 to 118 times
+  a picture, Driver 994 to 395.
+- A game's indices, and vertices this CPU has to read, are fetched in one go: an
+  uncached byte costs as much as a burst. Driver mixes about 2,400 a picture.
+- 615 frames in Vita3K: 358 right, as before.
+
+Codex's other patches, not taken: reading the list in place (its words are uncached,
+the copy costs 3.3 ms for the race's whole list), page versions of video memory (24 KiB
+fewer bytes checked in God of War, none in the race or Driver, and in a game the PSP's
+chip writes there unseen), reading copied textures from their source (in a game the
+PSP's chip makes those copies, they cost us nothing).

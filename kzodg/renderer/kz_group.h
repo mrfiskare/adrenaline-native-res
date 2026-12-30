@@ -223,7 +223,24 @@ typedef struct {
     uint8_t is_changed[256];
     uint8_t changed[KZ_MAX_CHANGED];
     KzCurve curve;
+    uint8_t index[16384 + 8] __attribute__((aligned(8))), vertices[65536 + 8] __attribute__((aligned(8))); /* the game's, for this CPU: see kz_near_copy() */
 } KzWork;
+
+/* The PSP's memory is not cached for this CPU, and a byte of it costs as much as a burst. */
+static inline void kz_fetch(uint8_t *to, const uint8_t *from, uint32_t bytes) {
+#ifdef __arm__
+    if (!(((uintptr_t)to | (uintptr_t)from) & 7u)) for (; bytes >= 64u; bytes -= 64u)
+        __asm__ volatile("vldmia %0!, {d0-d7}\n\tvstmia %1!, {d0-d7}" : "+r"(from), "+r"(to) : : "d0", "d1", "d2", "d3", "d4", "d5", "d6", "d7", "memory");
+#endif
+    memcpy(to, from, bytes);
+}
+/* What will be read piece by piece, brought near at once. As it is where it doesn't fit. */
+static inline const uint8_t *kz_near_copy(uint8_t *room, uint32_t room_bytes, const uint8_t *from, uint32_t bytes) {
+    const uint32_t lead = (uint32_t)((uintptr_t)from & 7u); /* both 8 bytes aligned; before it lies more of the same memory */
+    if (bytes > room_bytes - 8u) return from;
+    kz_fetch(room, from - lead, bytes + lead);
+    return room + lead;
+}
 
 static inline void kz_group(const uint32_t *list, uint32_t words, const uint8_t *mem, uint32_t mem_len,
                              uint32_t ram_base, uint32_t target, int small_step,
@@ -325,7 +342,7 @@ static inline void kz_group(const uint32_t *list, uint32_t words, const uint8_t 
         if (it) {
             const uint32_t bytes = cnt * (it == 1u ? 1u : 2u), off = iaddr - ram_base;
             if (it == 3u || iaddr < ram_base || off > mem_len || bytes > mem_len - off || (it == 2u && (off & 1u))) { stats->bad_index++; continue; }
-            ip = mem + off;
+            ip = kz_near_copy(work->index, sizeof work->index, mem + off, bytes);
             most = 0;
             if (it == 1u) { for (uint32_t k = 0; k < cnt; ++k) if (ip[k] > most) most = ip[k]; }
             else { const uint16_t *p = (const uint16_t *)(const void *)ip; for (uint32_t k = 0; k < cnt; ++k) if (p[k] > most) most = p[k]; }
@@ -340,7 +357,7 @@ static inline void kz_group(const uint32_t *list, uint32_t words, const uint8_t 
         if (mixed || flat || type < 3u || type == 6u || curve) {
             const uint32_t off = vaddr - ram_base;
             if (vaddr < ram_base || off > mem_len || (most + 1u) * given > mem_len - off) { stats->bad_index++; continue; }
-            vertices = mem + off;
+            vertices = (most + 1u) >> 3 <= cnt ? kz_near_copy(work->vertices, sizeof work->vertices, mem + off, (most + 1u) * given) : mem + off;
         }
 #define KZ_INDEX(k) (it == 0u ? (k) : it == 1u ? (uint32_t)ip[k] : (uint32_t)((const uint16_t *)(const void *)ip)[k])
         KzFormat f = { 0 };

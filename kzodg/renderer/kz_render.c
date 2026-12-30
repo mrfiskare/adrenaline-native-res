@@ -116,12 +116,6 @@ static uint8_t *texels(uint32_t bytes) {
     R.texel_used = at + bytes;
     return R.texels + at;
 }
-/* The PSP's memory is not cached for this CPU: a word costs as much as a burst. */
-static void fetch(uint8_t *to, const uint8_t *from, uint32_t bytes) {
-    if (!(((uintptr_t)to | (uintptr_t)from) & 7u)) for (; bytes >= 64u; bytes -= 64u)
-        __asm__ volatile("vldmia %0!, {d0-d7}\n\tvstmia %1!, {d0-d7}" : "+r"(from), "+r"(to) : : "d0", "d1", "d2", "d3", "d4", "d5", "d6", "d7", "memory");
-    memcpy(to, from, bytes);
-}
 /* The hash of `bytes`, all or the first 64 of each KiB. `keep`: they all go there too. */
 static uint64_t look(const uint8_t *p, uint32_t bytes, int check, uint64_t seed, uint8_t *keep, KzCounts *c) {
     uint8_t piece[1024] __attribute__((aligned(8)));
@@ -129,7 +123,7 @@ static uint64_t look(const uint8_t *p, uint32_t bytes, int check, uint64_t seed,
     for (uint32_t at = 0; at < bytes; at += 1024u) {
         const uint32_t left = bytes - at < 1024u ? bytes - at : 1024u, n = left < some ? left : some;
         uint8_t *to = keep ? keep + at : piece;
-        fetch(to, p + at, keep ? left : n);
+        kz_fetch(to, p + at, keep ? left : n);
         seed = kz_hash(to, n, seed);
         c->hashed_bytes += n;
     }
@@ -150,7 +144,7 @@ static int palette(Events *e, const uint32_t *r, uint32_t format, uint32_t sets,
     /* Read once: the PSP's memory is slow for the CPU. */
     uint8_t copy[2048] __attribute__((aligned(8)));
     if (bytes > sizeof copy) bytes = sizeof copy;
-    if (bytes) fetch(copy, clut, bytes);
+    if (bytes) kz_fetch(copy, clut, bytes);
     c->hashed_bytes += bytes;
     const uint64_t hash = kz_hash(copy, bytes, (uint64_t)(r[0xc5] & 0x1fffffu) << 8 | format | 1ull << 40);
     uint32_t p = (uint32_t)hash >> 22;
@@ -231,7 +225,7 @@ static int texture_made(Events *e, const uint32_t *r, int check, SceGxmTexture *
         if (v < VERSIONS) t->now = (uint8_t)v;
         else {
             const uint8_t *stage = R.stage;
-            if (!fresh) for (uint32_t i = 0, at = 0; i < n; at += (size[i] + 63u) & ~63u, ++i) fetch(R.stage + at, from[i], size[i]);
+            if (!fresh) for (uint32_t i = 0, at = 0; i < n; at += (size[i] + 63u) & ~63u, ++i) kz_fetch(R.stage + at, from[i], size[i]);
             uint32_t bytes = 0, w = level[0].w, h = level[0].h;
             for (uint32_t i = 0; i < n; ++i) { bytes += ((w + 7u) & ~7u) * h * wide; w = w > 1u ? w / 2u : 1u; h = h > 1u ? h / 2u : 1u; }
             /* The oldest goes. Its place is used again, unless the GPU may still read it. */
@@ -720,7 +714,7 @@ int kz_render_scene(const KzTarget *to, const KzMemory *mem, const KzOut *out, c
     const SceGxmFragmentProgram *held_fp = NULL;
     uint32_t held_stencil[2] = { ~0u, ~0u }, held_depth = ~0u, held_cull = ~0u;
     float held_uniform[KZ_UNIFORMS][4], held_range[2] = { 0.5f, 0.5f };
-    int uniforms_there = 0, was_own = 0;
+    int uniforms_there = 0, lights_there = 0, was_own = 0;
     const uint8_t *held_base = NULL;
     int flat = 0; /* no corner of the group lies behind the eye, or only those of some triangles, which are drawn by themselves */
     const uint8_t *vectors = NULL; /* what the vertex program has now */
@@ -758,7 +752,7 @@ int kz_render_scene(const KzTarget *to, const KzMemory *mem, const KzOut *out, c
             held_range[0] = held_range[1] = 0.5f;
             todo = ~0u; held_bone = held_bones = held_depth = held_cull = ~0u;
             held_scissor[0] = held_scissor[1] = held_stencil[0] = held_stencil[1] = ~0u;
-            held_vp = NULL; held_fp = NULL; held_base = NULL; uniforms_there = 0;
+            held_vp = NULL; held_fp = NULL; held_base = NULL; uniforms_there = lights_there = 0;
         }
         const uint32_t transfers = e.transfer, writes = e.write;
         if (to->timed && ((e.write < mem->write_count && mem->writes[e.write].at / 4u <= g->at) || (e.transfer < stats->transfers && out->transfers[e.transfer].at < g->at))) {
@@ -914,10 +908,11 @@ int kz_render_scene(const KzTarget *to, const KzMemory *mem, const KzOut *out, c
             vectors = to->uniforms + used;
             sceGxmSetVertexUniformBuffer(ctx, 0, vectors);
             used += v.draw_vectors * 16u;
-            if (v.lights) {
+            if (v.lights && !(v.same_light && lights_there)) {
                 memcpy(to->uniforms + used, v.light, v.light_vectors * 16u);
                 sceGxmSetVertexUniformBuffer(ctx, 2, to->uniforms + used);
                 used += v.light_vectors * 16u;
+                lights_there = 1;
             }
             if (to->timed) c->us_vertex += (uint32_t)(sceKernelGetProcessTimeWide() - a);
         }
