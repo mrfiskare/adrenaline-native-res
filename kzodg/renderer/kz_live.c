@@ -274,12 +274,15 @@ static int timing(SceSize bytes, void *data) {
             for (int done = 0; !done; ) {
                 done = !gpu_behind(picture);
                 const uint32_t have = S.m.notify[2], t = now();
-                for (; before != have && k < 24u; ++before) { us[k++] = t - at; at = t; }
-                if (done && k < 24u) us[k++] = t - at;
+                for (; before != have && k < KZ_SCENES; ++before) us[k++] = t;
+                if (done && k < KZ_SCENES) us[k++] = t;
                 if (!done) sceKernelDelayThread(100);
             }
             sceKernelWaitSema(S.gave, 1, NULL); /* now it is all given, and counted */
-            memcpy(S.n.scene_us, us, k * 4u);
+            for (uint32_t i = 0; i < k; ++i) { /* from when it was given, or the one before was done */
+                const uint32_t t = us[i], from = (int32_t)(S.peek_counts.gave[i] - at) > 0 ? S.peek_counts.gave[i] : at;
+                S.n.scene_us[i] = (int32_t)(t - from) > 0 ? t - from : 0; at = t;
+            }
             S.n.scenes = k; S.n.alphas = S.peek_counts.alphas; memcpy(S.n.scene_is, S.peek_counts.scene_is, 24);
             last = now(); S.peek_last = last; S.peek = 0;
             continue;
@@ -415,7 +418,6 @@ void kz_live_numbers(KzLiveNumbers *n) {
 #ifdef KZ_LIVE_LIBC
 /* The last picture again, alone on the GPU: the time of each scene and of all. `issue`:
  * what the CPU needed to give each. */
-extern uint32_t kz_try_gave[];
 static volatile uint32_t stamp[256], stamped; /* when each scene was done, by a thread of its own */
 static int stamping(SceSize bytes, void *data) {
     (void)bytes; (void)data;
@@ -449,10 +451,10 @@ int kz_live_again(SceGxmContext *ctx, uint32_t issue[24], uint32_t us[24], uint8
     us[k++] = end;
     /* A scene's own time: from when it was given or the one before was done. */
     for (uint32_t i = 0, before = at, gave = at; i < k; ++i) {
-        const uint32_t done = us[i], from_here = (int32_t)(kz_try_gave[i] - before) > 0 ? kz_try_gave[i] : before;
+        const uint32_t done = us[i], from_here = (int32_t)(c.gave[i] - before) > 0 ? c.gave[i] : before;
         us[i] = (int32_t)(done - from_here) > 0 ? done - from_here : 0;
-        issue[i] = kz_try_gave[i] - gave;
-        before = done; gave = kz_try_gave[i];
+        issue[i] = c.gave[i] - gave;
+        before = done; gave = c.gave[i];
     }
     memcpy(is, c.scene_is, 24);
     *scenes = k;

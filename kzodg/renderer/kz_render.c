@@ -744,11 +744,8 @@ static int pixel_uniforms(SceGxmContext *ctx, const KzPixel *p, const float (*va
 }
 volatile uint32_t kz_render_at[2];
 #ifdef KZ_LIVE_LIBC
-uint32_t kz_try, kz_try_gave[KZ_SCENES];
+uint32_t kz_try;
 uint8_t *kz_try_room; /* 4 KiB the GPU can read */
-#define GAVE(c) ((c)->scenes < KZ_SCENES ? (void)(kz_try_gave[(c)->scenes] = (uint32_t)sceKernelGetProcessTimeWide()) : (void)0)
-#else
-#define GAVE(c) ((void)0)
 #endif
 /* Is the group of a picture beside the main one? */
 static int beside(const KzOut *out, uint32_t i) { return out->groups[i].aux && !out->plan->pass[out->groups[i].aux - 1u].main; }
@@ -763,8 +760,7 @@ static int asks_deep(const KzOut *out, uint32_t i) {
 /* Ends one that isn't the last. */
 static int end_scene(const KzTarget *to, KzCounts *c, uint32_t scene) {
     SceGxmNotification n = { to->scene_note, to->scene_note ? ++*to->scene_value : 0u };
-    if (c->scenes < KZ_SCENES) c->scene_is[c->scenes] = (uint8_t)scene;
-    GAVE(c);
+    if (c->scenes < KZ_SCENES) { c->scene_is[c->scenes] = (uint8_t)scene; c->gave[c->scenes] = (uint32_t)sceKernelGetProcessTimeWide(); }
     ++c->scenes;
     return sceGxmEndScene(to->ctx, NULL, to->scene_note ? &n : NULL);
 }
@@ -1267,8 +1263,7 @@ end:;
         rc = fill(to, to->fill_color, 255u, -1, NULL, &used);
     }
     kz_render_at[1] = 4;
-    if (c->scenes < KZ_SCENES) c->scene_is[c->scenes] = 0;
-    GAVE(c);
+    if (c->scenes < KZ_SCENES) { c->scene_is[c->scenes] = 0; c->gave[c->scenes] = (uint32_t)sceKernelGetProcessTimeWide(); }
     ++c->scenes;
     const int ended = sceGxmEndScene(ctx, to->vertex_note, to->fragment_note);
     c->uniform_bytes = used;

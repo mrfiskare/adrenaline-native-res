@@ -29,7 +29,7 @@ typedef struct {
     uint32_t missing, skipped;              /* KZ_MISS_*, groups not drawn */
     uint32_t no_vertices, no_texture, no_corners; /* why */
     uint32_t passes;                        /* scenes for pictures beside the main one */
-    uint32_t scenes; uint8_t scene_is[KZ_SCENES]; /* all of them; each 0 for the main picture, or 1 + the pass it ended with */
+    uint32_t scenes; uint8_t scene_is[KZ_SCENES]; uint32_t gave[KZ_SCENES]; /* when each was given to the GPU, us */ /* all of them; each 0 for the main picture, or 1 + the pass it ended with */
     uint32_t alphas;                        /* values the main picture's stored alpha was written with, one draw each */
     uint32_t mains, deep;                   /* scenes that go on with the main one or begin it after others, and those that load its depth */
     uint32_t gathered, tex[4];              /* what was put together from several copies, and the last such: address, size, format and width, bytes */
