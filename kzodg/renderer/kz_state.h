@@ -46,7 +46,7 @@ typedef struct {
     uint8_t draw_vectors, light_vectors;
     float half[2];                       /* set before kz_vertex(): half the picture in PSP pixels, 0 for the screen's 480x272 */
     uint8_t turned;                      /* set before kz_vertex(): the frame's near plane is the depth 65535 */
-    float late;                          /* set before kz_vertex(): how far into the frame, 0..1 */
+    float late;                          /* set before kz_vertex(), by kz_late() */
     float depth[2];                      /* GXM's viewport: depth = depth[0] + depth[1] * z / w */
     float draw[19][4], light[37][4];
 } KzVertex;
@@ -438,6 +438,11 @@ static inline uint32_t kz_depth_func(const uint32_t *r, const KzPixel *p, uint32
     return p->depth_func != 2u || (vtype >> 23 & 1u) ? p->depth_func : kz_f24(r[0x44]) < 0.0f ? 7u : 5u;
 }
 
+/* KzVertex.late: how far into the frame, 0..1. */
+static inline float kz_late(const uint32_t *r, const KzPixel *p, uint32_t vtype, uint32_t group, uint32_t groups) {
+    return kz_depth_func(r, p, vtype) != p->depth_func ? 1.0f : (float)group / (float)groups;
+}
+
 /* The view direction in world space, at length 1. */
 static inline void kz_eye(const float (*view)[4], float *eye) {
     for (int k = 0; k < 3; ++k) eye[k] = view[2][k];
@@ -501,9 +506,11 @@ static inline void kz_vertex(const uint32_t *r, const uint32_t *m, const KzPixel
          * matrix, is the same there. Ours would differ by its last bits, so what comes
          * later is ahead by up to half of one of the PSP's steps. In sixteenths: less than
          * a depth buffer's bits would only be rounding, and set neighbours apart that are
-         * exactly the same without it. */
+         * exactly the same without it. "Equal" writes no depth of its own and is given the
+         * whole half step (kz_late): its triangles may be the other kind near the eye (KzGroup.near). */
         const uint32_t func = kz_depth_func(r, p, vt);
-        const float lead = func != 5u && func != 7u ? 0.0f : (func == 5u ? -1.0f : 1.0f) * floorf(v->late * 16.0f) / (16.0f * 131070.0f);
+        const float ahead = floorf(v->late * 16.0f) / 16.0f;
+        const float lead = func != 5u && func != 7u ? 0.0f : (func == 5u ? -1.0f : 1.0f) * ahead / 131070.0f;
         for (unsigned c = 0; c < 4u; ++c) screen[2][c] += lead / range[1] * proj[3][c];
         kz_rows3(world, m); kz_rows3(view, m + 12);
         kz_rows(vw, (const float (*)[4])view, 3u, (const float (*)[4])world);

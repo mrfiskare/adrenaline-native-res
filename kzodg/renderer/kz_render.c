@@ -795,11 +795,12 @@ int kz_render_scene(const KzTarget *to, const KzMemory *mem, const KzOut *out, c
                 memcpy(held_uniform, p.uniform, sizeof held_uniform);
                 uniforms_there = 1;
             }
-            const uint32_t func = kz_depth_func(r, &p, g->vtype), d = func | (uint32_t)p.depth_write << 3;
+            const uint32_t func = kz_depth_func(r, &p, g->vtype), same = func != p.depth_func; /* "equal": the depth there is its own */
+            const uint32_t writes_depth = p.depth_write && !same, d = func | writes_depth << 3 | same << 4;
             if (d != held_depth) {
                 sceGxmSetFrontDepthFunc(ctx, depth[func]);
                 todo |= KZ_VERTEX; /* which way its lead goes */
-                sceGxmSetFrontDepthWriteEnable(ctx, p.depth_write ? SCE_GXM_DEPTH_WRITE_ENABLED : SCE_GXM_DEPTH_WRITE_DISABLED);
+                sceGxmSetFrontDepthWriteEnable(ctx, writes_depth ? SCE_GXM_DEPTH_WRITE_ENABLED : SCE_GXM_DEPTH_WRITE_DISABLED);
                 held_depth = d;
             }
             if (p.cull != held_cull) {
@@ -854,7 +855,7 @@ int kz_render_scene(const KzTarget *to, const KzMemory *mem, const KzOut *out, c
         was_end = end;
         if (todo & (KZ_VERTEX | KZ_WORLD | KZ_VIEW | KZ_PROJ | KZ_TGEN)) {
             const uint64_t a = to->timed ? sceKernelGetProcessTimeWide() : 0;
-            v.turned = turned; v.half[0] = half[0]; v.half[1] = half[1]; v.late = (float)i / (float)stats->groups;
+            v.turned = turned; v.half[0] = half[0]; v.half[1] = half[1]; v.late = kz_late(r, &p, g->vtype, i, stats->groups);
             kz_vertex(r, out->pool + g->matrices, &p, &v);
             v.draw[9][1] = flat ? 1.0f : 0.0f;
             if (own) picture_coordinates(r, &v);

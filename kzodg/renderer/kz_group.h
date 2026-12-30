@@ -188,7 +188,11 @@ static inline void kz_mix(uint32_t vt, uint32_t size, const uint32_t *weights, c
             uv[k] += w * v * (through ? 1.0f : weigh[f.unit[1]]);
         }
         if (f.normal != 0xffffu) for (uint32_t k = 0; k < 3u; ++k) normal[k] += w * kz_number(from + f.normal + k * f.unit[2], f.unit[2]) * weigh[f.unit[2]];
-        if (f.position != 0xffffu) for (uint32_t k = 0; k < 3u; ++k) place[k] += w * kz_number(from + f.position + k * f.unit[3], f.unit[3]) * (through ? 1.0f : weigh[f.unit[3]]);
+        if (f.position != 0xffffu) for (uint32_t k = 0; k < 3u; ++k) {
+            float v = kz_number(from + f.position + k * f.unit[3], f.unit[3]);
+            if (through && k == 2u && f.unit[3] == 2u && v < 0.0f) v += 65536.0f; /* a depth */
+            place[k] += w * v * (through ? 1.0f : weigh[f.unit[3]]);
+        }
         if (ct) {
             const uint8_t *p = from + f.color;
             const uint32_t c = p[0] | (uint32_t)p[1] << 8;
@@ -348,7 +352,7 @@ static inline void kz_group(const uint32_t *list, uint32_t words, const uint8_t 
         if (curve) {
             uint32_t cut[2] = { st->regs[0x36] & 127u, st->regs[0x36] >> 8 & 127u };
             const uint32_t open = op == 0x06u ? val >> 16 : 0u;
-            if (cnt > KZ_CURVE_POINTS || points_across < 4u || points_down < 4u || (vt >> 23 & 1u) || !(vt >> 7 & 3u) || (st->regs[0x37] & 3u)) { stats->other++; continue; }
+            if (cnt > KZ_CURVE_POINTS || points_across < 4u || points_down < 4u || !(vt >> 7 & 3u) || (st->regs[0x37] & 3u)) { stats->other++; continue; }
             kz_curve_control(work->curve.point, cnt, vt, given, st->regs, st->bone, vertices, ip, it);
             if (!kz_curve_cuts(&work->curve, st->regs, st->world, st->view, st->proj, vt, points_across, points_down, (int)(st->regs[0x17] & 1u), cut)) continue;
             across = kz_basis(work->curve.across, points_across, cut[0], op == 0x06u, open & 3u);

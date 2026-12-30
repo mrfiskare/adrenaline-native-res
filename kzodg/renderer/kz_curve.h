@@ -141,10 +141,17 @@ static inline float kz_curve_f24(uint32_t v) { float f; v <<= 8; memcpy(&f, &v, 
  * Returns 0 where nothing of it can be on the screen: it lies within its control points. */
 static inline uint32_t kz_curve_cuts(KzCurve *s, const uint32_t *r, const uint32_t *world, const uint32_t *view, const uint32_t *proj, uint32_t vt, uint32_t across, uint32_t down, int lit, uint32_t *cut) {
     uint32_t held[52];
+    const uint32_t through = vt >> 23 & 1u;
+    if (through) { /* its points are on the screen already */
+        static const float same[4][4] = { { 1, 0, 0, -240 }, { 0, 1, 0, -136 }, { 0, 0, 0, 1 }, { 0, 0, 0, 1 } };
+        memcpy(s->m, same, sizeof same);
+        memset(s->held, 255, sizeof s->held);
+        lit = 0;
+    }
     memcpy(held, world, 48); memcpy(held + 12, view, 48); memcpy(held + 24, proj, 64);
     held[40] = r[0x42]; held[41] = r[0x43]; held[42] = r[0x45]; held[43] = r[0x46]; held[44] = r[0x4c]; held[45] = r[0x4d];
     memset(held + 46, 0, 24);
-    if (memcmp(held, s->held, sizeof held)) {
+    if (!through && memcmp(held, s->held, sizeof held)) {
         memcpy(s->held, held, sizeof held);
         float a[4][4], b[4][4], c[4][4], ab[4][4], all[4][4];
         for (int i = 0; i < 4; ++i) for (int j = 0; j < 4; ++j) {
@@ -170,7 +177,7 @@ static inline uint32_t kz_curve_cuts(KzCurve *s, const uint32_t *r, const uint32
     if (left | right | above | below | behind) return 0;
     if (near) return 1;
     for (uint32_t i = 0; i < across * down; ++i) { s->seen[i][0] /= s->seen[i][2]; s->seen[i][1] /= s->seen[i][2]; }
-    const float tw = (float)(1u << (r[0xb8] & 15u)) * kz_curve_f24(r[0x48]), th = (float)(1u << (r[0xb8] >> 8 & 15u)) * kz_curve_f24(r[0x49]);
+    const float tw = through ? 1.0f : (float)(1u << (r[0xb8] & 15u)) * kz_curve_f24(r[0x48]), th = through ? 1.0f : (float)(1u << (r[0xb8] >> 8 & 15u)) * kz_curve_f24(r[0x49]);
     const int texture = (vt & 3u) && (r[0x1e] & 1u), color = (vt >> 2 & 7u) != 0u;
     for (int side = 0; side < 2; ++side) {
         const uint32_t next = side ? across : 1u, n = side ? down : across, lines = side ? across : down;
