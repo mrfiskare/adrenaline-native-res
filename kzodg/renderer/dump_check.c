@@ -80,6 +80,23 @@ int main(int n, char **a) {
     }
     printf("groups that differ: %u\n", differ);
 
+    /* The list around the first draws of each vertex type: the commands, without the matrices' numbers. */
+    {
+        uint32_t vt = ~0u, seen[64], kinds = 0;
+        for (uint32_t i = 0; i < h[2]; ++i) {
+            const uint32_t op = list[i] >> 24;
+            if (op == 0x12u) vt = list[i] & 0xffffffu;
+            if (op < 4u || op > 6u) continue;
+            uint32_t q = 0;
+            while (q < kinds && seen[q] != vt) ++q;
+            if (q < kinds || kinds == 64u) continue;
+            seen[kinds++] = vt;
+            printf("LIST %06x at %u:", vt, i);
+            for (uint32_t k = i > 120u ? i - 120u : 0u; k < i + 24u && k < h[2]; ++k) printf(" %08x", list[k]);
+            printf("\n");
+        }
+    }
+
     /* What the Vita was to draw, with its own numbers. `flat`: drawn as if all corners were in front. */
     KzOut t = o;
     t.groups = theirs; t.index = their_index; t.pool = their_pool; t.corner = their_corner; t.corner_cap = h[7];
@@ -115,6 +132,26 @@ int main(int n, char **a) {
             }
         }
         bad += here_bad; near += here_near; wide += here_wide;
+        static uint32_t seen[64], kinds;
+        uint32_t q = 0;
+        while (q < kinds && seen[q] != g->vtype) ++q;
+        if (q == kinds && kinds < 64u) { /* one group of each vertex type closely */
+            seen[kinds++] = g->vtype;
+            const uint32_t *const m = their_pool + g->matrices, *const b = their_pool + g->bone;
+            printf("FORMAT %06x group %u at %u base %08x size %u step %u kind %u bones %u count %u offsets w%d t%d c%d n%d p%d\n", g->vtype, i, g->at, g->base, g->size, g->step, g->kind, g->bones, g->count,
+                (int)(int16_t)v.f.weight, (int)(int16_t)v.f.texcoord, (int)(int16_t)v.f.color, (int)(int16_t)v.f.normal, (int)(int16_t)v.f.position);
+            static const struct { const char *name; uint32_t at, n; } part[3] = { { "world", 0, 12 }, { "view", 12, 12 }, { "projection", 24, 16 } };
+            for (uint32_t k = 0; k < 3u; ++k) { printf("   %s", part[k].name); for (uint32_t j = 0; j < part[k].n; ++j) printf(" %.5g", kz_f24(m[part[k].at + j])); printf("\n"); }
+            for (uint32_t k = 0; k < g->bones; ++k) { printf("   bone %u", k); for (uint32_t j = 0; j < 12u; ++j) printf(" %.5g", kz_f24(b[12u * k + j])); printf("\n"); }
+            for (uint32_t k = 0; k < 6u && k < g->count; ++k) {
+                const uint32_t id = their_index[g->first + k], at = id * g->step;
+                if (at + g->size > room) { printf("   corner %u: index %u outside\n", k, id); continue; }
+                const KzCullCorner q = kz_cull_corner(&v, base + at);
+                printf("   corner %u: index %u position %g %g %g", k, id, kz_cull_number(base + at + v.f.position, g->vtype >> 7 & 3u), kz_cull_number(base + at + v.f.position + v.f.unit[3], g->vtype >> 7 & 3u), kz_cull_number(base + at + v.f.position + 2u * v.f.unit[3], g->vtype >> 7 & 3u));
+                for (uint32_t w = 0; w < g->bones; ++w) printf(" weight %g", kz_cull_part(base + at + v.f.weight + w * v.f.unit[0], g->vtype >> 9 & 3u));
+                printf(" -> screen %.1f %.1f w %g\n", q.x / q.w - 1808.0f, q.y / q.w - 1912.0f, q.w);
+            }
+        }
         if ((here_bad || here_near || here_wide) && listed++ < 60u) {
             printf("group %u at %u kind %u vtype %06x count %u step %u near %u-%u clips %u func %u write %u tex %u:%u map %u light %u bones %u: cut %u, wrong %u (first %u), wide %u\n", i, g->at, g->kind, g->vtype, g->count, g->step, g->near, g->near_end,
                 r[0x1c] & 1u, r[0xde] & 7u, r[0xe7] & 1u, r[0x1e] & 1u, r[0xc3] & 15u, r[0xc0] & 3u, r[0x17] & 1u, g->bones, here_near, here_bad, first_bad, here_wide);
