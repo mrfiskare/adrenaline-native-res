@@ -314,3 +314,23 @@ Carbon run 8. Every picture equals the earlier run's.
 - To tell them apart, the log has a thread of its own now, a second file
   (`kzodg_alive.txt`) says every 4 s where the app is, and the app keeps the console
   awake, which it did not before.
+
+### Thirteenth build, 30 December: Driver six times in a row
+
+bc634ab (`d422e1d0`), 333/222/222/111, finished cleanly, no dump. All six Drivers
+completed with the same picture in all four stages; no pixel changed anywhere.
+
+| ms (run 12, Driver per picture run 11) | God of War | Race | Driver |
+|---|---|---|---|
+| Two cores, per picture | 41.9 (44.1) | 31.4 (31.6) | 64.4 (75.1) |
+| Three cores, per picture | 42.3 (44.5) | 31.9 (32.1) | 51.5 (61.7) |
+| Issue alone, textures trusted | 37.3 (39.3) | 24.5 (24.7) | 37.0 (41.3) |
+| of it vertex uniforms | 4.1 (5.9) | 6.0 (6.2) | 10.8 (14.4) |
+| Copies the PSP's chip makes in a game | 17.5 | - | - |
+
+- God of War without those copies: about 24 ms, CALCULATED, not measured.
+- Driver is limited by grouping on one core (51.4 with the third core beside it), then
+  issuing (42.1). The GPU needs 26.3.
+- Why Driver stopped twice is still not proven: the log's own thread and not reading
+  the log over FTP came together, and the renderer changed too. The next run reads the
+  log every 8 s again, on purpose.
