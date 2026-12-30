@@ -259,8 +259,11 @@ static inline KzWalk kz_walk(KzList *l, KzFlat *f, const uint8_t *ram, uint32_t 
             }
             const uint32_t val = word & 0xffffffu, pc = l->pc + i * 4u;
             if (kinds[op] == DRAW) {
-                if (f->keep) n = kz_flat_draw(f, out, n, word, ge->regs, ram, ram_base, ram_bytes);
-                else ge->regs[op] = out[n++] = word;
+                if (f->keep) {
+                    KZ_PHASE(KZ_AT_CAPTURE, 9);
+                    n = kz_flat_draw(f, out, n, word, ge->regs, ram, ram_base, ram_bytes);
+                    KZ_PHASE(KZ_AT_CAPTURE, 2);
+                } else ge->regs[op] = out[n++] = word;
                 continue;
             }
             if (kinds[op] == COPY) {

@@ -32,7 +32,7 @@ KZODG_OBJECTS=
 if [ "${KZODG:-0}" = 1 ]; then
   [ -z "$GE_OBJECT" ] || { echo 'KZODG and GE_GXM exclude each other' >&2; exit 1; }
   sh kzodg/renderer/build-live.sh "$OUT/kzodg"
-  KZODG_OBJECTS="$OUT/kzodg/kz_live.o $OUT/kzodg/kz_render.o $OUT/kzodg/kz_texfast.o $OUT/kzodg/texconv.o -lm"
+  KZODG_OBJECTS="$OUT/kzodg/kz_live.o $OUT/kzodg/kz_render.o $OUT/kzodg/kz_texfast.o $OUT/kzodg/kz_mem.o $OUT/kzodg/texconv.o -lm"
 fi
 
 # core from source (the Vita is a tier-3 target); compiler_builtins brings
