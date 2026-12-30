@@ -622,7 +622,7 @@ static void passes(void) {
     n = pass_at(l, n, 0x162400u, 0x162000u, 0x808u); /* 3: reads the canvas it could have joined */
     n = pass_at(l, n, 0x162600u, 0x162400u, 0x707u); /* 4: beside 2 */
     n = pass_at(l, n, 0x088000u, 0x162600u, 0x606u); /* 5: main */
-    kz_plan(&p, &u, l, n, 0x04088000u);
+    kz_plan(&p, &u, l, n, 0x04088000u, NULL);
     assert(p.passes == 6u && !p.more && !p.pass[0].wanted && p.pass[1].main && p.pass[5].main);
     assert(p.pass[2].wanted && p.pass[3].wanted && p.pass[4].wanted);
     assert(p.pass[2].read[0].from == KZ_FROM_MAIN && p.pass[3].read[0].from == 2u && p.pass[4].read[0].from == 3u && p.pass[5].read[0].from == 4u);
@@ -632,21 +632,57 @@ static void passes(void) {
     assert(!p.pass[2].early && !p.pass[4].early); /* it began with the main picture */
     /* One that needs nothing of the main picture goes before it, unless the main picture used what was there first. */
     n = pass_at(l, 0, 0x088000u, ~0u, 0); n = pass_at(l, n, 0x0cc000u, ~0u, 0); n = pass_at(l, n, 0x088000u, 0x0cc000u, 0x909u);
-    kz_plan(&p, &u, l, n, 0x088000u);
+    kz_plan(&p, &u, l, n, 0x088000u, NULL);
     assert(p.passes == 3u && p.pass[1].early && p.pass[2].read[0].from == 1u);
     n = pass_at(l, n, 0x0cc000u, ~0u, 0); n = pass_at(l, n, 0x088000u, 0x0cc000u, 0x808u);
-    kz_plan(&p, &u, l, n, 0x088000u);
+    kz_plan(&p, &u, l, n, 0x088000u, NULL);
     assert(p.passes == 5u && p.pass[1].early && !p.pass[3].early && p.pass[4].read[0].from == 3u && p.pass[3].canvas == p.pass[1].canvas);
     n = pass_at(l, 0, 0x100000u, ~0u, 0); n = pass_at(l, n, 0x088000u, ~0u, 0); n = pass_at(l, n, 0x162000u, 0x088000u, 0x909u);
     n = pass_at(l, n, 0x162400u, 0x162000u, 0x808u); n = pass_at(l, n, 0x162600u, 0x162400u, 0x707u); n = pass_at(l, n, 0x088000u, 0x162600u, 0x606u);
-    kz_plan(&p, &u, l, n, 0x088000u);
+    kz_plan(&p, &u, l, n, 0x088000u, NULL);
     /* Something copied over it in between: the texture is that. */
     const uint32_t before = p.pass[5].begin - 1u;
     uint32_t m = before;
     for (uint32_t k = n; k-- > before; ) l[k + 6u] = l[k];
     l[m++] = 0xb4162600u; l[m++] = 0xb5040200u; l[m++] = 0xec000000u; l[m++] = 0xee000000u | 63u | 63u << 10; l[m++] = 0xea000001u; l[m++] = 0;
-    kz_plan(&p, &u, l, n + 6u, 0x088000u);
+    kz_plan(&p, &u, l, n + 6u, 0x088000u, NULL);
     assert(p.pass[5].read[0].from == KZ_FROM_NONE && !p.pass[2].wanted && u.uploads == 1u);
+}
+
+/* A game that draws its picture beside the one on the screen and copies it there in strips. */
+static uint32_t copied(int16_t v[60][8], uint32_t *l, uint32_t extra) {
+    uint32_t n = 0;
+    static const uint32_t state[] = { 0x10080000u, 0x13000000u, 0xd4000000u, 0xd5043ddfu, 0xe7000001u, 0x21000000u, 0x22000000u, 0x24000000u, 0x27000000u, 0x28000000u, 0xc0000000u, 0xc2000000u, 0xe8000000u, 0xe9000000u, 0xd3000000u };
+    for (uint32_t i = 0; i < 15u; ++i) for (uint32_t k = 0; k < 2u; ++k) {
+        int16_t *q = v[i * 2u + k];
+        q[0] = q[3] = (int16_t)((i + k) * 32u); q[1] = q[4] = (int16_t)(k * 272u); q[2] = -1; q[5] = 0;
+    }
+    memcpy(l, state, sizeof state); n = sizeof state / 4u;
+    l[n++] = 0x9c044000u; l[n++] = 0x9d040200u; l[n++] = 0xd2000003u; l[n++] = 0x1e000000u; l[n++] = 0x01000400u; l[n++] = 0x04060002u;
+    l[n++] = 0x9c000000u; l[n++] = 0xd2000000u; l[n++] = 0xc3000003u; l[n++] = 0xa8040200u; l[n++] = 0xa0044000u; l[n++] = 0xb8000909u; l[n++] = 0x1e000001u; l[n++] = 0xc9000003u;
+    l[n++] = 0x23000000u; l[n++] = 0x12800112u; l[n++] = 0x01000000u;
+    if (extra == 1u) l[n++] = 0x21000001u;
+    l[n++] = 0x0406001eu;
+    if (extra == 2u) l[n++] = 0x04060002u;
+    l[n++] = 0x1e000000u; l[n++] = 0x04060002u;
+    return n;
+}
+static void copies(void) {
+    static KzPlan p; static KzUploads u;
+    static uint8_t ram[4096] __attribute__((aligned(8)));
+    int16_t v[60][8]; uint32_t l[64], n;
+    const KzVertices mem = { ram, NULL, 0x08000000u, sizeof ram, 0x0c000000u, 0 };
+    for (uint32_t how = 0; how < 6u; ++how) {
+        memset(v, 0, sizeof v);
+        n = copied(v, l, how);
+        if (how == 3u) v[7][0]++;                    /* not dot for dot */
+        if (how == 4u) v[29][3] = v[29][0] = 479;    /* a column is left out */
+        for (uint32_t i = 0; i < 30u; ++i) memcpy(ram + i * 12u, v[i], 12); /* texture 4, color 2, place 6 */
+        kz_plan(&p, &u, l, n, 0x04000000u, how == 5u ? NULL : &mem);
+        assert(p.passes == 2u && p.pass[1].main && p.pass[0].main == (how == 0u) && (p.copy_end != 0u) == (how == 0u));
+        if (!how) { assert(l[p.copy] == 0x0406001eu && p.copy_end == p.copy + 1u && !p.pass[0].early && p.pass[0].canvas == KZ_CANVASES); }
+        else assert(p.pass[0].wanted && p.pass[1].read[0].from == 0u);
+    }
 }
 
 static void side_stencil(void) {
@@ -659,7 +695,7 @@ static void side_stencil(void) {
     l[n++] = 0x24000001u; l[n++] = 0xdd020000u; l[n++] = 0xe9000000u; l[n++] = 0x04060002u;
     l[n++] = 0x24000000u; l[n++] = 0x9c000000u | 0x088000u; l[n++] = 0x9d040200u; l[n++] = 0xd2000003u;
     l[n++] = 0x1e000001u; l[n++] = 0xa015e000u; l[n++] = 0xa8040100u; l[n++] = 0xc3000003u; l[n++] = 0xb8000808u; l[n++] = 0x04060002u;
-    kz_plan(&p, &u, l, n, 0x088000u);
+    kz_plan(&p, &u, l, n, 0x088000u, NULL);
     assert(p.passes == 3u && p.pass[1].stencil && p.pass[1].store_alpha);
     /* psm=1 (5551) side pass with stencil REPLACE, read by main as psm=1. */
     n = 0;
@@ -668,7 +704,7 @@ static void side_stencil(void) {
     l[n++] = 0x24000001u; l[n++] = 0xdd020202u; l[n++] = 0xe9000000u; l[n++] = 0x04060002u;
     l[n++] = 0x24000000u; l[n++] = 0x9c000000u | 0x088000u; l[n++] = 0x9d040200u; l[n++] = 0xd2000001u;
     l[n++] = 0x1e000001u; l[n++] = 0xa00cc000u; l[n++] = 0xa8040100u; l[n++] = 0xc3000001u; l[n++] = 0xb8000808u; l[n++] = 0x04060002u;
-    kz_plan(&p, &u, l, n, 0x088000u);
+    kz_plan(&p, &u, l, n, 0x088000u, NULL);
     assert(p.passes == 3u && p.pass[1].stencil && p.pass[1].store_alpha);
     /* psm=0 (565, no alpha) side pass: never marks stencil/store_alpha. */
     n = 0;
@@ -677,7 +713,7 @@ static void side_stencil(void) {
     l[n++] = 0x24000001u; l[n++] = 0xdd020000u; l[n++] = 0xe9000000u; l[n++] = 0x04060002u;
     l[n++] = 0x24000000u; l[n++] = 0x9c000000u | 0x088000u; l[n++] = 0x9d040200u; l[n++] = 0xd2000000u;
     l[n++] = 0x1e000001u; l[n++] = 0xa00cc000u; l[n++] = 0xa8040100u; l[n++] = 0xc3000000u; l[n++] = 0xb8000808u; l[n++] = 0x04060002u;
-    kz_plan(&p, &u, l, n, 0x088000u);
+    kz_plan(&p, &u, l, n, 0x088000u, NULL);
     assert(p.passes == 3u && !p.pass[1].stencil && !p.pass[1].store_alpha);
     /* psm=3 with KEEP ops or alpha mask 0xff: must not set store_alpha. */
     n = 0;
@@ -686,7 +722,7 @@ static void side_stencil(void) {
     l[n++] = 0x24000001u; l[n++] = 0xdd000000u; l[n++] = 0xe9000000u; l[n++] = 0x04060002u;
     l[n++] = 0x24000000u; l[n++] = 0x9c000000u | 0x088000u; l[n++] = 0x9d040200u; l[n++] = 0xd2000003u;
     l[n++] = 0x1e000001u; l[n++] = 0xa015e000u; l[n++] = 0xa8040100u; l[n++] = 0xc3000003u; l[n++] = 0xb8000808u; l[n++] = 0x04060002u;
-    kz_plan(&p, &u, l, n, 0x088000u);
+    kz_plan(&p, &u, l, n, 0x088000u, NULL);
     assert(p.passes == 3u && !p.pass[1].store_alpha);
     n = 0;
     l[n++] = 0x9c000000u | 0x088000u; l[n++] = 0x9d040200u; l[n++] = 0xd2000003u; l[n++] = 0x04060002u;
@@ -694,12 +730,12 @@ static void side_stencil(void) {
     l[n++] = 0x24000001u; l[n++] = 0xdd000200u; l[n++] = 0xe90000ffu; l[n++] = 0x04060002u;
     l[n++] = 0x24000000u; l[n++] = 0x9c000000u | 0x088000u; l[n++] = 0x9d040200u; l[n++] = 0xd2000003u;
     l[n++] = 0x1e000001u; l[n++] = 0xa015e000u; l[n++] = 0xa8040100u; l[n++] = 0xc3000003u; l[n++] = 0xb8000808u; l[n++] = 0x04060002u;
-    kz_plan(&p, &u, l, n, 0x088000u);
+    kz_plan(&p, &u, l, n, 0x088000u, NULL);
     assert(p.passes == 3u && !p.pass[1].store_alpha);
 }
 
 int main(int n, char **a) {
-    textures(); fast(); sprites(); blends(); places(); parts(); steps(); curves(); lists(); keeps(); passes(); side_stencil(); turns();
+    textures(); fast(); sprites(); blends(); places(); parts(); steps(); curves(); lists(); keeps(); passes(); copies(); side_stencil(); turns();
     for (int i = 1; i < n; ++i) recording(a[i]);
     puts("kzodg renderer host tests pass");
     return 0;

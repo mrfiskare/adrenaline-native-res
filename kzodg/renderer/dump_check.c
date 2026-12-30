@@ -59,7 +59,8 @@ int main(int n, char **a) {
     KzOut o = { transfers, 4096, mine, 16384, my_index, ROOM, my_pool, 1u << 22, my_corner, ROOM, NULL, kept, h[8], &plan };
     KzStats s;
     KzCull c = { 0 };
-    kz_plan(&plan, &uploads, list, h[2], h[3]);
+    const KzVertices memory = { ram, kept, h[10], h[1], KZ_OWN_BASE, h[8] };
+    kz_plan(&plan, &uploads, list, h[2], h[3], &memory);
     kz_group(list, h[2], ram, h[1], h[10], h[3], 1, &work, &o, &s);
     uint32_t given[16384];
     for (uint32_t i = 0; i < s.groups; ++i) given[i] = mine[i].count;
@@ -81,6 +82,7 @@ int main(int n, char **a) {
     printf("groups that differ: %u\n", differ);
 
     /* How the picture is put together: each run of draws into one place, and what it reads. */
+    printf("COPY words %u..%u\n", plan.copy, plan.copy_end);
     for (uint32_t i = 0; i < plan.passes; ++i) {
         const KzPass *p = &plan.pass[i];
         printf("PASS %u words %u..%u into %06x width %u format %u reach %ux%u deep %u main %u wanted %u canvas %u x %u keeps %u early %u:", i, p->begin, p->end, p->target, p->stride, p->psm, p->w, p->h, p->deep, p->main, p->wanted, p->canvas, p->x, p->keeps, p->early);

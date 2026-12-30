@@ -259,6 +259,34 @@ static inline const uint8_t *kz_there(const KzOut *out, const uint8_t *ram, uint
     return from + off;
 }
 
+/* The triangles of a strip whose corners lie `times` apart, from index `start` on. */
+static inline void kz_strip(uint16_t *to, uint32_t start, uint32_t tris, uint32_t times) {
+#ifdef __ARM_NEON
+    /* Four triangles preserve the alternating winding and fit a single
+     * interleaving store. The scalar tail starts on an even triangle. */
+    uint32_t pairs = tris & ~3u;
+    if (pairs) {
+        static const uint16_t order[3][4] = { {0, 1, 2, 3}, {1, 3, 3, 5}, {2, 2, 4, 4} };
+        const uint16x4_t base = vdup_n_u16((uint16_t)start), delta = vdup_n_u16((uint16_t)(4u * times));
+        uint16x4x3_t row;
+        for (uint32_t j = 0; j < 3u; ++j) row.val[j] = vadd_u16(base, vmul_n_u16(vld1_u16(order[j]), (uint16_t)times));
+        for (uint32_t k = 0; k < pairs; k += 4u, to += 12u) {
+            vst3_u16(to, row);
+            for (uint32_t j = 0; j < 3u; ++j) row.val[j] = vadd_u16(row.val[j], delta);
+        }
+    }
+#else
+    const uint32_t pairs = 0;
+#endif
+    uint32_t a = start + pairs * times, b = a + times, c = b + times;
+    for (uint32_t k = pairs; k < tris; ++k, to += 3) {
+        to[0] = (uint16_t)a;
+        to[1] = (uint16_t)(k & 1u ? c : b);
+        to[2] = (uint16_t)(k & 1u ? b : c);
+        a = b; b = c; c += times;
+    }
+}
+
 static inline void kz_group(const uint32_t *list, uint32_t words, const uint8_t *mem, uint32_t mem_len,
                              uint32_t ram_base, uint32_t target, int small_step,
                              KzWork *work, const KzOut *out, KzStats *stats) {
@@ -280,6 +308,8 @@ static inline void kz_group(const uint32_t *list, uint32_t words, const uint8_t 
     uint32_t corner = 0, n_changed = 0, many_changed = 0, matrix_dirty = 0, barrier = 0, pool = 0, indices = 0;
     uint32_t last_kind = 0, cleared = 256u;
     int in_target = 0;
+    /* Set after a strip of the open group: the next one goes on with it unless something changed. */
+    uint32_t quick = 0, quick_end = 0, quick_shift = 0, quick_times = 0;
     target &= 0x1fffffu;
     const KzPlan *const plan = out->plan && out->plan->passes ? out->plan : NULL;
     uint32_t pass = 0, aux = 0;
@@ -288,7 +318,7 @@ static inline void kz_group(const uint32_t *list, uint32_t words, const uint8_t 
         const uint32_t w = list[i], op = w >> 24, val = w & 0xffffffu;
         if (plain[op]) {
             if (st->regs[op] == val) continue;
-            st->regs[op] = val;
+            st->regs[op] = val; quick = 0;
             if (plain[op] == 1u || work->is_changed[op]) continue;
             if (n_changed < KZ_MAX_CHANGED) { work->is_changed[op] = 1; work->changed[n_changed++] = (uint8_t)op; }
             else many_changed = 1;
@@ -335,7 +365,7 @@ static inline void kz_group(const uint32_t *list, uint32_t words, const uint8_t 
             default: break;
             }
             if (st->regs[op] == val) continue;
-            st->regs[op] = val;
+            st->regs[op] = val; quick = 0;
             if (op == 0x9cu || op == 0x9du) in_target = kzodg_fb_target(st->regs) == target;
             if (affects[op] && !work->is_changed[op]) {
                 if (n_changed < KZ_MAX_CHANGED) { work->is_changed[op] = 1; work->changed[n_changed++] = (uint8_t)op; }
@@ -344,6 +374,19 @@ static inline void kz_group(const uint32_t *list, uint32_t words, const uint8_t 
             continue;
         }
 
+        if (quick && val >> 16 == 4u && i < quick_end && !(n_changed | many_changed | matrix_dirty | barrier)) {
+            /* Models are thousands of short strips, and nothing between most of them. */
+            const uint32_t cnt = val & 0xffffu, at = st->vaddr, gap = at - g->base, start = gap >> quick_shift;
+            if (at >= g->base && start << quick_shift == gap && start + cnt * quick_times <= 65535u && indices + cnt * 3u <= out->index_cap) {
+                st->vaddr += cnt * last_size;
+                stats->prims++;
+                if (cnt < 3u) continue;
+                kz_strip(out->index + indices, start, cnt - 2u, quick_times);
+                g->mesh = ((g->mesh ^ start) * 0x9e3779b1u + (cnt << 3 | 4u)) * 0x85ebca6bu;
+                indices += (cnt - 2u) * 3u; g->count += (cnt - 2u) * 3u; stats->tris += cnt - 2u;
+                continue;
+            }
+        }
         const uint32_t curve = op != 0x04u, points_across = val & 255u, points_down = val >> 8 & 255u;
         const uint32_t type = curve ? 8u : (val >> 16) & 7u, cnt = curve ? points_across * points_down : val & 0xffffu, vt = st->regs[0x12];
         if (vt != last_vt) { last_it = 0; last_size = kzodg_cpu_vtype_size(vt, &last_it); last_vt = vt; }
@@ -354,7 +397,7 @@ static inline void kz_group(const uint32_t *list, uint32_t words, const uint8_t 
             while (pass + 1u < plan->passes && i >= plan->pass[pass].end) ++pass;
             const KzPass *const q = &plan->pass[pass];
             const uint32_t now = pass + 1u;
-            in_target = q->wanted;
+            in_target = q->wanted && !(i >= plan->copy && i < plan->copy_end);
             if (now != aux) { barrier = 1; aux = now; }
         }
         if (!in_target) { barrier = 1; continue; }
@@ -584,31 +627,7 @@ static inline void kz_group(const uint32_t *list, uint32_t words, const uint8_t 
 #undef KZ_FROM
             corner += made * size;
         } else if (it == 0u && type == 4u) { /* nearly all there is: no multiplication for each corner */
-#ifdef __ARM_NEON
-            /* Four triangles preserve the alternating winding and fit a single
-             * interleaving store. The scalar tail starts on an even triangle. */
-            uint32_t pairs = tris & ~3u;
-            if (pairs) {
-                static const uint16_t order[3][4] = { {0, 1, 2, 3}, {1, 3, 3, 5}, {2, 2, 4, 4} };
-                const uint16x4_t base = vdup_n_u16((uint16_t)start), delta = vdup_n_u16((uint16_t)(4u * times));
-                uint16x4x3_t row;
-                for (uint32_t j = 0; j < 3u; ++j) row.val[j] = vadd_u16(base, vmul_n_u16(vld1_u16(order[j]), (uint16_t)times));
-                for (uint32_t k = 0; k < pairs; k += 4u, to += 12u) {
-                    vst3_u16(to, row);
-                    for (uint32_t j = 0; j < 3u; ++j) row.val[j] = vadd_u16(row.val[j], delta);
-                }
-            }
-            /* Do not change `start`: it contributes to the mesh key below. */
-#else
-            const uint32_t pairs = 0;
-#endif
-            uint32_t a = start + pairs * times, b = a + times, c = b + times;
-            for (uint32_t k = pairs; k < tris; ++k, to += 3) {
-                to[0] = (uint16_t)a;
-                to[1] = (uint16_t)(k & 1u ? c : b);
-                to[2] = (uint16_t)(k & 1u ? b : c);
-                a = b; b = c; c += times;
-            }
+            kz_strip(to, start, tris, times);
         } else if (type == 3u) {
             for (uint32_t k = 0; k < tris * 3u; ++k) *to++ = KZ_AT(k);
         } else if (type == 4u) {
@@ -625,6 +644,8 @@ static inline void kz_group(const uint32_t *list, uint32_t words, const uint8_t 
         indices += tris * 3u;
         g->count += tris * 3u;
         stats->tris += tris;
+        quick = kind == KZ_TRIANGLES && it == 0u && fine && step == small && !(step & (step - 1u)) && !vertices && (st->regs[0xd3] & 0x201u) != 0x201u;
+        if (quick) { quick_end = plan ? plan->pass[pass].end : words; quick_shift = kz_shift(step); quick_times = times; }
     }
     stats->indices = indices;
     stats->pool_words = pool;

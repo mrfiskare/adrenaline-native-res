@@ -325,7 +325,8 @@ static int grouping(SceSize bytes, void *data) {
         s->out = (KzOut){ s->transfers, TRANSFERS, s->groups, GROUPS, S.scratch, INDICES, s->pool, POOL, S.corners, CORNERS, &S.done, s->kept, KEPT, &s->plan };
         S.done = 0; S.looking = s;
         sceKernelSignalSema(S.look, 1);
-        kz_plan(&s->plan, &S.uploads, f->words, f->count, f->target);
+        const KzVertices memory = { S.m.ram, s->kept, KZ_RAM_BASE, S.m.ram_bytes, KZ_OWN_BASE, KEPT };
+        kz_plan(&s->plan, &S.uploads, f->words, f->count, f->target, &memory);
         S.n.us_plan = now() - a;
         kz_group(f->words, f->count, S.m.ram, S.m.ram_bytes, KZ_RAM_BASE, f->target, 1, &S.work, &s->out, &s->stats);
         __atomic_store_n(&S.done, S.done | KZ_ALL_DONE, __ATOMIC_RELEASE); /* also when it gave up */

@@ -26,7 +26,9 @@ typedef struct {
     KzPass pass[KZ_PASSES]; uint32_t passes;
     uint32_t more;              /* passes that had no canvas */
     uint32_t wide[KZ_CANVASES], high[KZ_CANVASES]; /* what is used of each */
+    uint32_t copy, copy_end;    /* draws that are left out: they only put the finished picture on the screen */
 } KzPlan;
+typedef struct { const uint8_t *ram, *kept; uint32_t ram_base, ram_bytes, kept_base, kept_bytes; } KzVertices; /* where vertices are */
 typedef struct { struct { uint32_t at, from, to; } upload[KZ_UPLOADS]; uint32_t uploads; } KzUploads; /* only while planning */
 
 static inline uint32_t kz_pass_wide(uint32_t psm) { return psm == 3u ? 4u : 2u; }
@@ -124,7 +126,97 @@ static inline void kz_plan_place(KzPlan *p, const KzUploads *u) {
     }
 }
 
-static inline void kz_plan(KzPlan *p, KzUploads *u, const uint32_t *list, uint32_t words, uint32_t target) {
+/* Some games draw the whole picture beside the one on the screen and then copy it there, dot for
+ * dot, before anything else. The picture beside it is the main one then: drawn there, it has all
+ * our pixels, and the copy has nothing left to do. */
+static inline int kz_plan_corner(const uint8_t *q, uint32_t vt, uint32_t uv, uint32_t xy, int32_t at[4]) {
+    for (uint32_t k = 0; k < 4u; ++k) {
+        const uint32_t kind = k < 2u ? vt & 3u : vt >> 7 & 3u, from = (k < 2u ? uv : xy) + (k & 1u) * (kind == 3u ? 4u : 2u);
+        if (kind == 3u) {
+            float f; memcpy(&f, q + from, 4);
+            if (!(f >= -4096.0f && f <= 4096.0f)) return 0;
+            at[k] = (int32_t)f;
+            if ((float)at[k] != f) return 0;
+        } else { int16_t v; memcpy(&v, q + from, 2); at[k] = v; }
+    }
+    return 1;
+}
+static inline void kz_plan_copied(KzPlan *p, const KzUploads *u, const uint32_t *list, uint32_t words, const KzVertices *mem) {
+    uint32_t m = 0;
+    while (m < p->passes && !p->pass[m].main) ++m;
+    if (!m || m == p->passes) return;
+    const KzPass *const to = &p->pass[m];
+    if (!to->reads || to->read[0].at != to->begin) return; /* its first draw has a picture in video memory as its texture */
+    const uint32_t from = to->read[0].address, width = to->read[0].width, format = to->read[0].format;
+    int there = 0;
+    for (uint32_t i = 0; i < m; ++i) there |= p->pass[i].target == from && p->pass[i].stride == width && p->pass[i].psm == format && p->pass[i].w >= 480u && p->pass[i].h >= 272u;
+    if (!there || from == to->target) return;
+    const uint32_t end = from + width * kz_pass_wide(format) * 272u;
+    for (uint32_t i = 0; i < p->passes; ++i) { /* nothing else in its place */
+        const KzPass *q = &p->pass[i];
+        if (q->target >= from && q->target < end && (i > m || q->target != from || q->stride != width || q->psm != format)) return;
+    }
+    for (uint32_t i = 0; i < u->uploads; ++i) if (u->upload[i].from < end && from < u->upload[i].to) return;
+
+    /* The state of that draw. */
+    enum { NEED = 1, HAVE = 2 };
+    static const uint8_t needs[] = { 0x10, 0x12, 0x13, 0x01, 0x1e, 0x21, 0x22, 0x23, 0x24, 0x27, 0x28, 0xb8, 0xc0, 0xc2, 0xc9, 0xd3, 0xd4, 0xd5, 0xe7, 0xe8, 0xe9 };
+    uint8_t is[256] = { 0 };
+    uint32_t r[256] = { 0 }, left = sizeof needs - 2u;
+    for (uint32_t k = 0; k < sizeof needs; ++k) is[needs[k]] = NEED;
+    is[0x10] = is[0x13] = 0; /* those of the address, so the ones before it */
+    for (uint32_t i = to->begin; i-- && left; ) {
+        const uint32_t op = list[i] >> 24;
+        if (is[op] != NEED) continue;
+        is[op] = HAVE; r[op] = list[i] & 0xffffffu; --left;
+        if (op == 0x01u) { is[0x10] = is[0x13] = NEED; left += 2u; }
+    }
+    const uint32_t vt = r[0x12];
+    if (is[0x01] != HAVE || (vt & 0x800000u) == 0 || (vt & 0x7ffe00u & ~0x1800u) || (vt >> 11 & 3u) || (vt & 3u) < 2u || (vt >> 7 & 3u) < 2u || (vt >> 5 & 3u)) return;
+    if (!(r[0x1e] & 1u) || ((r[0x21] | r[0x22] | r[0x24] | r[0x27] | r[0x28] | r[0xd3] | r[0xc2]) & 1u) || (r[0xc0] & 3u) || (r[0xc9] & 7u) != 3u || (r[0xc9] >> 16 & 1u) || r[0xe8] || (r[0xe9] & 255u)) return;
+    if ((r[0x23] & 1u) && !(r[0xe7] & 1u)) return; /* it sets the depth, or asks for it */
+    if (r[0xd4] || (r[0xd5] & 1023u) < 479u || (r[0xd5] >> 10 & 1023u) < 271u) return;
+    static const uint8_t color[8] = { 0, 0, 0, 0, 2, 2, 2, 4 };
+    const uint32_t uv = 0, kind = vt >> 2 & 7u, c = color[kind], t = (vt & 3u) == 3u ? 4u : 2u, x = (vt >> 7 & 3u) == 3u ? 4u : 2u, most = t > x ? (t > c ? t : c) : (x > c ? x : c);
+    if (kind && kind < 4u) return;
+    const uint32_t xy = ((2u * t + (c ? c - 1u : 0u)) / (c ? c : 1u) * (c ? c : 1u) + c + x - 1u) / x * x, step = (xy + 3u * x + most - 1u) / most * most;
+
+    uint32_t base = r[0x10], offset = r[0x13] << 8, a = (((base & 0x0f0000u) << 8) | r[0x01]) + offset, area = 0, i = to->begin;
+    for (; i < to->end && area < 480u * 272u; ++i) {
+        const uint32_t op = list[i] >> 24, val = list[i] & 0xffffffu;
+        if (op == 0x01u) { a = (((base & 0x0f0000u) << 8) | val) + offset; continue; }
+        if (op == 0x10u) { base = val; continue; }
+        if (op == 0x13u) { offset = val << 8; continue; }
+        if (op == 0u || op == 0xcbu || (is[op] == HAVE && r[op] == val)) continue;
+        if (op != 4u || (val >> 16 & 7u) != 6u) return;
+        const uint32_t count = val & 0xffffu;
+        const uint8_t *q = mem->ram;
+        uint32_t off = a - mem->ram_base, bytes = mem->ram_bytes;
+        if (a >= mem->kept_base) { q = mem->kept; off = a - mem->kept_base; bytes = mem->kept_bytes; }
+        if (count > 1024u || (count & 1u) || off >= bytes || bytes - off < count * step) return;
+        for (uint32_t k = 0; k < count; k += 2u) {
+            int32_t one[4], two[4];
+            if (!kz_plan_corner(q + off + k * step, vt, uv, xy, one) || !kz_plan_corner(q + off + (k + 1u) * step, vt, uv, xy, two)) return;
+            if (one[0] != one[2] || one[1] != one[3] || two[0] != two[2] || two[1] != two[3] || one[2] < 0 || one[3] < 0 || two[2] <= one[2] || two[3] <= one[3]) return;
+            const int32_t right = two[2] < 480 ? two[2] : 480, low = two[3] < 272 ? two[3] : 272;
+            if (right > one[2] && low > one[3]) area += (uint32_t)((right - one[2]) * (low - one[3]));
+        }
+        a += count * step;
+    }
+    if (area != 480u * 272u) return;
+    /* It must not be a texture after that: what the game goes on to draw is in ours already. */
+    int still = 1;
+    for (uint32_t k = i; k < words; ++k) {
+        const uint32_t op = list[k] >> 24, val = list[k] & 0xffffffu;
+        if (op == 0xa0u) { still = 0; if ((val & 0x1ffff0u) >= from && (val & 0x1ffff0u) < end) return; }
+        else if (op == 0x1eu && !(val & 1u)) still = 0;
+        else if (still && op >= 4u && op <= 6u) return;
+    }
+    for (uint32_t k = 0; k < m; ++k) if (p->pass[k].target == from) p->pass[k].main = 1;
+    p->copy = to->begin; p->copy_end = i;
+}
+
+static inline void kz_plan(KzPlan *p, KzUploads *u, const uint32_t *list, uint32_t words, uint32_t target, const KzVertices *mem) { /* mem: or NULL */
     /* Only these commands affect this scan. The separate grouping interpreter
      * still receives every word, and i is still the original word offset. */
     enum { TRACK = 1, TARGET = 2, TEXTURE = 4, DRAW = 8, UPLOAD = 16 };
@@ -196,6 +288,7 @@ static inline void kz_plan(KzPlan *p, KzUploads *u, const uint32_t *list, uint32
         }
     }
     if (!now) return;
+    if (mem) kz_plan_copied(p, u, list, words, mem);
     /* Who made each texture: the newest that drew there, if no transfer came after it. */
     uint32_t mains = 0;
     for (uint32_t i = 0; i < p->passes; ++i) {
