@@ -89,6 +89,11 @@ static inline int kz_held_factor(uint32_t *f, uint32_t *fix, float held) {
     return 1;
 }
 
+/* A constant factor f of 0..255 as the GE multiplies by it: (2c + 1)(2f + 1) / 1024, cut to
+ * whole steps. On average that is c * (2f + 1) / 512 and f / 512 - 0.5 of a step. Glows made in
+ * several rounds of thirds come out a few steps too bright where a product is rounded instead. */
+static inline float kz_cut(uint32_t f) { return f ? (float)(2u * f + 1u) / 512.0f : 0.0f; }
+static inline float kz_lost(uint32_t f) { return f ? (0.5f - (float)f / 512.0f) / 255.0f : 0.0f; }
 static inline void kz_blend(uint32_t mode, uint32_t fix_a, uint32_t fix_b, float held, KzPixel *p) {
     static const uint8_t ops[8] = { KZ_OP_ADD, KZ_OP_SUBTRACT, KZ_OP_REVERSE, KZ_OP_MIN, KZ_OP_MAX, KZ_OP_ADD, KZ_OP_ADD, KZ_OP_ADD };
     uint32_t src = mode & 15u, dst = mode >> 4 & 15u;
@@ -110,6 +115,7 @@ static inline void kz_blend(uint32_t mode, uint32_t fix_a, uint32_t fix_b, float
 
     /* What the alpha that goes out has to be for the destination's factor. */
     int own_alpha = 0, dst_hw = -1;
+    float lost_src = 0.0f, lost_dst = 0.0f;
     if (dst == 10u) {
         const uint32_t r = fix_b & 255u, g = fix_b >> 8 & 255u, b = fix_b >> 16 & 255u;
         if (!(fix_b & 0xffffffu)) dst_hw = KZ_F_ZERO;
@@ -117,9 +123,10 @@ static inline void kz_blend(uint32_t mode, uint32_t fix_a, uint32_t fix_b, float
         else {
             if (r != g || g != b) {
                 if (p->held) p->missing |= KZ_MISS_FIX_COLOR;
-                else { p->split = 1; kz_rgb(p->part, fix_b); }
+                else { p->split = 1; p->part[0] = kz_cut(r); p->part[1] = kz_cut(g); p->part[2] = kz_cut(b); }
             }
-            own_alpha = 1; alpha[0] = 0.0f; alpha[1] = (float)(r + g + b) * (1.0f / 765.0f);
+            own_alpha = 1; alpha[0] = 0.0f; alpha[1] = (kz_cut(r) + kz_cut(g) + kz_cut(b)) / 3.0f;
+            lost_dst = (kz_lost(r) + kz_lost(g) + kz_lost(b)) / 3.0f;
             dst_hw = KZ_F_SRC_ALPHA;
         }
     } else {
@@ -133,7 +140,10 @@ static inline void kz_blend(uint32_t mode, uint32_t fix_a, uint32_t fix_b, float
     color[0] = color[1] = color[2] = 1.0f; color[3] = 0.0f;
     if (src == 10u) {
         if (!(fix_a & 0xffffffu)) src_hw = KZ_F_ZERO;
-        else if ((fix_a & 0xffffffu) != 0xffffffu) { kz_rgb(color, fix_a); multiply = 1; }
+        else if ((fix_a & 0xffffffu) != 0xffffffu) {
+            for (uint32_t i = 0; i < 3u; ++i) { const uint32_t f = fix_a >> 8u * i & 255u; color[i] = kz_cut(f); lost_src += kz_lost(f) / 3.0f; }
+            multiply = 1;
+        }
     } else if (src == 6u || src == 7u || ((src == 2u || src == 3u) && own_alpha)) {
         const float times = src >= 6u ? 2.0f : 1.0f;
         color[0] = color[1] = color[2] = src & 1u ? 1.0f : 0.0f;
@@ -146,6 +156,7 @@ static inline void kz_blend(uint32_t mode, uint32_t fix_a, uint32_t fix_b, float
     }
     if (!own_alpha) { alpha[0] = 1.0f; alpha[1] = 0.0f; }
     p->fix = (uint8_t)(multiply || own_alpha);
+    alpha[3] = lost_src + (op == 1u || op == 2u ? -lost_dst : lost_dst); /* what the destination loses, turned into less of the source */
     p->src = src_hw; p->dst = (uint8_t)dst_hw;
     if (p->op == KZ_OP_ADD && src_hw == KZ_F_ONE && dst_hw == KZ_F_ZERO && !p->fix) p->op = KZ_OP_NONE;
 }
@@ -156,7 +167,7 @@ static inline void kz_logic(uint32_t op, uint32_t color, int plain, KzPixel *p) 
     if (op == 5u) { p->write_r = p->write_g = p->write_b = 0; return; } /* leaves what is there */
     if (op == 10u && plain && (color & 255u) && (color >> 8 & 255u) && (color >> 16 & 255u)) {
         for (int i = 0; i < 3; ++i) p->uniform[2][i] = 255.0f / (float)(color >> 8 * i & 255u);
-        p->uniform[2][3] = 0.0f; p->uniform[3][0] = 1.0f; p->uniform[3][1] = p->uniform[3][2] = 0.0f;
+        p->uniform[2][3] = 0.0f; p->uniform[3][0] = 1.0f; p->uniform[3][1] = p->uniform[3][2] = p->uniform[3][3] = 0.0f;
         p->fix = 1; p->op = KZ_OP_ADD; p->src = KZ_F_INV_DST_COLOR; p->dst = KZ_F_ZERO;
         return;
     }

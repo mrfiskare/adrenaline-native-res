@@ -99,7 +99,8 @@ half4 main(
 	// The GE's doubled factors go up to 2. What the destination's has above 1 is
 	// added here where the source is multiplied by the destination too (fixAlpha.z).
 	half over = c.a * (half)fixAlpha.x + (half)fixAlpha.y;
-	c.rgb = saturate(saturate(c.rgb) * ((half3)fixColor.rgb + (half)fixColor.w * c.a) + saturate(over - 1.0h) * (half)fixAlpha.z);
+	c.rgb = saturate(saturate(c.rgb) * ((half3)fixColor.rgb + (half)fixColor.w * c.a) + saturate(over - 1.0h) * (half)fixAlpha.z) - (half)fixAlpha.w;
+	// fixAlpha.w: what the GE loses on average by cutting its products (kz_state.h, kz_cut).
 	c.a = saturate(over);
 #endif
 	return c;

@@ -1071,7 +1071,16 @@ int kz_render_scene(const KzTarget *to, const KzMemory *mem, const KzOut *out, c
             if (p.brighter && !turn) pass = 2u;
             else if (p.brighter) {
                 memcpy(p.uniform[2], p.more, sizeof p.more);
-                p.uniform[2][3] = p.uniform[3][0] = p.uniform[3][2] = 0.0f; p.uniform[3][1] = 1.0f;
+                p.uniform[2][3] = p.uniform[3][0] = p.uniform[3][2] = p.uniform[3][3] = 0.0f; p.uniform[3][1] = 1.0f;
+            }
+            /* The GE cuts what it mixes from four texels to whole steps too. In a glow, scaled down
+             * and up again round after round, that adds up. */
+            if (side && p.textured && !p.own && !p.held && !p.clear && (r[0xc6] & 0x101u) && (p.op == KZ_OP_NONE || p.op == KZ_OP_ADD)) {
+                if (!p.fix) {
+                    p.fix = 1; p.uniform[2][0] = p.uniform[2][1] = p.uniform[2][2] = p.uniform[3][0] = 1.0f;
+                    p.uniform[2][3] = p.uniform[3][1] = p.uniform[3][2] = p.uniform[3][3] = 0.0f;
+                }
+                p.uniform[3][3] += 0.4f / 255.0f;
             }
             if (p.split) { /* channel by channel */
                 if (turn < 2u) { pass = 2u * turn + 2u; p.depth_write = p.s_write = 0; }
@@ -1086,7 +1095,7 @@ int kz_render_scene(const KzTarget *to, const KzMemory *mem, const KzOut *out, c
             if (p.twice && !(again & 1u)) {
                 pass = again + 1u;
                 memset(p.uniform[2], 0, 16);
-                p.uniform[3][0] = p.over[0]; p.uniform[3][1] = p.over[1]; p.uniform[3][2] = 1.0f;
+                p.uniform[3][0] = p.over[0]; p.uniform[3][1] = p.over[1]; p.uniform[3][2] = 1.0f; p.uniform[3][3] = 0.0f;
                 p.fix = 1; p.op = KZ_OP_ADD; p.src = KZ_F_DST_COLOR; p.dst = KZ_F_ONE;
                 p.depth_write = p.s_write = 0;
             }

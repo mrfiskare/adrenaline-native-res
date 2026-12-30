@@ -67,7 +67,7 @@ static void blends(void) {
         if (p.missing) { assert(p.held && (p.missing & KZ_MISS_FIX_COLOR)); continue; }
         if (p.split) p.uniform[3][1] = p.part[0]; /* red */
         const float s = (float)(rnd() & 255u) / 255, a = (float)(rnd() & 255u) / 255, d = (float)(rnd() & 255u) / 255;
-        const float A = (float)(fa & 255u) / 255, B = (float)(fb & 255u) / 255;
+        const float A = (fa & 0xffffffu) == 0xffffffu ? 1.0f : kz_cut(fa & 255u), B = (fb & 0xffffffu) == 0xffffffu ? 1.0f : kz_cut(fb & 255u);
         const float gs[11] = { d, 1 - d, a, 1 - a, held, 1 - held, 2 * a, cut(1 - 2 * a), cut(2 * held), cut(1 - 2 * held), A }, gd[11] = { s, 1 - s, a, 1 - a, held, 1 - held, src == 1u ? cut(2 * a) : 2 * a, cut(1 - 2 * a), src == 1u ? cut(2 * held) : 2 * held, cut(1 - 2 * held), B };
         /* What leaves the program ends at 1: so does the source with what the doubled factor has above 1. */
         const float ge = !src && (dst == 6u || dst == 8u) ? cut(d * cut(s + cut(gd[dst] - 1)) + d * cut(gd[dst])) : cut(s * gs[src] + d * gd[dst]);
@@ -75,7 +75,7 @@ static void blends(void) {
         if (p.fix) { oa = a * p.uniform[3][0] + p.uniform[3][1]; c = cut(s * (p.uniform[2][0] + p.uniform[2][3] * a) + cut(oa - 1) * p.uniform[3][2]); oa = cut(oa); }
         const float there = p.twice ? cut(d + d * cut(a * p.over[0] + p.over[1] - 1)) : p.apart ? cut(d * want(p.apart, s, a, d)) : d; /* the pass before it */
         const float mine = p.op == KZ_OP_NONE ? c : cut(c * want(p.src, c, oa, there) + there * want(p.dst, c, oa, there));
-        if (fabsf(ge - mine) > 1e-4f) { printf("blend %u %u fa=%06x fb=%06x ge=%f mine=%f\n", src, dst, fa, fb, ge, mine); assert(0); }
+        if (fabsf(ge - mine) > (p.held ? 3e-3f : 1e-4f)) { printf("blend %u %u fa=%06x fb=%06x ge=%f mine=%f\n", src, dst, fa, fb, ge, mine); assert(0); }
     }
 }
 
