@@ -180,7 +180,7 @@ cleanly.
 ### All recorded frames, continued (Vita3K in the cloud, 615 frames)
 
 All prepared one to a start of Vita3K. Right (under 1% of the area off): 320, 330,
-342, 347, 355 at ba6cdd8. What brought it there: triangles cut by the near plane
+342, 347, 355 at ba6cdd8, 358 with the near plane's triangles drawn apart (below). What brought it there: triangles cut by the near plane
 are kept in two pieces, a palette per mip level, the far plane and depths beyond
 the range (skies), blending with other factors per color, textures beside the
 picture in one buffer.
@@ -195,4 +195,6 @@ picture in one buffer.
 - A surface drawn twice near the eye, the second time in part, could differ in its
   last depth bits, because triangles next to a cut one were drawn the same way as
   that one (a dark patch on DTM Race Driver's road). Now only the cut ones are, in
-  up to five runs per group.
+  up to five runs per group, where two groups or more use the same vertices. The 358
+  were counted before that last condition; afterwards 8 frames were looked at again.
+  It costs draws: 584 instead of 548 in one God of War frame.
