@@ -370,8 +370,102 @@ static void curves(void) {
     }
 }
 
+/* Following random lists, stall by stall, comes to what one simple step after the other gives. */
+#include "kz_list.h"
+enum { L_BASE = 0x08800000, L_WORDS = 2048, L_OUT = 60000 };
+static uint32_t l_ram[L_WORDS + 2] __attribute__((aligned(8))), l_out[L_OUT], l_op[L_OUT], l_at[L_OUT];
+static uint32_t simple_walk(uint32_t pc, uint32_t steps, int *end) {
+    uint32_t base = 0, offset = 0, n = 0, depth = 0, pausing = 0;
+    struct { uint32_t pc, offset, base; int whole; } s[KZ_CALLS];
+#define L_IN(a) ((a) >= L_BASE && (a) < L_BASE + 4u * L_WORDS)
+    *end = KZ_TOO_LONG;
+    for (uint32_t k = 0; k < steps; ++k) {
+        if (!L_IN(pc)) { *end = KZ_BAD_ADDRESS; return n; }
+        const uint32_t w = l_ram[(pc - L_BASE) / 4u], op = w >> 24, v = w & 0xffffffu, rel = (base + (v & ~3u) + offset) & 0x0fffffffu, here = pc;
+        pc += 4u;
+        if (op == 1u || op == 2u) { l_op[n] = op; l_at[n++] = (base + v + offset) & 0x0fffffffu; }
+        else if (op == 0x10u) base = (v >> 16 & 15u) << 24;
+        else if (op == 0x13u) offset = v * 256u;
+        else if (op == 0x14u) offset = here;
+        else if (op == 8u) pc = rel;
+        else if (op == 0x0au) {
+            uint32_t deep = 0;
+            for (uint32_t d = depth; d && !s[d - 1u].whole; --d) ++deep;
+            if (deep < 2u && depth < KZ_CALLS && L_IN(rel)) { s[depth].pc = pc; s[depth].offset = offset; s[depth++].whole = 0; pc = rel; }
+        } else if (op == 0x0bu) { if (depth) { pc = s[--depth].pc; offset = s[depth].offset; if (s[depth].whole) base = s[depth].base; } }
+        else if (op == 0x0cu) {
+            const uint32_t b = here > L_BASE ? l_ram[(here - L_BASE) / 4u - 1u] : 0u, what = b >> 16 & 255u;
+            if (b >> 24 == 0x0fu) { *end = pausing ? KZ_PAUSED : KZ_FINISHED; return n; }
+            if (b >> 24 != 0x0eu) continue;
+            const uint32_t t = (b << 16 | (v & 0xffffu)) & ~3u;
+            uint32_t go = 0; int call = 0;
+            if (what == 3u) { pausing = 1; continue; }
+            if (what == 0x12u) { if (depth) { pc = s[--depth].pc; offset = s[depth].offset; if (s[depth].whole) base = s[depth].base; } continue; }
+            if (what == 0x10u || what == 0x11u) { go = t; call = what == 0x11u; }
+            else if (what == 0x13u || what == 0x14u) { go = here - 4u + t; call = what == 0x14u; }
+            else if (what == 0x15u || what == 0x16u) { go = (base | t) + offset; call = what == 0x16u; }
+            else continue;
+            go &= 0x0fffffffu;
+            if (!L_IN(go)) continue;
+            if (call) { if (depth == KZ_CALLS) continue; s[depth].pc = pc; s[depth].offset = offset; s[depth].base = base; s[depth++].whole = 1; }
+            pc = go;
+        } else if (op != 7u && op != 9u && op != 0x0eu && op != 0x0fu) { l_op[n] = op; l_at[n++] = v; }
+    }
+    return n;
+}
+static void lists(void) {
+    uint32_t ends[6] = { 0 }, all = 0;
+    for (uint32_t turn = 0; turn < 20000u; ++turn) {
+        for (uint32_t i = 0; i < L_WORDS; ++i) {
+            const uint32_t x = rnd(), r = rnd() % 100u, to = 0x800000u + (rnd() % L_WORDS) * 4u;
+            uint32_t w;
+            if (r < 80u) w = (0x20u + x % 200u) << 24 | (rnd() & 0xffffffu);
+            else if (r < 88u) w = (1u + (x & 1u)) << 24 | (rnd() & 0xffffffu);
+            else if (r < 89u) w = 0x10080000u | (x & 0xffffu);
+            else if (r < 90u) w = x & 1u ? 0x13000000u | (x >> 8 & 0xffu) : x & 2u ? 0x14000000u : 0x13000000u;
+            else if (r < 92u) w = 0x08000000u | to;
+            else if (r < 94u) w = 0x0a000000u | to;
+            else if (r < 96u) w = 0x0b000000u;
+            else if (r < 97u) w = (x & 1u ? 7u : 9u) << 24 | to;
+            else if (r < 98u && i + 1u < L_WORDS) {
+                static const uint8_t kind[10] = { 1, 3, 8, 0x10, 0x11, 0x12, 0x13, 0x14, 0x15, 0x16 };
+                const uint32_t what = kind[x % 10u], t = what >= 0x13u ? what <= 0x14u ? (rnd() % 400u) * 4u - 800u : to : 0x08000000u | to;
+                l_ram[i++] = 0x0e000000u | what << 16 | t >> 16; w = 0x0c000000u | (t & 0xffffu);
+            } else if (r < 99u && !(x & 7u) && i + 1u < L_WORDS) { l_ram[i++] = 0x0f000000u; w = 0x0c000000u; }
+            else w = x & 0x100u ? 0x0c000000u : 0u;
+            l_ram[i] = w;
+        }
+        l_ram[0] = 0x10080000u;
+        int end;
+        const uint32_t n = simple_walk(L_BASE, 4000u, &end);
+        KzList l; KzFlat f = { 0 };
+        uint32_t stall = rnd() & 1u ? 0u : L_BASE;
+        kz_list_start(&l, L_BASE, stall); kz_flat_start(&f, l_out, L_OUT);
+        KzWalk got;
+        for (uint32_t tries = 0; (got = kz_walk(&l, &f, (const uint8_t *)l_ram, L_BASE, 4u * L_WORDS, 4000u)) == KZ_STALLED; ) {
+            if (++tries > 300u) { l.stall = 0; continue; }
+            l.stall = L_BASE + (rnd() % L_WORDS) * 4u;
+            if (l.stall <= l.pc) l.stall = 0;
+        }
+        if (end != KZ_TOO_LONG) assert(got == (KzWalk)end);
+        /* What the flat list says, addresses as whole ones. */
+        uint32_t base = 0, k = 0;
+        for (uint32_t i = 0; i < f.words && k < n; ++i) {
+            const uint32_t op = l_out[i] >> 24, v = l_out[i] & 0xffffffu;
+            if (op == 0x13u) { assert(!v); continue; }
+            if (op == 0x10u) { base = v << 8; continue; }
+            assert(op == l_op[k] && (op == 1u || op == 2u ? base | v : v) == l_at[k]);
+            ++k;
+        }
+        if (end != KZ_TOO_LONG) assert(k == n);
+        ++ends[end]; all += k;
+    }
+    assert(ends[KZ_FINISHED] > 100u && ends[KZ_PAUSED] && ends[KZ_BAD_ADDRESS]);
+    printf("lists: %u words compared, finished %u, paused %u, out of memory %u, endless %u\n", all, ends[KZ_FINISHED], ends[KZ_PAUSED], ends[KZ_BAD_ADDRESS], ends[KZ_TOO_LONG]);
+}
+
 int main(int n, char **a) {
-    textures(); fast(); sprites(); blends(); places(); parts(); steps(); curves();
+    textures(); fast(); sprites(); blends(); places(); parts(); steps(); curves(); lists();
     for (int i = 1; i < n; ++i) recording(a[i]);
     puts("kzodg renderer host tests pass");
     return 0;
