@@ -135,10 +135,11 @@ static uint64_t look(const uint8_t *p, uint32_t bytes, int check, uint64_t seed,
     return seed;
 }
 
-/* The colors of an indexed texture. */
-static int palette(Events *e, const uint32_t *r, uint32_t format, uint32_t **to) {
+/* The colors of an indexed texture. `sets`: so many levels of a P4 texture, each with 16
+ * colors of its own (the texture mode's bit 8): the PSP goes on 16 further for each. */
+static int palette(Events *e, const uint32_t *r, uint32_t format, uint32_t sets, uint32_t **to) {
     KzCounts *c = e->counts;
-    const uint32_t entries = format == 4u ? 16u : 256u, clut_wide = (r[0xc5] & 3u) == 3u ? 4u : 2u;
+    const uint32_t entries = format == 4u ? 16u * sets : 256u, clut_wide = (r[0xc5] & 3u) == 3u ? 4u : 2u;
     const uint32_t loaded = (r[0xc4] & 63u) * 32u, address = (r[KZ_CLUT_LOW] & 0xfffff0u) | (r[KZ_CLUT_HIGH] & 0x0f0000u) << 8;
     uint32_t left, org, bytes = loaded ? loaded : 256u * clut_wide;
     const uint8_t *clut = source(e, address, bytes, &left, &org);
@@ -158,7 +159,9 @@ static int palette(Events *e, const uint32_t *r, uint32_t format, uint32_t **to)
         if (!q->data) {
             q->data = (uint32_t *)(void *)texels(entries * 4u);
             if (!q->data) return -3;
-            kz_tex_palette(r[0xc5], format, copy, bytes, entries, local);
+            if (sets == 1u) kz_tex_palette(r[0xc5], format, copy, bytes, entries, local);
+            else for (uint32_t s = 0, skip = 0; s < sets; ++s, skip += 16u * clut_wide)
+                kz_tex_palette(r[0xc5], format, copy + (skip < bytes ? skip : 0u), skip < bytes ? bytes - skip : 0u, 16u, local + 16u * s);
             memcpy(q->data, local, entries * 4u);
             q->hash = hash; q->entries = entries;
             ++c->palettes;
@@ -198,8 +201,9 @@ static int texture_made(Events *e, const uint32_t *r, int check, SceGxmTexture *
         if (!from[i]) { if (!i) return -1; n = i; break; }
     }
     const uint32_t indexed = format >= 4u && format <= 7u, wide = kz_tex_out_bytes(format) << WIDE(format);
+    const uint32_t sets = format == 4u && (r[0xc2] >> 8 & 1u) ? n : 1u;
     const uint32_t key[4] = { origin[0], r[0xb8] | format << 16 | (r[0xc2] & 1u) << 20 | n << 21 | (format == 6u || format == 7u ? 1u << 24 : 0u),
-        (uint32_t)level[0].buffer_width | (format == 6u || format == 7u ? (r[0xc5] & 0xfffcu) << 12 : 0u), n > 1u ? origin[1] : 0u };
+        (uint32_t)level[0].buffer_width | (sets > 1u ? 1u << 11 : 0u) | (format == 6u || format == 7u ? (r[0xc5] & 0xfffcu) << 12 : 0u), n > 1u ? origin[1] : 0u };
     uint32_t at = ((key[0] ^ key[1] * 0x9e3779b1u ^ key[2] * 0x85ebca6bu ^ key[3] * 0xc2b2ae35u) * 0x9e3779b1u) >> 22;
     Texture *t = NULL;
     for (uint32_t i = 0; i < TEXTURES; ++i, at = (at + 1u) & (TEXTURES - 1u)) {
@@ -240,6 +244,7 @@ static int texture_made(Events *e, const uint32_t *r, int check, SceGxmTexture *
                 const uint32_t pitch = ((l->w + 7u) & ~7u) * wide, out_bytes = pitch * l->h;
                 if (kz_tex_fast(l->w, l->h, l->buffer_width, l->format, l->swizzled, l->shift, l->mask, stage, size[i], d, pitch >> WIDE(format))) return -4;
                 if (WIDE(format)) for (uint32_t k = out_bytes / 4u; k--; ) ((uint32_t *)(void *)d)[k] = kz_4444(((const uint16_t *)(void *)d)[k]);
+                if (sets > 1u && i) for (uint32_t k = 0; k < out_bytes; k += 4u) *(uint32_t *)(void *)(d + k) |= i * 0x10101010u;
                 stage += (size[i] + 63u) & ~63u;
                 d += out_bytes;
             }
@@ -254,7 +259,7 @@ static int texture_made(Events *e, const uint32_t *r, int check, SceGxmTexture *
     if (sceGxmTextureInitLinear(to, t->v[t->now].data, formats[WIDE(format) ? 3u : kz_tex_out(format)], level[0].w, level[0].h, n)) return -5;
     if (indexed) {
         uint32_t *data = NULL;
-        const int rc = palette(e, r, format, &data);
+        const int rc = palette(e, r, format, sets, &data);
         if (rc) return rc;
         sceGxmTextureSetPalette(to, data);
     }
@@ -857,7 +862,7 @@ int kz_render_scene(const KzTarget *to, const KzMemory *mem, const KzOut *out, c
             if (p.own >= 2u && own) {
                 SceGxmTexture colors;
                 uint32_t *data = NULL;
-                const int no = palette(&e, r, 7u, &data);
+                const int no = palette(&e, r, 7u, 1u, &data);
                 if (no) KZ_FAIL(-30 + no);
                 if ((rc = sceGxmTextureInitLinear(&colors, data, SCE_GXM_TEXTURE_FORMAT_U8U8U8U8_ABGR, 256, 1, 0)) != 0) goto end;
                 if (p.own == 3u) sceGxmTextureSetUAddrMode(&colors, SCE_GXM_TEXTURE_ADDR_REPEAT);
