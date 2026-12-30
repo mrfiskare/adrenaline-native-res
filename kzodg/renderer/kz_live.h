@@ -14,7 +14,10 @@ typedef struct {
     uint8_t *cached;                    /* for the CPU alone */
     volatile uint32_t *notify;          /* two notification words */
     int (*vram_ready)(uint32_t address); /* "list": whether that copy holds the KiB at `address`; asks for it if not. NULL: it always does */
+    uint8_t *fast;                      /* KZ_FAST bytes of the Vita's video memory for the main picture's depth, which is stored and loaded
+                                         * there in half the time; NULL: it lies in `surfaces` */
 } KzLiveMemory;
+enum { KZ_FAST = 960 * 544 * 4 };
 typedef struct {
     uint32_t frames, dropped, no_picture, overflowed, drawn, failed, last_error, bad_lists; /* since the start */
     uint32_t words, groups, draws, skipped, missing, indices, pool, corners, uniforms;    /* of the last one */

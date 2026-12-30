@@ -300,7 +300,7 @@ int kz_live_open(const KzLiveMemory *m) {
     S.m = *m;
     uint8_t *p = m->surfaces;
     for (uint32_t i = 0; i < 3u; ++i, p += COLOR) S.color[i] = p;
-    S.depth = p; S.canvas = p + COLOR; S.texels = S.canvas + KZ_CANVASES * CANVAS + CANVAS_DEPTH;
+    S.depth = m->fast ? m->fast : p; S.canvas = p + COLOR; S.texels = S.canvas + KZ_CANVASES * CANVAS + CANVAS_DEPTH;
     p = m->slots;
     uint8_t *c = m->cached;
     for (uint32_t i = 0; i < LISTS; ++i, c += LIST * 4u) S.lists[i].words = (uint32_t *)(void *)c;

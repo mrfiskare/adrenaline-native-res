@@ -22,10 +22,10 @@ enum { TRIES = 18 };
 #endif
 static int tries(const char *tag) {
     static const struct { const char *name; uint32_t what; } way[] = {
-        { "as_it_is", 0 }, { "depth_kept", KZ_TRY_WHOLE }, { "small_textures", KZ_TRY_SMALL }, { "point", KZ_TRY_POINT }, { "no_texture", KZ_TRY_NO_TEXTURE }, { "no_fog", KZ_TRY_NO_FOG },
+        { "as_it_is", 0 },  { "small_textures", KZ_TRY_SMALL }, { "point", KZ_TRY_POINT }, { "no_texture", KZ_TRY_NO_TEXTURE }, { "no_fog", KZ_TRY_NO_FOG },
         { "no_fog_no_texture", KZ_TRY_NO_FOG | KZ_TRY_NO_TEXTURE }, { "no_blended", KZ_TRY_NO_BLENDED }, { "no_opaque", KZ_TRY_NO_OPAQUE },
         { "scenes_alone", KZ_TRY_NOTHING }, { "as_it_is_again", 0 },
-        { "vertices_alone", KZ_TRY_NO_PIXELS } };
+        { "vertices_alone", KZ_TRY_NO_PIXELS }, { "stencil_alone", KZ_TRY_STENCIL } };
     for (unsigned w = 0; w < sizeof way / sizeof *way; ++w) {
         static uint32_t us[24][TRIES - 2], gave[24][TRIES - 2], all[TRIES - 2];
         uint32_t n = 0, least, middle, most;
@@ -58,12 +58,13 @@ static int tries(const char *tag) {
 /* What a scene costs that draws nothing, or one opaque picture: by where and how its pixels
  * and depth are kept. Four in a row, so that the time to start and to notice counts less. */
 static int surfaces(void) {
-    enum { TILED = 1, FAST = 2, DEPTH_FAST = 4, LOAD = 8, STORE = 16, D16 = 32, SMALL = 64, S8 = 128 };
+    enum { TILED = 1, FAST = 2, DEPTH_FAST = 4, LOAD = 8, STORE = 16, D16 = 32, SMALL = 64, S8 = 128, ROWS = 256, BOTH = 512 };
     static const struct { const char *name; uint32_t is; } way[] = {
         { "main", 0 }, { "main_tiled", TILED }, { "cdram", FAST }, { "cdram_tiled", FAST | TILED },
         { "main_store", STORE }, { "main_load_store", LOAD | STORE }, { "main_tiled_load_store", TILED | LOAD | STORE },
         { "main_d16_load_store", D16 | LOAD | STORE }, { "main_depth_cdram_load_store", DEPTH_FAST | LOAD | STORE },
-        { "cdram_all_load_store", FAST | DEPTH_FAST | LOAD | STORE }, { "main_s8_load_store", S8 | LOAD | STORE }, { "main_quarter", SMALL }, { "main_quarter_load_store", SMALL | LOAD | STORE } };
+        { "cdram_all_load_store", FAST | DEPTH_FAST | LOAD | STORE }, { "main_s8", S8 }, { "main_s8_store", S8 | STORE }, { "main_s8_load", S8 | LOAD }, { "main_s8_load_store", S8 | LOAD | STORE }, { "main_s8_linear_store", S8 | ROWS | STORE },
+        { "main_df32_cdram_s8_load_store", BOTH | LOAD | STORE }, { "main_quarter", SMALL }, { "main_quarter_load_store", SMALL | LOAD | STORE } };
     const uint32_t bytes = 960u * 544u * 4u;
     ProbeBlock block[4];
     memset(block, 0, sizeof block);
@@ -84,29 +85,32 @@ static int surfaces(void) {
         SceGxmDepthStencilSurface depth;
         rc = sceGxmColorSurfaceInit(&color, SCE_GXM_COLOR_FORMAT_U8U8U8U8_ABGR, is & TILED ? SCE_GXM_COLOR_SURFACE_TILED : SCE_GXM_COLOR_SURFACE_LINEAR, SCE_GXM_COLOR_SURFACE_SCALE_NONE,
             SCE_GXM_OUTPUT_REGISTER_SIZE_32BIT, 960, 544, 960, block[is & FAST ? 1 : 0].ptr);
-        if (!rc && (is & S8)) rc = sceGxmDepthStencilSurfaceInit(&depth, SCE_GXM_DEPTH_STENCIL_FORMAT_S8, SCE_GXM_DEPTH_STENCIL_SURFACE_TILED, 960, NULL, block[2].ptr);
+        if (!rc && (is & S8)) rc = sceGxmDepthStencilSurfaceInit(&depth, SCE_GXM_DEPTH_STENCIL_FORMAT_S8, is & ROWS ? SCE_GXM_DEPTH_STENCIL_SURFACE_LINEAR : SCE_GXM_DEPTH_STENCIL_SURFACE_TILED, 960, NULL, block[2].ptr);
+        else if (!rc && (is & BOTH)) rc = sceGxmDepthStencilSurfaceInit(&depth, SCE_GXM_DEPTH_STENCIL_FORMAT_DF32_S8, SCE_GXM_DEPTH_STENCIL_SURFACE_TILED, 960, block[2].ptr, block[3].ptr);
         else if (!rc) rc = sceGxmDepthStencilSurfaceInit(&depth, is & D16 ? SCE_GXM_DEPTH_STENCIL_FORMAT_D16 : SCE_GXM_DEPTH_STENCIL_FORMAT_S8D24, SCE_GXM_DEPTH_STENCIL_SURFACE_TILED, 960, block[is & DEPTH_FAST ? 3 : 2].ptr, NULL);
         if (rc) { probe_log("SURFACE what=%s rc=%08x\n", way[w].name, (unsigned)rc); continue; }
         sceGxmDepthStencilSurfaceSetForceLoadMode(&depth, is & LOAD ? SCE_GXM_DEPTH_STENCIL_FORCE_LOAD_ENABLED : SCE_GXM_DEPTH_STENCIL_FORCE_LOAD_DISABLED);
         sceGxmDepthStencilSurfaceSetForceStoreMode(&depth, is & STORE ? SCE_GXM_DEPTH_STENCIL_FORCE_STORE_ENABLED : SCE_GXM_DEPTH_STENCIL_FORCE_STORE_DISABLED);
         const SceGxmValidRegion quarter = { 479, 271 };
         uint32_t us[2][8], least, middle[2], most;
+        int drawn = 0, ended = 0;
         for (unsigned filled = 0; filled < 2u; ++filled) {
             for (unsigned k = 0; k < 8u; ++k) {
                 sceGxmFinish(g_gpu.ctx);
                 const uint32_t from = (uint32_t)sceKernelGetProcessTimeWide();
                 for (unsigned n = 0; n < 4u; ++n) {
-                    if ((rc = sceGxmBeginScene(g_gpu.ctx, 0, rt, is & SMALL ? &quarter : NULL, NULL, NULL, &color, &depth)) != 0) { probe_log("SURFACE what=%s begin=%08x\n", way[w].name, (unsigned)rc); break; }
-                    if (filled) rc = kz_try_fill(g_gpu.ctx);
+                    if ((rc = sceGxmBeginScene(g_gpu.ctx, 0, rt, is & SMALL ? &quarter : NULL, NULL, NULL, &color, &depth)) != 0) { if (!k && !n) probe_log("SURFACE what=%s begin=%08x\n", way[w].name, (unsigned)rc); continue; }
+                    if (filled && (rc = kz_try_fill(g_gpu.ctx)) != 0) drawn = rc;
                     const SceGxmNotification done = { note, ++value };
-                    sceGxmEndScene(g_gpu.ctx, NULL, &done);
+                    if ((rc = sceGxmEndScene(g_gpu.ctx, NULL, &done)) != 0) ended = rc;
                 }
+                if (rc) { us[filled][k] = 0; continue; }
                 while (*note != value && (uint32_t)sceKernelGetProcessTimeWide() - from < 1000000u) sceKernelDelayThread(50);
                 us[filled][k] = ((uint32_t)sceKernelGetProcessTimeWide() - from) / 4u;
             }
             probe_stats_minmax_u32(us[filled], 8, &least, &middle[filled], &most);
         }
-        probe_log("SURFACE what=%s empty_us=%u filled_us=%u rc=%d\n", way[w].name, (unsigned)middle[0], (unsigned)middle[1], rc);
+        probe_log("SURFACE what=%s empty_us=%u filled_us=%u drawn=%08x ended=%08x\n", way[w].name, (unsigned)middle[0], (unsigned)middle[1], (unsigned)drawn, (unsigned)ended);
     }
     sceGxmFinish(g_gpu.ctx);
     sceGxmDestroyRenderTarget(rt);
@@ -115,7 +119,7 @@ static int surfaces(void) {
 }
 
 static int live(const char *tag, uint32_t picture) {
-    ProbeBlock surfaces = { 0 }, slots = { 0 };
+    ProbeBlock surfaces = { 0 }, slots = { 0 }, fast = { 0 };
     uint32_t bytes[3];
     int rc;
     kz_live_bytes(&bytes[0], &bytes[1], &bytes[2]);
@@ -123,8 +127,9 @@ static int live(const char *tag, uint32_t picture) {
     if (!cached) { probe_log("LIVE tag=%s no room for cached=%u\n", tag, (unsigned)bytes[2]); return -20; }
     if ((rc = probe_alloc_block("live-surfaces", bytes[0], PROBE_MEM_MAIN_RW, &surfaces, NULL)) != 0) return rc;
     if ((rc = probe_alloc_block("live-slots", bytes[1], PROBE_MEM_MAIN_RW, &slots, NULL)) != 0) return rc;
+    if ((rc = probe_alloc_block("live-fast", KZ_FAST, PROBE_MEM_CDRAM_RW, &fast, NULL)) != 0) return rc;
     probe_log("LIVE tag=%s surfaces=%u slots=%u cached=%u\n", tag, (unsigned)bytes[0], (unsigned)bytes[1], (unsigned)bytes[2]);
-    const KzLiveMemory m = { S.ram.ptr, S.h.memory, S.vram, surfaces.ptr, slots.ptr, cached, sceGxmGetNotificationRegion() + 20, NULL };
+    const KzLiveMemory m = { S.ram.ptr, S.h.memory, S.vram, surfaces.ptr, slots.ptr, cached, sceGxmGetNotificationRegion() + 20, NULL, fast.ptr };
     if ((rc = kz_live_open(&m)) != 0) return rc;
     if ((rc = kz_live_draw_open(g_gpu.patch)) != 0) return rc;
     const uint32_t end = KZ_RAM_BASE + S.h.words * 4u;

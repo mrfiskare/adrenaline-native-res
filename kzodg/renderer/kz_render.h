@@ -62,7 +62,7 @@ typedef struct {
 #ifdef KZ_LIVE_LIBC /* for a test app alone: what does the GPU's time go into? */
 enum { KZ_TRY_ROWS = 1 /* textures in rows */, KZ_TRY_SMALL = 2 /* every texture is one of 8x8 */, KZ_TRY_NO_FOG = 4, KZ_TRY_NO_BLENDED = 8, KZ_TRY_NO_OPAQUE = 16, KZ_TRY_NO_PIXELS = 32 /* cut to one tile: the vertices alone */,
     KZ_TRY_POINT = 64, KZ_TRY_NOTHING = 128 /* the scenes alone */, KZ_TRY_NO_TEXTURE = 256,
-    KZ_TRY_WHOLE = 512 /* the depth is kept between scenes where the stencil would do */ };
+    KZ_TRY_STENCIL = 512 /* the stencil alone is kept between scenes where that would do */ };
 extern uint32_t kz_try;
 #define KZ_TRYING(what) (kz_try & (what))
 #else

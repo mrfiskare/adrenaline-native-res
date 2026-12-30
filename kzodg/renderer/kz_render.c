@@ -867,9 +867,9 @@ int kz_render_scene(const KzTarget *to, const KzMemory *mem, const KzOut *out, c
             if (scenes > 1 && (gone ? asks_stored(r) && kz_plan_main(plan, out->groups[i].aux - 1u, r) : asks_deep(out, i))) { last_deep = i; whole |= !gone && asks_depth(r); }
         }
     }
-    /* The stencil alone is a quarter of the bytes to store and load. The GPU has the depth in
-     * its tiles all the same while a scene is drawn. */
-    if (last_deep && !whole && !keep_depth && !KZ_TRYING(KZ_TRY_WHOLE)) {
+    /* The stencil alone would be a quarter of the bytes to store and load, but the Vita refuses the
+     * scene or its first draw (805b001f; Vita3K doesn't): only tried in the test app. */
+    if (last_deep && !whole && !keep_depth && KZ_TRYING(KZ_TRY_STENCIL)) {
         const float ground = sceGxmDepthStencilSurfaceGetBackgroundDepth(&deep);
         deep = to->canvases->stencil;
         sceGxmDepthStencilSurfaceSetBackgroundDepth(&deep, ground);

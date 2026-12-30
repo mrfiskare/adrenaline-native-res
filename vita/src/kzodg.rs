@@ -31,6 +31,7 @@ struct LiveMemory {
     cached: *mut u8,
     notify: *mut u32,
     vram_ready: unsafe extern "C" fn(address: u32) -> i32,
+    fast: *mut u8,
 }
 
 /// `KzLiveNumbers`.
@@ -169,6 +170,40 @@ unsafe fn gpu_block(name: &'static [u8], bytes: u32) -> Block {
     NO_BLOCK
 }
 
+/// The main picture's depth, `KZ_FAST`.
+const FAST_BYTES: u32 = 960 * 544 * 4;
+/// Video memory the PSP's movies need when they start.
+const LEAVE_CDRAM_KIB: i32 = 2 * 1024;
+
+/// Video memory for the depth, if enough is left after it.
+unsafe fn fast_block() -> Block {
+    let bytes = FAST_BYTES.next_multiple_of(256 * 1024);
+    if free_cdram() < bytes as i32 / 1024 + LEAVE_CDRAM_KIB {
+        return NO_BLOCK;
+    }
+    let block = sys::alloc_block(b"KzodgFast\0".as_ptr(), sys::SCE_KERNEL_MEMBLOCK_TYPE_USER_CDRAM_RW, bytes, null_mut());
+    if block < 0 {
+        return NO_BLOCK;
+    }
+    let mut base: *mut c_void = null_mut();
+    sys::sceKernelGetMemBlockBase(block, &mut base);
+    if !base.is_null() && gxm::sceGxmMapMemory(base, bytes, gxm::MEMORY_ATTRIB_READ | gxm::MEMORY_ATTRIB_WRITE) >= 0 {
+        return Block { id: block, base: base.cast(), mapped: true };
+    }
+    sys::free_block(block);
+    NO_BLOCK
+}
+
+fn free_cdram() -> i32 {
+    // Safe: all zeroes is valid, and the size is set.
+    unsafe {
+        let mut info: sys::SceKernelFreeMemorySizeInfo = core::mem::zeroed();
+        info.size = core::mem::size_of::<sys::SceKernelFreeMemorySizeInfo>() as i32;
+        sys::sceKernelGetFreeMemorySize(&mut info);
+        info.size_cdram / 1024
+    }
+}
+
 unsafe fn plain_block(name: &'static [u8], bytes: u32) -> Block {
     let block = sys::alloc_block(name.as_ptr(), sys::SCE_KERNEL_MEMBLOCK_TYPE_USER_RW, bytes.next_multiple_of(4096), null_mut());
     let mut base: *mut c_void = null_mut();
@@ -201,6 +236,8 @@ unsafe fn open_memory() -> bool {
     } else {
         (NO_BLOCK, NO_BLOCK, NO_BLOCK)
     };
+    let cdram = free_cdram();
+    let d = if mapped { fast_block() } else { NO_BLOCK };
     let memory = LiveMemory {
         ram: arenas::PSP_RAM_FOR_GPU.load(Ordering::Acquire),
         ram_bytes: arenas::PSP_RAM_FOR_GPU_BYTES.load(Ordering::Acquire),
@@ -210,6 +247,7 @@ unsafe fn open_memory() -> bool {
         cached: c.base,
         notify: gxm::sceGxmGetNotificationRegion().add(NOTIFICATION_SLOT),
         vram_ready,
+        fast: d.base,
     };
     let there = mapped && !memory.surfaces.is_null() && !memory.slots.is_null() && !memory.cached.is_null();
     let after = free_memory();
@@ -219,7 +257,7 @@ unsafe fn open_memory() -> bool {
         true => kz_live_open(&memory),
     };
     user_log::line(format_args!(
-        "{}: KZODG memory: psp ram mapped {} ({} KiB), surfaces {} KiB, slots {} KiB, cached {} KiB, rc {:08x}; free user {} -> {} KiB, phycont {} -> {} KiB",
+        "{}: KZODG memory: psp ram mapped {} ({} KiB), surfaces {} KiB, slots {} KiB, cached {} KiB, rc {:08x}; free user {} -> {} KiB, phycont {} -> {} KiB, cdram {} -> {} KiB, depth there {}",
         if rc >= 0 { "OK" } else { "ERROR" },
         mapped,
         memory.ram_bytes / 1024,
@@ -230,13 +268,17 @@ unsafe fn open_memory() -> bool {
         before.0,
         after.0,
         before.1,
-        after.1
+        after.1,
+        cdram,
+        free_cdram(),
+        !memory.fast.is_null()
     ));
     if rc == -1 || rc == -2 {
         // Nobody has used them yet.
         a.free();
         b.free();
         c.free();
+        d.free();
     }
     rc >= 0
 }
