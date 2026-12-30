@@ -195,6 +195,9 @@ picture in one buffer.
 - A surface drawn twice near the eye, the second time in part, could differ in its
   last depth bits, because triangles next to a cut one were drawn the same way as
   that one (a dark patch on DTM Race Driver's road). Now only the cut ones are, in
-  up to five runs per group, where two groups or more use the same vertices. The 358
-  were counted before that last condition; afterwards 8 frames were looked at again.
-  It costs draws: 584 instead of 548 in one God of War frame.
+  up to five runs per group. It costs draws: 5 more per frame on average, 598 instead
+  of 548 in one God of War frame. Splitting only where two groups use the same vertices
+  saved half of them, but five frames lost what they had gained (Assassin's Creed 0.7%
+  off, 3.3% with it).
+- Reflections (shade mapping) took a normal's length wrong where the world matrix
+  stretches a model: Driver's car was up to 30 levels too bright. Fixed at 32f1afb.

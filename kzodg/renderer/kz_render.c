@@ -726,13 +726,6 @@ int kz_render_scene(const KzTarget *to, const KzMemory *mem, const KzOut *out, c
     if (to->fill && (rc = fill(to, to->fill_color, NULL, &used)) != 0) goto end;
 #define KZ_FAIL(code) do { rc = (code); goto end; } while (0)
     Held held = { .can = { 1 }, .passes = 0 };
-    /* Vertices that two groups or more draw from: a surface may be drawn once more there. */
-    uint32_t once[32] = { 0 }, more[32] = { 0 };
-    for (uint32_t i = 0; i < stats->groups; ++i) {
-        if (out->groups[i].kind != KZ_TRIANGLES || !out->groups[i].count) continue;
-        const uint32_t h = out->groups[i].base * 0x9e3779b1u >> 22, bit = 1u << (h & 31u);
-        more[h >> 5] |= once[h >> 5] & bit; once[h >> 5] |= bit;
-    }
     uint32_t pass = 0; /* of a group that is drawn more than once */
     for (uint32_t i = 0; i < stats->groups; pass ? (void)0 : (void)++i) {
         const KzGroup *g = &out->groups[i];
@@ -974,8 +967,7 @@ int kz_render_scene(const KzTarget *to, const KzMemory *mem, const KzOut *out, c
             /* In their order: those the near plane cuts with GXM's perspective, the others without. */
             const uint32_t all = v.draw_vectors * 16u;
             uint32_t part[2 * KZ_CLEAR + 4] = { 0u, g->near }, parts = 2;
-            const uint32_t h = g->base * 0x9e3779b1u >> 22; /* one more draw for each run, only where it matters */
-            if (more[h >> 5] >> (h & 31u) & 1u) for (uint32_t k = 0; k < 2u * KZ_CLEAR && g->clear[k | 1u]; ++k) part[parts++] = 3u * g->clear[k];
+            for (uint32_t k = 0; k < 2u * KZ_CLEAR && g->clear[k | 1u]; ++k) part[parts++] = 3u * g->clear[k];
             part[parts++] = g->near_end; part[parts] = g->count;
             if (used + all > to->uniform_bytes) KZ_FAIL(-24);
             float (*d)[4] = (float (*)[4])(void *)(to->uniforms + used);
