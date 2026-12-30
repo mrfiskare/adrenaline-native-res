@@ -54,6 +54,8 @@ uniform float4 uDraw[KZ_DRAW_VECTORS] : BUFFER[0];
 #define uTexgenQ uDraw[16]
 // Position, coordinates or normal; w: the normal at length 1.
 #define uTexgenFrom uDraw[17]
+// How long each of the model's axes is where the normal gets its length 1.
+#define uNormalSize uDraw[19].xyz
 // The PSP keeps what lies beyond the far end of its depth range, at the end's
 // depth: which z / w that end is, or a number out of reach. Free is as far on
 // the other side: it leaves a corner behind the eye (w < 0) where it is, or the
@@ -241,7 +243,8 @@ void main(
 	vColor = float4(color.xyz * uColorTwice, color.w * uAlphaTimes) + uColorPlus;
 
 #if TEXGEN
-	float3 single = normal * lerp(1.0f, rsqrt(max(dot(normal, normal), 1.0e-12f)), uTexgenFrom.w);
+	float3 sized = normal * uNormalSize;
+	float3 single = normal * lerp(1.0f, rsqrt(max(dot(sized, sized), 1.0e-12f)), uTexgenFrom.w);
 	float3 from = uTexgenFrom.x * v.xyz + uTexgenFrom.y * float3(aTexcoord * uTexcoord.xy, 0.0f) + uTexgenFrom.z * single;
 	float4 source = float4(from, 1.0f);
 	vTexcoord = float3(dot(uTexgenU, source), dot(uTexgenV, source), dot(uTexgenQ, source)) * over;

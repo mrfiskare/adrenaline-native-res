@@ -65,6 +65,24 @@ static void give_up(const char *where) {
 }
 static void gpu_done(uint32_t value, const char *where) { if (probe_wait_notify(S.nf, value, PATIENCE) < 0) give_up(where); }
 
+/* Says where everything stopped, when nothing has moved for a while: in GXM's own calls nothing else can. */
+static struct { volatile uint32_t beat, check, rep, step; } W;
+#define STEP_AT(s) do { W.step = (s); ++W.beat; } while (0)
+static int watching(SceSize bytes, void *data) {
+    (void)bytes; (void)data;
+    uint32_t last[5] = { 0 }, still = 0;
+    for (;;) {
+        sceKernelDelayThread(1000000);
+        const uint32_t is[5] = { W.beat, S.pictures, kz_render_at[0], kz_render_at[1], S.nv ? *S.nv + *S.nf : 0u };
+        if (memcmp(is, last, sizeof is)) { memcpy(last, is, sizeof is); still = 0; continue; }
+        if (++still < 20u) continue;
+        probe_log("HUNG check=%u rep=%u step=%u group=%u place=%u issued=%u vertex=%u fragment=%u\nDONE rc=-98 cleanup=0\n", (unsigned)W.check, (unsigned)W.rep, (unsigned)W.step,
+            (unsigned)kz_render_at[0], (unsigned)kz_render_at[1], (unsigned)S.pictures, S.nv ? (unsigned)*S.nv : 0u, S.nf ? (unsigned)*S.nf : 0u);
+        sceKernelExitProcess(1);
+    }
+    return 0;
+}
+
 static void cull(Slot *s) {
     KzCull c = { 0 };
     kz_cull(&s->out, &s->stats, S.ram.ptr, S.h.memory, KZ_RAM_BASE, S.boxes, &c);
@@ -389,7 +407,11 @@ static int run(const char *tag, const char *path, uint32_t picture, int once) {
     a = now() - a;
     counted(tag, "first", &c);
     probe_log("STEP tag=%s first picture on the GPU, cpu_us=%u\n", tag, (unsigned)a);
+    uint32_t b = now();
+    if (probe_wait_notify(S.nv, S.pictures, PATIENCE) < 0) give_up("first vertices");
+    const uint32_t vertices = now() - b;
     gpu_done(S.pictures, "first");
+    probe_log("M1_FIRST tag=%s vertices_us=%u gpu_us=%u\n", tag, (unsigned)vertices, (unsigned)(now() - b));
     crc = compare(tag, 0, "first");
     show(0);
     if (g_gpu.dump_pixels) probe_write_pixf_rect(picture, S.picture, KZ_W, KZ_H, KZ_W);
@@ -402,13 +424,17 @@ static int run(const char *tag, const char *path, uint32_t picture, int once) {
     for (int check = 0; check < 3; ++check) {
         static const char *const issue_name[3] = { "issue_trusted", "issue_sixteenth", "issue_all_bytes" }, *const count_name[3] = { "trusted", "sixteenth", "all_bytes" };
         for (unsigned k = 0; k < reps; ++k) {
+            W.check = (uint32_t)check; W.rep = k; STEP_AT(1);
             a = now(); memcpy(s->list, S.ram.ptr, S.h.words * 4u); us[0][k] = now() - a;
             s->out.index = S.scratch;
             a = now(); kz_group(s->list, S.h.words, S.ram.ptr, S.h.memory, KZ_RAM_BASE, S.h.address, 1, &s->work, &s->out, &s->stats); us[1][k] = now() - a;
+            STEP_AT(2);
             KzCull left = { 0 };
             a = now(); kz_cull(&s->out, &s->stats, S.ram.ptr, S.h.memory, KZ_RAM_BASE, check == 1 ? NULL : S.boxes, &left); us[5][k] = now() - a;
             a = now(); copy_indices(s); us[6][k] = now() - a;
+            STEP_AT(3);
             a = now(); rc = issue(s, 1, check, 0, &c); us[2][k] = now() - a;
+            STEP_AT(4);
             if (rc) goto done;
             a = now();
             if (probe_wait_notify(S.nv, S.pictures, PATIENCE) < 0) give_up("vertices");
@@ -451,6 +477,8 @@ int main(void) {
     probe_log("INIT rc=%d\n", rc);
     if (!rc) {
         probe_present_clear(0xff203040u);
+        const SceUID watch = sceKernelCreateThread("kz-watch", watching, sceKernelGetThreadCurrentPriority() - 1, 0x4000, 0, SCE_KERNEL_CPU_MASK_USER_2, NULL);
+        if (watch >= 0) sceKernelStartThread(watch, 0, NULL);
         rc = run("gow", "ux0:data/kzodg0001_gow.kzm", 40u, 0);
         const int race = run("race", "ux0:data/kzodg0001_nfs.kzm", 41u, 0);
         if (!rc) rc = race;
@@ -466,8 +494,11 @@ int main(void) {
             run(tag, path, 100u + i, 0);
 #endif
         }
+        /* What once got stuck comes last. */
         const int cost = run("cost", "ux0:data/kzodg0001_nfs.kzm", 42u, 1);
         if (!rc) rc = cost;
+        const int last = run("last", "ux0:data/kzodg0001_last.kzm", 43u, 0);
+        if (!rc) rc = last;
         /* Last of all: it may get stuck, and then nothing after it runs. */
         const int hunt = run_hang_hunt("ux0:data/kzodg0001_hunt.gep");
         if (hunt == 1) { probe_log("DONE rc=%d cleanup=0 stuck=1\n", rc); sceKernelExitProcess(1); }

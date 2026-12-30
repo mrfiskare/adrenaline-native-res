@@ -5,5 +5,5 @@
 #define NARROW 1
 #define TEXGEN 1
 #define CLIP 1
-#define KZ_DRAW_VECTORS 19
+#define KZ_DRAW_VECTORS 20
 #include "kz_vertex.cg"

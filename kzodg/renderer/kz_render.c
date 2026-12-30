@@ -633,6 +633,7 @@ static int pixel_uniforms(SceGxmContext *ctx, const KzPixel *p, const float (*va
     for (int k = 0; k < KZ_UNIFORMS; ++k) if (slot[k] >= 0) memcpy((float *)u + slot[k], values[k], 16);
     return 0;
 }
+volatile uint32_t kz_render_at[2];
 int kz_render_scene(const KzTarget *to, const KzMemory *mem, const KzOut *out, const KzStats *stats, KzCounts *c) {
     static const SceGxmDepthFunc depth[8] = {
         SCE_GXM_DEPTH_FUNC_NEVER, SCE_GXM_DEPTH_FUNC_ALWAYS, SCE_GXM_DEPTH_FUNC_EQUAL, SCE_GXM_DEPTH_FUNC_NOT_EQUAL,
@@ -736,6 +737,7 @@ int kz_render_scene(const KzTarget *to, const KzMemory *mem, const KzOut *out, c
     for (uint32_t i = 0; i < stats->groups; pass ? (void)0 : (void)++i) {
         const KzGroup *g = &out->groups[i];
         const uint32_t again = pass;
+        kz_render_at[0] = i; kz_render_at[1] = 1;
         pass = 0;
         if (again) todo |= KZ_PIXEL;
         todo |= g->changed; /* what no draw has taken up yet, also from groups left out */
@@ -879,6 +881,7 @@ int kz_render_scene(const KzTarget *to, const KzMemory *mem, const KzOut *out, c
         if (p.textured && ((todo & KZ_TEXTURE) || e.transfer != transfers || e.write != writes)) {
             const uint64_t a = to->timed ? sceKernelGetProcessTimeWide() : 0;
             SceGxmTexture t;
+            kz_render_at[1] = 2;
             const int bad = p.own == 3u && own ? depth_texture(&deep, &t) : own ? picture_texture(pixels[target ^ 1], p.own == 2u ? 0u : r[0xc6], &t) : texture(&e, r, to->check, &t);
             if (p.own >= 2u && own) {
                 SceGxmTexture colors;
@@ -964,6 +967,7 @@ int kz_render_scene(const KzTarget *to, const KzMemory *mem, const KzOut *out, c
         }
         todo &= KZ_TEXTURE; /* waits as long as nothing is textured */
         if (screen) todo |= KZ_VERTEX; /* these uniforms were for this group alone */
+        kz_render_at[1] = 3;
         if ((rc = sceGxmSetVertexStream(ctx, 0, base)) != 0) goto end;
         const uint64_t drawn = to->timed ? sceKernelGetProcessTimeWide() : 0;
         if (flat && some && !(g->vtype >> 23 & 1u)) {
@@ -995,8 +999,10 @@ int kz_render_scene(const KzTarget *to, const KzMemory *mem, const KzOut *out, c
         ++c->draws;
     }
 end:;
+    kz_render_at[1] = 4;
     const int ended = sceGxmEndScene(ctx, to->vertex_note, to->fragment_note);
     c->uniform_bytes = used;
+    kz_render_at[1] = 0;
     return rc ? rc : ended;
 }
 

@@ -53,7 +53,7 @@ typedef struct {
     uint8_t cut;                         /* set before kz_vertex(): some triangle has a corner behind the near plane */
     float late;                          /* set before kz_vertex(), by kz_late() */
     float depth[2];                      /* GXM's viewport: depth = depth[0] + depth[1] * z / w */
-    float draw[19][4], light[37][4];
+    float draw[20][4], light[37][4];
 } KzVertex;
 
 static inline float kz_f24(uint32_t val) { uint32_t u = val << 8; float f; memcpy(&f, &u, 4); return f; }
@@ -508,7 +508,7 @@ static inline void kz_vertex(const uint32_t *r, const uint32_t *m, const KzPixel
     v->narrow = ct >= 4u && ct <= 6u;
     v->lights = 0;
     v->clip = p->clip || (!through && (v->cut || kz_depth_cuts(r)));
-    v->draw_vectors = v->clip ? 19u : v->texgen ? 18u : 14u;
+    v->draw_vectors = v->texgen ? 20u : v->clip ? 19u : 14u;
     v->depth[0] = v->turned ? 0.75f : 0.25f; v->depth[1] = 0.25f;
     d[12][3] = KZ_FAR_OFF; d[11][3] = -KZ_FAR_OFF; /* no end of the depth range within reach */
     v->light_vectors = 0;
@@ -600,11 +600,10 @@ static inline void kz_vertex(const uint32_t *r, const uint32_t *m, const KzPixel
         d[18][2] = 1.0f - (float)p->top / hy; d[18][3] = (float)(p->bottom + 1u) / hy - 1.0f;
     }
     if (shade) {
-        /* (1 + light . normal) / 2 for two of the lights; the normal's length goes by the world matrix as a whole. */
+        /* (1 + light . normal) / 2 for two of the lights; the normal has length 1 in the world, whose axes may be stretched. */
         const float turn = r[0x51] & 1u ? -0.5f : 0.5f;
-        float size = 0.0f, eye[3];
-        for (unsigned a = 0; a < 3u; ++a) for (unsigned c = 0; c < 3u; ++c) size += world[a][c] * world[a][c];
-        size = size > 0.0f ? sqrtf(3.0f / size) : 0.0f;
+        float eye[3];
+        for (unsigned c = 0; c < 3u; ++c) d[19][c] = sqrtf(world[0][c] * world[0][c] + world[1][c] * world[1][c] + world[2][c] * world[2][c]);
         kz_eye((const float (*)[4])view, eye);
         for (uint32_t k = 0; k < 2u; ++k) {
             const uint32_t light = r[0xc1] >> 8u * k & 3u;
@@ -616,13 +615,14 @@ static inline void kz_vertex(const uint32_t *r, const uint32_t *m, const KzPixel
                 o = o > 0.0f ? 1.0f / sqrtf(o) : 0.0f;
                 for (uint32_t a = 0; a < 3u; ++a) to[a] *= o;
             }
-            for (unsigned c = 0; c < 3u; ++c) d[14 + k][c] = turn * size * (to[0] * world[0][c] + to[1] * world[1][c] + to[2] * world[2][c]);
+            for (unsigned c = 0; c < 3u; ++c) d[14 + k][c] = turn * (to[0] * world[0][c] + to[1] * world[1][c] + to[2] * world[2][c]);
             d[14 + k][3] = 0.5f;
         }
         d[16][3] = 1.0f;
         d[17][2] = d[17][3] = 1.0f;
     } else if (v->texgen) {
         memcpy(d[14], t, sizeof t);
+        d[19][0] = d[19][1] = d[19][2] = 1.0f;
         const uint32_t from = r[0xc0] >> 8 & 3u, nt = vt >> 5 & 3u;
         if (from == 0u) d[17][0] = 1.0f;
         else if (from == 1u) d[17][1] = 1.0f;
