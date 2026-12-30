@@ -29,6 +29,7 @@ typedef struct {
     int waited;                     /* the list has stalled since, or another began: the game may have written there */
     const uint8_t *vram; int (*vram_ready)(uint32_t address); /* video memory as it was, and whether a KiB of it is there (asks for it if not) */
     uint32_t copied, full, lost, sources; /* since the frame began: bytes, runs without room, reads of nothing, runs drawn from a copy's source */
+    uint32_t why[4];                /* of `copied`, by reason: in the list's own memory, worked out though it read as before, worked out and other, not as before */
     uint32_t plain_free;            /* up to where a run after `plain_end` needs no other question */
     uint32_t plain_end, unlooked;   /* where the last run that stays in its place ended, and how much went by since one was looked at */
     uint32_t near, near_end, near_source; /* places the last copy that supplied a run is the newest for, and where `near` came from */
@@ -40,6 +41,7 @@ static inline void kz_keep_frame(KzKeep *k, uint8_t *room, uint32_t bytes) {
     k->room = room; k->bytes = bytes; k->used = 0;
     k->from = k->end = k->to = k->plain_end = k->near_end = 0;
     k->copied = k->full = k->lost = k->sources = 0;
+    memset(k->why, 0, sizeof k->why);
     k->checks = k->looks = 0; ++k->frames;
 }
 static inline uint32_t kz_keep_place(uint32_t a) { return a >= 0x04000000u && a < 0x04800000u ? 0x04000000u | (a & 0x1fffffu) : a; }
@@ -234,7 +236,14 @@ static inline uint32_t kz_keep_run(KzKeep *k, uint32_t a, uint32_t bytes, int wo
         }
     }
     k->plain_end = 0;
+    const uint32_t before = k->copied;
     const uint32_t copy = kz_keep_copy(k, place, bytes, ram, ram_base, ram_bytes);
+#ifdef KZ_PHASES
+    if (k->copied != before && p && len == bytes)
+        k->why[place < k->data_end && place + bytes > k->data_start ? 0 : !worked_out ? 3 : kz_keep_same(k, place, p, bytes, 3u) ? 1 : 2] += k->copied - before;
+#else
+    (void)before;
+#endif
     if (copy) return copy;
     return p && len == bytes && m ? m->source + (place - m->start) : a;
 }

@@ -156,7 +156,7 @@ void kz_live_flip(uint32_t address) {
     walk();
     if (!S.walked) return; /* the same picture once more */
     KZ_PHASE(KZ_AT_CAPTURE, 8);
-    kz_keep_over(S.keep, S.m.ram, KZ_RAM_BASE); S.n.rewritten = S.keep->rewritten;
+    kz_keep_over(S.keep, S.m.ram, KZ_RAM_BASE); S.n.rewritten = S.keep->rewritten; memcpy(S.n.why, S.keep->why, sizeof S.n.why);
     Flat *f = &S.lists[S.walking];
     f->count = S.flat.words; f->target = address & 0x1fffffu; f->number = ++S.number; f->bad = S.list_bad; f->us = S.us_walk; f->at = now();
     ++S.n.frames;

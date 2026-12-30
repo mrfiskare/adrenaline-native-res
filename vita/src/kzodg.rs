@@ -92,6 +92,7 @@ struct Numbers {
     looked: u32,
     known: u32,
     near: u32,
+    why: [u32; 4],
 }
 
 extern "C" {
@@ -611,10 +612,10 @@ unsafe extern "C" fn report_thread(_args: u32, _argp: *mut c_void) -> i32 {
                     PAUSES.load(Ordering::Relaxed)
                 ));
                 append(format_args!(
-                    "  why no_vertices={} no_texture={} no_corners={} | kept={} sources={} lost={} full={} | saves={} restores={} unsaved={} | gathered={} forgot={} tex={:08x} size={:04x} format={:06x} bytes={} | passes={} texels={} mains={} deep={} us_gpu={} behind={} | plan={} scanned={} looked={} known={} near={} rewritten={}",
+                    "  why no_vertices={} no_texture={} no_corners={} | kept={} sources={} lost={} full={} | saves={} restores={} unsaved={} | gathered={} forgot={} tex={:08x} size={:04x} format={:06x} bytes={} | passes={} texels={} mains={} deep={} us_gpu={} behind={} | plan={} scanned={} looked={} known={} near={} rewritten={} why={:?}",
                     n.no_vertices, n.no_texture, n.no_corners, n.kept, n.sources, n.lost, n.full, n.saves, n.restores, n.unsaved,
                     n.gathered, n.forgot, n.tex[0], n.tex[1], n.tex[2], n.tex[3], n.passes, n.texels, n.mains, n.deep, n.us_gpu, n.behind,
-                    n.us_plan, n.scanned, n.looked, n.known, n.near, n.rewritten
+                    n.us_plan, n.scanned, n.looked, n.known, n.near, n.rewritten, n.why
                 ));
                 let c = clocks(&n);
                 let ms = |i: usize| c[i].saturating_sub(clocks_before[i]) / 1000;
