@@ -387,15 +387,19 @@ static inline uint32_t kz_depth_end(const uint32_t *r, const KzPixel *p, uint32_
     KzFormat f;
     kz_format(vtype, &f);
     uint16_t first = 0, z;
-    for (uint32_t i = 0; i < n; ++i) {
-        memcpy(&z, vertices + (uint32_t)index[i] * step + f.position + 4u, 2);
-        if (!i) first = z;
-        if (z != first || (z && z != 65535u)) return 0;
-    }
+    if (!n) return 0;
+    /* What the first corner alone rules out comes first: reading them all takes time. */
+    memcpy(&first, vertices + (uint32_t)index[0] * step + f.position + 4u, 2);
+    if (first && first != 65535u) return 0;
     /* What stays in the buffer may only be at the far end: at the near one nothing could be equal to it. */
     if (p->depth_write && (p->depth_func != 1u || (kz_f24(r[0x44]) < 0.0f) != (first == 0u))) return 0;
-    if (p->depth_func == 1u || p->depth_func == 2u) return first ? 2u : 1u;
-    return first ? (p->depth_func >= 6u ? 2u : 0u) : p->depth_func == 4u || p->depth_func == 5u ? 1u : 0u;
+    const uint32_t end = p->depth_func == 1u || p->depth_func == 2u ? (first ? 2u : 1u)
+        : first ? (p->depth_func >= 6u ? 2u : 0u) : p->depth_func == 4u || p->depth_func == 5u ? 1u : 0u;
+    for (uint32_t i = 1; end && i < n; ++i) {
+        memcpy(&z, vertices + (uint32_t)index[i] * step + f.position + 4u, 2);
+        if (z != first) return 0;
+    }
+    return end;
 }
 
 /* "Equal" asks for the surface that is there already, drawn through another matrix

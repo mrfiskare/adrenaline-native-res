@@ -206,7 +206,7 @@ static void parts(void) {
 
 /* Leaving out triangles by the meshes' boxes must come to the same as looking at each. */
 static void boxes(const uint8_t *mem, uint32_t bytes, const KzStats *s) {
-    static KzBoxes all;
+    static KzMeshes all;
     memset(&all, 0, sizeof all);
     const size_t gb = s->groups * sizeof *groups, ib = s->indices * 2u;
     KzGroup *before = malloc(gb + 1u), *right = malloc(gb + 1u);
@@ -220,7 +220,7 @@ static void boxes(const uint8_t *mem, uint32_t bytes, const KzStats *s) {
         KzCull c = { 0 };
         memcpy(groups, before, gb); memcpy(out.index, ibefore, ib);
         kz_cull(&out, s, mem, bytes, 0x08000000u, &all, &c);
-        if (k) printf("  cull groups=%u known=%u scanned=%u triangles=%u looked=%u left_out=%u\n", c.groups, c.known, c.scanned, exact.looked, c.looked, c.left_out);
+        if (k) printf("  cull groups=%u known=%u scanned=%u triangles=%u looked=%u left_out=%u near=%u\n", c.groups, c.known, c.scanned, exact.looked, c.looked, c.left_out, c.near);
         for (uint32_t i = 0; i < s->groups; ++i)
             if (groups[i].count != right[i].count || memcmp(out.index + groups[i].first, iright + groups[i].first, groups[i].count * 2u))
                 { printf("  BOXES differ: group %u kind %u vtype %06x count %u, not %u\n", i, groups[i].kind, groups[i].vtype, groups[i].count, right[i].count); assert(0); break; }
@@ -250,6 +250,8 @@ static void recording(const char *path) {
         KzPixel p; KzVertex v = { 0 };
         const uint32_t *r = pool + groups[i].state;
         kz_pixel(r, groups[i].kind, &p); kz_vertex(r, pool + groups[i].matrices, &p, &v);
+        assert(!p.held || (groups[i].asks & KZ_ASKS_ALPHA));
+        assert(!kz_own_picture(r, NULL) || (groups[i].asks & KZ_ASKS_VRAM));
         if (p.nothing) { ++nothing; continue; }
         assert(kz_program_index(&p) < KZ_PROGRAMS);
         ++fragment[kz_program_index(&p)];

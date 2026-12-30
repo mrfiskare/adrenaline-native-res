@@ -8,21 +8,6 @@
 
 #include "kz_state.h"
 
-typedef struct { uint32_t groups, looked, left_out, known, scanned; } KzCull; /* looked: triangles; known: groups their box was enough for */
-
-/* The boxes of the meshes a game draws again and again: most are inside the limits
- * as a whole, or outside, and need no look at their triangles. A box is made anew when
- * one of three of its vertices has moved, and every KZ_BOX_AGE pictures. */
-enum { KZ_BOXES = 2048 /* a power of 2 */, KZ_BOX_TRIES = 8, KZ_BOX_AGE = 32 };
-typedef struct {
-    uint32_t base, mesh, vtype, made, used;
-    uint32_t first, count, step;
-    uint32_t at[3], hash;     /* the vertices looked at each time */
-    float middle[3], half[3]; /* of the model's positions, scaled */
-    uint8_t usable;           /* no index out of memory, weights that make a whole */
-} KzBox;
-typedef struct { KzBox box[KZ_BOXES]; uint32_t picture; } KzBoxes;
-
 typedef struct { float x, y, z, w, near; } KzCullCorner; /* the screen's x, y and depth times w; near: below 0 is behind the near plane */
 
 typedef struct {
@@ -80,8 +65,9 @@ static inline KzCullCorner kz_cull_corner(const KzCullView *v, const uint8_t *ve
     return (KzCullCorner){ o[0], o[1], o[2], o[3], o[4] };
 }
 static inline int kz_cull_out(const KzCullCorner *c, int clips) {
-    const float o = 1.0f / c->w, x = c->x * o, y = c->y * o, z = c->z * o;
-    return !(x >= 0.0f && y >= 0.0f && x < 4096.0f && y < 4096.0f && (clips || (z >= 0.0f && z < 65536.0f)));
+    float x = c->x, y = c->y, z = c->z, w = c->w;
+    if (w < 0.0f) { x = -x; y = -y; z = -z; w = -w; } /* no division: x / w in 0..4096 */
+    return !(w > 0.0f && x >= 0.0f && y >= 0.0f && x < 4096.0f * w && y < 4096.0f * w && (clips || (z >= 0.0f && z < 65536.0f * w)));
 }
 static inline int kz_cull_triangle(const KzCullCorner c[3], int clips) {
     int behind = 0;
@@ -98,108 +84,220 @@ static inline int kz_cull_triangle(const KzCullCorner c[3], int clips) {
     return 0;
 }
 
-/* The few vertices that tell whether a mesh has moved. */
-static inline uint32_t kz_box_hash(const KzCullView *v, const uint8_t *base, const uint32_t at[3]) {
-    uint32_t h = 0, w[3];
-    const uint32_t bytes = 3u * v->f.unit[3];
-    for (unsigned i = 0; i < 3u; ++i) {
-        w[0] = w[1] = w[2] = 0;
-        memcpy(w, base + at[i] + v->f.position, bytes);
-        for (unsigned k = 0; k < 3u; ++k) h = (h ^ w[k]) * 0x9e3779b1u ^ h >> 15;
+
+typedef struct { uint32_t groups, looked, left_out, known, scanned, near; } KzCull; /* looked: triangles; known: groups their box was enough for; near: triangles the near plane may cut */
+
+/* ---- four floats at a time ---- */
+#ifdef __ARM_NEON
+#include <arm_neon.h>
+typedef float32x4_t KzFour;
+static inline KzFour kz4(const float *p) { return vld1q_f32(p); }
+static inline KzFour kz4_times(KzFour a, float b) { return vmulq_n_f32(a, b); }
+static inline KzFour kz4_add(KzFour a, KzFour b) { return vaddq_f32(a, b); }
+static inline KzFour kz4_more(KzFour sum, KzFour a, float b) { return vmlaq_n_f32(sum, a, b); }
+static inline KzFour kz4_abs(KzFour a) { return vabsq_f32(a); }
+static inline void kz4_store(float *p, KzFour a) { vst1q_f32(p, a); }
+#else
+typedef struct { float f[4]; } KzFour;
+static inline KzFour kz4(const float *p) { KzFour r; memcpy(&r, p, 16); return r; }
+static inline KzFour kz4_times(KzFour a, float b) { for (int i = 0; i < 4; ++i) a.f[i] *= b; return a; }
+static inline KzFour kz4_add(KzFour a, KzFour b) { for (int i = 0; i < 4; ++i) a.f[i] += b.f[i]; return a; }
+static inline KzFour kz4_more(KzFour sum, KzFour a, float b) { for (int i = 0; i < 4; ++i) { const float p = a.f[i] * b; sum.f[i] += p; } return sum; }
+static inline KzFour kz4_abs(KzFour a) { for (int i = 0; i < 4; ++i) a.f[i] = fabsf(a.f[i]); return a; }
+static inline void kz4_store(float *p, KzFour a) { memcpy(p, &a, 16); }
+#endif
+static inline void kz4_rows(float (*to)[4], const float (*a)[4], unsigned n, const float (*b)[4]) { /* kz_rows */
+    const KzFour b0 = kz4(b[0]), b1 = kz4(b[1]), b2 = kz4(b[2]);
+    for (unsigned i = 0; i < n; ++i) {
+        KzFour r = kz4_times(b0, a[i][0]);
+        r = kz4_more(r, b1, a[i][1]);
+        r = kz4_more(r, b2, a[i][2]);
+        const float last = a[i][3];
+        kz4_store(to[i], r);
+        to[i][3] += last;
     }
-    return h;
 }
-static inline void kz_box_make(KzBox *b, const KzGroup *g, const KzCullView *v, const uint8_t *base, uint32_t room, const uint16_t *index) {
-    float low[3] = { 1e30f, 1e30f, 1e30f }, high[3] = { -1e30f, -1e30f, -1e30f };
-    uint32_t seen[64];
-    memset(seen, 255, sizeof seen);
-    b->usable = 0;
-    b->at[0] = b->at[1] = b->at[2] = 0;
+
+/* ---- meshes ---- */
+/* Memory the GPU also reads is not cached for the CPU, which waits for each word of it.
+ * So what is needed of the meshes a game draws again and again is kept: a box around each,
+ * which lies within the limits as a whole, or outside, most of the time; and the places
+ * of the corners of those that cross one. A mesh is read anew when one of its vertices has
+ * moved (one of three is looked at each picture), and every KZ_MESH_AGE pictures. */
+enum { KZ_MESHES = 2048 /* a power of 2 */, KZ_MESH_TRIES = 8, KZ_MESH_AGE = 64, KZ_MESH_WORDS = 384 * 1024, KZ_NO_PLACE = 0xffffffff };
+typedef struct {
+    uint32_t base, mesh, vtype, count, step;
+    uint32_t made, used;
+    uint32_t at[3], sample[3]; /* the vertices looked at, and what they were */
+    float middle[4], half[4];  /* the box: of the model's positions, scaled; [3]: 1, 0 */
+    uint32_t round, places, corners, vertices; /* in KzMeshes.words, as long as `round` is the same: x, y, z and weights of each vertex, and which one each corner is */
+    uint8_t usable;            /* no index out of memory, weights that make a whole */
+} KzMesh;
+typedef struct {
+    KzMesh mesh[KZ_MESHES];
+    uint32_t picture, round, used;
+    uint32_t words[KZ_MESH_WORDS];
+    uint16_t name[65536];      /* while reading: which vertex an index is, from 1 */
+    uint16_t names[65536];
+    uint8_t code[65536];
+} KzMeshes;
+
+static inline uint32_t kz_mesh_sample(const KzCullView *v, const uint8_t *vertex) {
+    uint32_t w[3] = { 0, 0, 0 };
+    memcpy(w, vertex + v->f.position, 3u * v->f.unit[3]);
+    return ((w[0] * 0x9e3779b1u ^ w[1]) * 0x85ebca6bu ^ w[2]) * 0xc2b2ae35u;
+}
+/* Reads a mesh. `keep`: its corners' places too. Returns 0 for one that has to be looked at the slow way. */
+static inline int kz_mesh_read(KzMeshes *all, KzMesh *m, const KzGroup *g, const KzCullView *v, const uint8_t *base, uint32_t room, const uint16_t *index, int keep) {
+    const uint32_t step = g->step, stride = 3u + v->bones, pt = v->vtype >> 7 & 3u, unit = v->f.unit[3];
+    uint32_t n = 0;
+    int good = 1;
+    /* Which vertices it has. */
     for (uint32_t k = 0; k < g->count; ++k) {
-        const uint32_t id = index[k], slot = (id ^ id >> 6) & 63u;
-        if (seen[slot] == id) continue;
-        seen[slot] = id;
-        const uint32_t at = id * g->step;
-        if (at + g->size > room) return;
-        const uint8_t *p = base + at;
-        for (unsigned i = 0; i < 3u; ++i) {
-            const float x = kz_cull_number(p + v->f.position + i * v->f.unit[3], v->vtype >> 7 & 3u) * v->scale;
-            if (!(x > -1e20f && x < 1e20f)) return;
-            if (x < low[i]) low[i] = x;
-            if (x > high[i]) high[i] = x;
+        const uint32_t id = index[k];
+        if (all->name[id]) continue;
+        if (n == 65535u) { good = 0; break; }
+        all->names[n] = (uint16_t)id;
+        all->name[id] = (uint16_t)++n;
+    }
+    float *to = NULL;
+    uint16_t *corner = NULL;
+    if (good && keep) {
+        const uint32_t words = n * stride + (g->count + 1u) / 2u;
+        if (words > KZ_MESH_WORDS) good = 0;
+        else {
+            if (all->used + words > KZ_MESH_WORDS) { ++all->round; all->used = 0; }
+            m->round = all->round; m->places = all->used; m->corners = all->used + n * stride; m->vertices = n;
+            all->used += words;
+            to = (float *)(void *)(all->words + m->places);
+            corner = (uint16_t *)(void *)(all->words + m->corners);
         }
-        float all = v->bones ? 0.0f : 1.0f;
+    }
+    float low[3] = { 1e30f, 1e30f, 1e30f }, high[3] = { -1e30f, -1e30f, -1e30f };
+    for (uint32_t i = 0; good && i < n; ++i) {
+        const uint32_t at = (uint32_t)all->names[i] * step;
+        if (at + g->size > room) { good = 0; break; }
+        uint8_t raw[16] __attribute__((aligned(4)));
+        const uint8_t *p = base + at;
+        memcpy(raw, p + v->f.position, 3u * unit);
+        float x[3];
+        for (unsigned a = 0; a < 3u; ++a) {
+            x[a] = kz_cull_number(raw + a * unit, pt) * v->scale;
+            if (!(x[a] > -1e20f && x[a] < 1e20f)) good = 0;
+            if (x[a] < low[a]) low[a] = x[a];
+            if (x[a] > high[a]) high[a] = x[a];
+        }
+        if (to) { to[0] = x[0]; to[1] = x[1]; to[2] = x[2]; }
+        float sum = v->bones ? 0.0f : 1.0f;
         for (uint32_t w = 0; w < v->bones; ++w) {
             const float part = kz_cull_part(p + v->f.weight + w * v->f.unit[0], v->vtype >> 9 & 3u);
-            if (!(part >= 0.0f)) return;
-            all += part;
+            if (!(part >= 0.0f)) good = 0;
+            if (to) to[3u + w] = part;
+            sum += part;
         }
-        if (!(all > 0.99f && all < 1.01f)) return;
+        if (!(sum > 0.99f && sum < 1.01f)) good = 0;
+        if (to) to += stride;
     }
-    if (g->count) { b->at[0] = index[0] * (uint32_t)g->step; b->at[1] = index[g->count / 2u] * (uint32_t)g->step; b->at[2] = index[g->count - 1u] * (uint32_t)g->step; }
-    for (unsigned i = 0; i < 3u; ++i) { b->middle[i] = (low[i] + high[i]) * 0.5f; b->half[i] = (high[i] - low[i]) * 0.5f + 1e-6f * (fabsf(low[i]) + fabsf(high[i])); }
-    b->hash = kz_box_hash(v, base, b->at);
-    b->usable = 1;
+    if (good && corner) for (uint32_t k = 0; k < g->count; ++k) corner[k] = (uint16_t)(all->name[index[k]] - 1u);
+    for (uint32_t i = 0; i < n; ++i) all->name[all->names[i]] = 0;
+    m->usable = (uint8_t)good;
+    if (!good || !g->count) { m->usable = 0; return 0; }
+    m->at[0] = index[0] * step; m->at[1] = index[g->count / 2u] * step; m->at[2] = index[g->count - 1u] * step;
+    for (unsigned i = 0; i < 3u; ++i) {
+        m->middle[i] = (low[i] + high[i]) * 0.5f;
+        m->half[i] = (high[i] - low[i]) * 0.5f + 1e-6f * (fabsf(low[i]) + fabsf(high[i]));
+        m->sample[i] = kz_mesh_sample(v, base + m->at[i]);
+    }
+    m->middle[3] = 1.0f; m->half[3] = 0.0f;
+    return 1;
 }
-static inline KzBox *kz_box(KzBoxes *all, const KzGroup *g, const KzCullView *v, const uint8_t *base, uint32_t room, const uint16_t *index, KzCull *c) {
-    uint32_t at = ((g->base ^ g->mesh * 0x9e3779b1u ^ g->vtype * 0x85ebca6bu) * 0xc2b2ae35u) >> 21 & (KZ_BOXES - 1u), old = at;
-    for (uint32_t i = 0; i < KZ_BOX_TRIES; ++i, at = (at + 1u) & (KZ_BOXES - 1u)) {
-        KzBox *b = &all->box[at];
-        if (b->base == g->base && b->mesh == g->mesh && b->vtype == g->vtype && b->count == g->count && b->step == g->step) {
-            const int young = all->picture - b->made < KZ_BOX_AGE + (at & 7u); /* not all in one picture */
-            b->used = all->picture;
-            if (young && (!b->usable || kz_box_hash(v, base, b->at) == b->hash)) return b;
+static inline KzMesh *kz_mesh(KzMeshes *all, const KzGroup *g, const KzCullView *v, const uint8_t *base, uint32_t room, const uint16_t *index, KzCull *c) {
+    uint32_t at = ((g->base ^ g->mesh * 0x9e3779b1u ^ g->vtype * 0x85ebca6bu) * 0xc2b2ae35u) >> 21 & (KZ_MESHES - 1u), old = at;
+    for (uint32_t i = 0; i < KZ_MESH_TRIES; ++i, at = (at + 1u) & (KZ_MESHES - 1u)) {
+        KzMesh *m = &all->mesh[at];
+        if (m->base == g->base && m->mesh == g->mesh && m->vtype == g->vtype && m->count == g->count && m->step == g->step) {
+            const uint32_t look = all->picture % 3u;
+            if (m->used == all->picture) return m; /* drawn again elsewhere */
+            m->used = all->picture;
+            if (all->picture - m->made < KZ_MESH_AGE + (at & 31u) && (!m->usable || kz_mesh_sample(v, base + m->at[look]) == m->sample[look])) return m;
             old = at;
             break;
         }
-        if (!b->base) { old = at; break; }
-        if (all->picture - b->used > all->picture - all->box[old].used) old = at;
+        if (!m->base) { old = at; break; }
+        if (all->picture - m->used > all->picture - all->mesh[old].used) old = at;
     }
-    KzBox *b = &all->box[old];
-    *b = (KzBox){ .base = g->base, .mesh = g->mesh, .vtype = g->vtype, .count = g->count, .step = g->step, .made = all->picture, .used = all->picture };
-    kz_box_make(b, g, v, base, room, index);
+    KzMesh *m = &all->mesh[old];
+    memset(m, 0, sizeof *m);
+    m->base = g->base; m->mesh = g->mesh; m->vtype = g->vtype; m->count = g->count; m->step = g->step;
+    m->made = m->used = all->picture; m->round = KZ_NO_PLACE;
+    kz_mesh_read(all, m, g, v, base, room, index, 0);
     ++c->scanned;
-    return b;
+    return m;
 }
+
+/* What a position is moved by, by columns. `side`: x, y, w and near (or the depth), and
+ * what is left to the other limits, 4096 w - x, 4096 w - y, w, and 65536 w - depth;
+ * at least 0 is inside. */
+typedef struct { KzFour a[4], b[4]; } KzSides;
+static inline void kz_sides(const float (*row)[4], int clips, KzSides *s) {
+    const float *const d = row[clips ? 4 : 2], *const w = row[3];
+    for (unsigned c = 0; c < 4u; ++c) {
+        const float a[4] = { row[0][c], row[1][c], w[c], d[c] }, b[4] = { 4096.0f * w[c] - row[0][c], 4096.0f * w[c] - row[1][c], w[c], clips ? w[c] : 65536.0f * w[c] - d[c] };
+        s->a[c] = kz4(a); s->b[c] = kz4(b);
+    }
+}
+static inline KzFour kz_sides_at(const KzFour c[4], const float *p) { return kz4_add(kz4_more(kz4_more(kz4_times(c[0], p[0]), c[1], p[1]), c[2], p[2]), c[3]); }
+
 /* What is linear in a position has its least and most in the box's corners.
  * 1: every triangle stays, -1: none does, 0: look at each. */
-static inline int kz_box_fits(const KzBox *b, const KzCullView *v, int clips) {
-    const float edge = 1.0f / 16.0f; /* of a PSP pixel: rounding decides nothing here */
-    int stay = 1, near = 1, in_front = 1, beyond[7];
-    for (int k = 0; k < 7; ++k) beyond[k] = 1;
-    for (uint32_t bone = 0; bone < (v->bones ? v->bones : 1u); ++bone) {
-        float row[5][4];
-        if (v->bones) kz_rows(row, (const float (*)[4])v->row, 5u, (const float (*)[4])v->bone[bone]);
-        else memcpy(row, v->row, sizeof row);
-        const float side[7][3] = { /* x, y, z or near, w and what is added per w: at least 0 is inside */
-            { 0, 1, -edge }, { 0, -1, 4096.0f - edge }, { 1, 1, -edge }, { 1, -1, 4096.0f - edge }, { 4, 1, 0 }, { 2, 1, -edge }, { 2, -1, 65536.0f - edge },
-        };
-        float w_middle = row[3][3], w_half = 0;
-        for (int i = 0; i < 3; ++i) { w_middle += row[3][i] * b->middle[i]; w_half += fabsf(row[3][i]) * b->half[i]; }
-        if (v->bones) w_half += 0.01f * (fabsf(w_middle) + w_half + fabsf(v->row[3][3])); /* weights are not quite a whole */
-        if (!(w_middle - w_half > 1e-4f * (fabsf(w_middle) + w_half))) in_front = stay = 0;
-        for (int k = 0; k < (clips ? 5 : 7); ++k) {
-            if (!clips && k == 4) continue;
-            const int from = (int)side[k][0];
-            const float *a = row[from], sign = side[k][1], add = side[k][2];
-            float middle = sign * a[3] + add * row[3][3], half = 0;
-            for (int i = 0; i < 3; ++i) { const float f = sign * a[i] + add * row[3][i]; middle += f * b->middle[i]; half += fabsf(f) * b->half[i]; }
-            if (v->bones) half += 0.01f * (fabsf(middle) + half + fabsf(sign * v->row[from][3] + add * v->row[3][3]));
-            const float slack = 1e-5f * (fabsf(middle) + half);
-            if (!(middle - half > slack)) { stay = 0; if (k == 4) near = 0; }
-            const float out = k == 4 ? 0.0f : 2.0f * edge; /* this side of the limit's other side */
-            if (!(middle + half + out * (w_middle + w_half) < -slack)) beyond[k] = 0;
+static inline int kz_mesh_fits(const KzMesh *m, const KzSides *side, uint32_t n, float add, int clips) {
+    unsigned out = 255u, stay = 1, front = 1;
+    for (uint32_t bone = 0; bone < n; ++bone) for (int half = 0; half < 2; ++half) {
+        const KzFour *const c = half ? side[bone].b : side[bone].a;
+        float mid[4], wide[4];
+        kz4_store(mid, kz_sides_at(c, m->middle));
+        kz4_store(wide, kz4_more(kz4_more(kz4_times(kz4_abs(c[0]), m->half[0]), kz4_abs(c[1]), m->half[1]), kz4_abs(c[2]), m->half[2]));
+        for (int i = 0; i < 4; ++i) {
+            const float room = wide[i] + (add + 1e-5f) * (fabsf(mid[i]) + wide[i]) + 0.01f; /* rounding, and weights that are not quite a whole */
+            if (!(mid[i] - room > 0.0f)) { stay = 0; if (!half && (i == 2 || (i == 3 && clips))) front = 0; }
+            if (!(mid[i] + room < 0.0f)) out &= ~(1u << (half * 4 + i));
         }
     }
     if (stay) return 1;
-    if (clips && beyond[4]) return -1; /* all behind the near plane */
-    if (in_front && near) for (int k = 0; k < (clips ? 4 : 7); ++k) if (k != 4 && beyond[k]) return -1;
-    return 0;
+    if (clips && (out & 8u)) return -1; /* all behind the near plane */
+    return front && (out & (clips ? 0x33u : 0xbbu)) ? -1 : 0; /* all in front, and beyond the same limit */
+}
+/* 1: in front and outside, 2: behind the near plane, 4: neither can be said */
+static inline uint8_t kz_code(KzFour a, KzFour b, int clips) {
+#ifdef __ARM_NEON
+    const uint32x4_t in = vcgeq_f32(a, vdupq_n_f32(0.0f)), more = vcgtq_f32(b, vdupq_n_f32(0.0f));
+    const uint16x8_t both = vcombine_u16(vmovn_u32(in), vmovn_u32(more));
+    const uint64_t bits = vget_lane_u64(vreinterpret_u64_u8(vmovn_u16(both)), 0);
+    const uint32_t low = (uint32_t)bits, high = (uint32_t)(bits >> 32);
+    if (low == ~0u && high == ~0u) return 0;
+    if (clips && !(low >> 24)) return 2;
+    if (!(high >> 16 & 255u)) return 4;
+    return 1;
+#else
+    unsigned low = 0, high = 0;
+    for (int i = 0; i < 4; ++i) { low |= (unsigned)(a.f[i] >= 0.0f) << i; high |= (unsigned)(b.f[i] > 0.0f) << i; }
+    if (low == 15u && high == 15u) return 0;
+    if (clips && !(low & 8u)) return 2;
+    if (!(high & 4u)) return 4;
+    return 1;
+#endif
 }
 
-/* Takes them out of the groups' indices. `boxes`: kept from picture to picture, zeros at first; NULL: look at each triangle. */
-static inline void kz_cull(const KzOut *out, const KzStats *stats, const uint8_t *ram, uint32_t ram_bytes, uint32_t ram_base, KzBoxes *boxes, KzCull *c) {
-    if (boxes) ++boxes->picture;
+/* Takes them out of the groups' indices, which should be in cached memory. `meshes`: kept
+ * from picture to picture, zeros at first; NULL: look at each triangle the plain way. */
+static inline void kz_cull(const KzOut *out, const KzStats *stats, const uint8_t *ram, uint32_t ram_bytes, uint32_t ram_base, KzMeshes *meshes, KzCull *c) {
+    static const float weigh[4] = { 0.0f, 1.0f / 128.0f, 1.0f / 32768.0f, 1.0f };
+    if (meshes) ++meshes->picture;
+    KzCullView v;
+    KzSides side[8];
+    uint32_t last_matrices = ~0u, last_screen[7] = { 0 }, last_vtype = ~0u, last_bone = ~0u;
+    int again = 0;
+    memset(&v, 0, sizeof v);
     for (uint32_t i = 0; i < stats->groups; ++i) {
         KzGroup *g = &out->groups[i];
         if (!g->count || (g->vtype >> 23 & 1u)) continue;
@@ -208,25 +306,15 @@ static inline void kz_cull(const KzOut *out, const KzStats *stats, const uint8_t
         const uint32_t room = g->kind == KZ_TRIANGLES ? ram_bytes - (g->base - ram_base) : out->corner_cap - g->base;
         const uint32_t *r = out->pool + g->state;
         const int clips = (int)(r[0x1c] & 1u);
-        KzCullView v;
-        kz_cull_view(r, out->pool + g->matrices, out->pool + g->bone, g->vtype, &v);
-        KzCullCorner kept[64];
-        uint32_t name[64];
-        memset(name, 255, sizeof name);
         uint16_t *index = out->index + g->first;
         uint32_t n = 0;
         ++c->groups;
-        if (boxes && g->kind == KZ_TRIANGLES) {
-            const KzBox *b = kz_box(boxes, g, &v, base, room, index, c);
-            const int fits = b->usable ? kz_box_fits(b, &v, clips) : 0;
-            if (fits) {
-                ++c->known;
-                if (fits < 0) { c->left_out += g->count / 3u; g->count = 0; }
-                continue;
-            }
+        if (!meshes || g->kind == KZ_SPRITES || g->kind == KZ_LINES) {
+            kz_cull_view(r, out->pool + g->matrices, out->pool + g->bone, g->vtype, &v);
+            last_matrices = last_vtype = last_bone = ~0u;
         }
-        c->looked += g->count / 3u;
         if (g->kind == KZ_SPRITES || g->kind == KZ_LINES) { /* two corners the game gave: the first and the last */
+            c->looked += g->count / 3u;
             for (uint32_t k = 0; k + 6u <= g->count; k += 6u) {
                 const KzCullCorner a = kz_cull_corner(&v, base + (uint32_t)index[k] * g->step), b = kz_cull_corner(&v, base + (uint32_t)index[k + 5u] * g->step);
                 const KzCullCorner t[3] = { a, b, b };
@@ -237,6 +325,105 @@ static inline void kz_cull(const KzOut *out, const KzStats *stats, const uint8_t
             g->count = n;
             continue;
         }
+        if (meshes) {
+            /* The view, where it is new. */
+            const uint32_t *const m = out->pool + g->matrices;
+            uint32_t screen[7] = { r[0x42], r[0x43], r[0x44], r[0x45], r[0x46], r[0x47], (uint32_t)clips };
+            if (g->vtype != last_vtype) {
+                kz_format(g->vtype, &v.f);
+                v.vtype = g->vtype; v.scale = weigh[g->vtype >> 7 & 3u];
+                v.bones = v.f.weight == 0xffffu ? 0u : (g->vtype >> 14 & 7u) + 1u;
+                last_vtype = g->vtype; last_bone = ~0u;
+            }
+            if (g->matrices != last_matrices || memcmp(screen, last_screen, sizeof screen)) {
+                float world[3][4], view[3][4], vw[3][4], all[5][4];
+                for (unsigned k = 0; k < 4u; ++k) {
+                    const float p2 = kz_f24(m[24u + 4u * k + 2u]), p3 = kz_f24(m[24u + 4u * k + 3u]);
+                    all[0][k] = kz_f24(r[0x42]) * kz_f24(m[24u + 4u * k]) + kz_f24(r[0x45]) * p3;
+                    all[1][k] = kz_f24(r[0x43]) * kz_f24(m[24u + 4u * k + 1u]) + kz_f24(r[0x46]) * p3;
+                    all[2][k] = kz_f24(r[0x44]) * p2 + kz_f24(r[0x47]) * p3;
+                    all[3][k] = p3;
+                    all[4][k] = p2 + p3;
+                }
+                kz_rows3(world, m); kz_rows3(view, m + 12);
+                kz4_rows(vw, (const float (*)[4])view, 3u, (const float (*)[4])world);
+                kz4_rows(v.row, (const float (*)[4])all, 5u, (const float (*)[4])vw);
+                memcpy(last_screen, screen, sizeof screen);
+                last_matrices = g->matrices; last_bone = ~0u;
+            }
+            const uint32_t place = v.bones ? g->bone : 0u;
+            if (place != last_bone) {
+                if (!v.bones) kz_sides((const float (*)[4])v.row, clips, &side[0]);
+                for (uint32_t b = 0; b < v.bones; ++b) {
+                    float row[5][4];
+                    kz_rows3(v.bone[b], out->pool + g->bone + 12u * b);
+                    kz4_rows(row, (const float (*)[4])v.row, 5u, (const float (*)[4])v.bone[b]);
+                    kz_sides((const float (*)[4])row, clips, &side[b]);
+                }
+                last_bone = place;
+            }
+            const uint32_t bones = v.bones ? v.bones : 1u;
+            const uint32_t used = meshes->used;
+            KzMesh made = { 0 }, *mesh = &made; /* triangles made for this picture alone are not kept */
+            if (g->kind == KZ_TRIANGLES) mesh = kz_mesh(meshes, g, &v, base, room, index, c);
+            else if (kz_mesh_read(meshes, &made, g, &v, base, room, index, 1) && meshes->used >= used) meshes->used = made.places;
+            if (mesh->usable) {
+                const int fits = kz_mesh_fits(mesh, side, bones, v.bones ? 0.03f : 0.0f, clips);
+                if (fits) {
+                    ++c->known;
+                    if (fits < 0) { c->left_out += g->count / 3u; g->count = 0; }
+                    continue;
+                }
+                if (mesh->round != meshes->round) kz_mesh_read(meshes, mesh, g, &v, base, room, index, 1);
+            }
+            if (mesh->usable && mesh->round == meshes->round) {
+                const uint32_t stride = 3u + v.bones;
+                const float *const places = (const float *)(const void *)(meshes->words + mesh->places);
+                const uint16_t *const corner = (const uint16_t *)(const void *)(meshes->words + mesh->corners);
+                uint8_t *const code = meshes->code;
+                KzFour plus_a, plus_b; /* what is added once, however many bones */
+                {
+                    KzSides whole;
+                    kz_sides((const float (*)[4])v.row, clips, &whole);
+                    plus_a = whole.a[3]; plus_b = whole.b[3];
+                }
+                for (uint32_t k = 0; k < mesh->vertices; ++k) {
+                    const float *const p = places + k * stride;
+                    if (!v.bones) { code[k] = kz_code(kz_sides_at(side[0].a, p), kz_sides_at(side[0].b, p), clips); continue; }
+                    KzFour a = kz4_times(kz_sides_at(side[0].a, p), p[3]), b = kz4_times(kz_sides_at(side[0].b, p), p[3]);
+                    float sum = p[3];
+                    for (uint32_t w = 1; w < v.bones; ++w) {
+                        if (p[3u + w] == 0.0f) continue;
+                        a = kz4_more(a, kz_sides_at(side[w].a, p), p[3u + w]); b = kz4_more(b, kz_sides_at(side[w].b, p), p[3u + w]);
+                        sum += p[3u + w];
+                    }
+                    a = kz4_more(a, plus_a, 1.0f - sum); b = kz4_more(b, plus_b, 1.0f - sum);
+                    code[k] = kz_code(a, b, clips);
+                }
+                c->looked += g->count / 3u;
+                for (uint32_t k = 0; k + 3u <= g->count; k += 3u) {
+                    const uint32_t c0 = code[corner[k]], c1 = code[corner[k + 1u]], c2 = code[corner[k + 2u]], any = c0 | c1 | c2;
+                    if (any) {
+                        int gone = (any & 1u) || (c0 & c1 & c2 & 2u);
+                        if (!gone) { /* the near plane cuts it: rare */
+                            KzCullCorner t[3];
+                            for (uint32_t j = 0; j < 3u; ++j) t[j] = kz_cull_corner(&v, base + (uint32_t)index[k + j] * g->step);
+                            gone = kz_cull_triangle(t, clips);
+                            ++again;
+                        }
+                        if (gone) { ++c->left_out; continue; }
+                    }
+                    if (n != k) { index[n] = index[k]; index[n + 1u] = index[k + 1u]; index[n + 2u] = index[k + 2u]; }
+                    n += 3u;
+                }
+                g->count = n;
+                continue;
+            }
+        }
+        KzCullCorner kept[64];
+        uint32_t name[64];
+        memset(name, 255, sizeof name);
+        c->looked += g->count / 3u;
         for (uint32_t k = 0; k + 3u <= g->count; k += 3u) {
             KzCullCorner t[3];
             for (uint32_t j = 0; j < 3u; ++j) {
@@ -254,4 +441,5 @@ static inline void kz_cull(const KzOut *out, const KzStats *stats, const uint8_t
         }
         g->count = n;
     }
+    c->near = (uint32_t)again;
 }

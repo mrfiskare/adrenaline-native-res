@@ -22,6 +22,7 @@
 
 enum { KZ_WORLD = 1, KZ_VIEW = 2, KZ_PROJ = 4, KZ_TGEN = 8, KZ_BONE = 16, KZ_STATE = 32,
     KZ_PIXEL = 64, KZ_TEXTURE = 128, KZ_VERTEX = 256 /* KZ_STATE's parts, by who reads them */ };
+enum { KZ_ASKS_VRAM = 1 /* a texture in video memory */, KZ_ASKS_ALPHA = 2 /* blending by the stored alpha */ };
 enum { KZ_TRIANGLES = 0, KZ_SPRITES, KZ_LINES /* and points */, KZ_OWN /* triangles whose vertices had to be made */ };
 enum {
     KZ_POOL_STATE = 0xf4, /* registers up to 0xf3 are kept with a group */
@@ -45,6 +46,7 @@ typedef struct {
     uint32_t matrices;      /* place of its matrices in the pool */
     uint32_t bone;          /* place of its bones in the pool, 12 words each */
     uint32_t at;            /* its first PRIM, in words of the list */
+    uint32_t asks;          /* KZ_ASKS_*: what its state may read of the picture itself */
     uint32_t mesh;          /* KZ_TRIANGLES: a hash of which vertices and indices its draws take */
 } KzGroup;
 
@@ -75,10 +77,9 @@ typedef struct {
 
 static inline uint32_t kzodg_fb_target(const uint32_t *regs) { return regs[0x9c] & 0x1ffff0u; }
 
-static inline uint32_t kz_gcd(uint32_t a, uint32_t b) {
-    while (b) { uint32_t t = a % b; a = b; b = t; }
-    return a;
-}
+/* This CPU cannot divide: gcd(size, 16) is the lowest bit set. */
+static inline uint32_t kz_small_step(uint32_t size) { const uint32_t low = size & (0u - size); return low < 16u ? low : 16u; }
+static inline uint32_t kz_shift(uint32_t power) { return (uint32_t)__builtin_ctz(power); }
 
 /* Registers a draw depends on. Matrices and vertex addresses are compared by
  * themselves, transfers are barriers. */
@@ -224,6 +225,12 @@ static inline void kz_group(const uint32_t *list, uint32_t words, const uint8_t 
     uint8_t affects[256];
     uint16_t parts[256];
     for (uint32_t i = 0; i < 256u; ++i) { affects[i] = (uint8_t)kz_affects(i); parts[i] = (uint16_t)kz_part(i); }
+    /* Registers that are only kept: 1, or 2 where a draw depends on them. Nearly the whole list. */
+    static const uint8_t special[] = { 0x01, 0x02, 0x04, 0x05, 0x06, 0x10, 0x13, 0x2a, 0x2b, 0x3a, 0x3b, 0x3c, 0x3d, 0x3e, 0x3f, 0x40, 0x41, 0x9c, 0x9d, 0xc4, 0xea, 0xf0, 0xf1 };
+    uint8_t plain[256];
+    for (uint32_t i = 0; i < 256u; ++i) plain[i] = affects[i] ? 2u : 1u;
+    for (uint32_t i = 0; i < sizeof special; ++i) plain[special[i]] = 0;
+    uint32_t last_vt = ~0u, last_size = 0, last_it = 0;
 
     KzGroup *g = NULL;
     uint32_t corner = 0, n_changed = 0, many_changed = 0, matrix_dirty = 0, barrier = 0, pool = 0, indices = 0;
@@ -233,6 +240,14 @@ static inline void kz_group(const uint32_t *list, uint32_t words, const uint8_t 
 
     for (uint32_t i = 0; i < words; ++i) {
         const uint32_t w = list[i], op = w >> 24, val = w & 0xffffffu;
+        if (plain[op]) {
+            if (st->regs[op] == val) continue;
+            st->regs[op] = val;
+            if (plain[op] == 1u || work->is_changed[op]) continue;
+            if (n_changed < KZ_MAX_CHANGED) { work->is_changed[op] = 1; work->changed[n_changed++] = (uint8_t)op; }
+            else many_changed = 1;
+            continue;
+        }
         if (op < 0x04u || op > 0x06u) {
             switch (op) {
             case 0x01u: st->vaddr = (st->base | val) + st->offset; continue;
@@ -285,8 +300,8 @@ static inline void kz_group(const uint32_t *list, uint32_t words, const uint8_t 
 
         const uint32_t curve = op != 0x04u, points_across = val & 255u, points_down = val >> 8 & 255u;
         const uint32_t type = curve ? 8u : (val >> 16) & 7u, cnt = curve ? points_across * points_down : val & 0xffffu, vt = st->regs[0x12];
-        uint32_t it = 0;
-        const uint32_t given = kzodg_cpu_vtype_size(vt, &it), vaddr = st->vaddr, iaddr = st->iaddr;
+        if (vt != last_vt) { last_it = 0; last_size = kzodg_cpu_vtype_size(vt, &last_it); last_vt = vt; }
+        const uint32_t it = last_it, given = last_size, vaddr = st->vaddr, iaddr = st->iaddr;
         if (it == 0u) st->vaddr += cnt * given;
         else st->iaddr += cnt * (it == 1u ? 1u : 2u);
         if (!in_target) { barrier = 1; continue; }
@@ -338,8 +353,9 @@ static inline void kz_group(const uint32_t *list, uint32_t words, const uint8_t 
             if (!across || !down || across * down > 65535u) { stats->other++; continue; }
         }
         const uint32_t kind = type == 6u ? KZ_SPRITES : type < 3u ? KZ_LINES : mixed || flat || curve ? KZ_OWN : KZ_TRIANGLES;
-        const uint32_t small = small_step && kind == KZ_TRIANGLES ? kz_gcd(size, 16u) : size;
-        const uint32_t step = most * (size / small) > 65535u ? size : small, times = size / step; /* a long strip needs whole steps */
+        const int fine = small_step && kind == KZ_TRIANGLES;
+        const uint32_t small = fine ? kz_small_step(size) : size, smalls = fine ? size >> kz_shift(small) : 1u;
+        const uint32_t step = most * smalls > 65535u ? size : small, times = step == size ? 1u : smalls; /* a long strip needs whole steps */
         const uint32_t tris = curve ? (across - 1u) * (down - 1u) * 2u : type == 3u ? cnt / 3u : type == 4u || type == 5u ? (cnt > 2u ? cnt - 2u : 0u) : type == 6u ? cnt / 2u * 2u
             : type == 0u ? cnt * 2u : type == 1u ? cnt / 2u * 2u : (cnt - 1u) * 2u;
         const uint32_t made = kind == KZ_TRIANGLES ? 0u : kind != KZ_OWN ? tris * 2u : curve ? across * down : flat ? tris * 3u : most + 1u; /* vertices */
@@ -371,8 +387,9 @@ static inline void kz_group(const uint32_t *list, uint32_t words, const uint8_t 
                 why_vertex = kind != last_kind || size != g->size || start > 65535u || made > 65535u - start;
             } else {
                 const uint32_t gap = vaddr - g->base;
-                start = gap / step;
-                why_vertex = kind != last_kind || size != g->size || step != g->step || vaddr < g->base || gap % step != 0u
+                const int even = !(step & (step - 1u));
+                start = even ? gap >> kz_shift(step) : vaddr < g->base ? 0u : gap / step;
+                why_vertex = kind != last_kind || size != g->size || step != g->step || vaddr < g->base || (even ? gap & (step - 1u) : gap - start * step) != 0u
                     || start > 65535u || most * times > 65535u - start;
             }
         }
@@ -401,9 +418,12 @@ static inline void kz_group(const uint32_t *list, uint32_t words, const uint8_t 
                 if (first || many_changed) memcpy(work->held_regs, st->regs, KZ_POOL_STATE * 4u);
                 else for (uint32_t k = 0; k < n_changed; ++k) work->held_regs[work->changed[k]] = st->regs[work->changed[k]];
                 out->pool[pool + 0x12u] = own_vt;
+                const uint32_t *const q = st->regs, from = q[0xdf] & 15u, by = q[0xdf] >> 4 & 15u;
+                n->asks = ((q[0x1e] & 1u) && !(q[0xd3] & 1u) && (q[0xa8] & 0x0f0000u) == 0x040000u ? KZ_ASKS_VRAM : 0u)
+                    | ((q[0x21] & 1u) && (from == 4u || from == 5u || from == 8u || from == 9u || by == 4u || by == 5u || by == 8u || by == 9u) ? KZ_ASKS_ALPHA : 0u);
                 pool += KZ_POOL_STATE;
                 stats->state_sets++;
-            } else n->state = g->state;
+            } else { n->state = g->state; n->asks = g->asks; }
             if (first || (why_matrix & ~(uint32_t)KZ_BONE)) {
                 n->matrices = pool;
                 memcpy(out->pool + pool, st->world, 48u);

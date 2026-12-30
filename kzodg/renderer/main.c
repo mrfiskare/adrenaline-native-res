@@ -45,7 +45,8 @@ static struct {
     SceUID ready, free;
     uint32_t count, start_value;
     volatile int stop, failed;
-    KzBoxes *boxes;               /* the grouping thread's */
+    uint16_t *scratch;            /* the grouping thread's indices */
+    KzMeshes *boxes;               /* the grouping thread's */
     int fill;                     /* the list never clears the color: starts from black, as recorded */
 } S;
 
@@ -65,10 +66,17 @@ static void cull(Slot *s) {
     kz_cull(&s->out, &s->stats, S.ram.ptr, S.h.memory, KZ_RAM_BASE, S.boxes, &c);
     s->cull = c;
 }
+/* The indices are made in memory that is cached, and copied to the GPU's once. */
+static void copy_indices(Slot *s) {
+    memcpy(s->index.ptr, S.scratch, s->stats.indices * 2u);
+    s->out.index = s->index.ptr;
+}
 static void group(Slot *s) {
+    s->out.index = S.scratch;
     memcpy(s->list, S.ram.ptr, S.h.words * 4u); /* the PSP's memory is not cached: read once */
     kz_group(s->list, S.h.words, S.ram.ptr, S.h.memory, KZ_RAM_BASE, S.h.address, 1, &s->work, &s->out, &s->stats);
     cull(s);
+    copy_indices(s);
 }
 static int issue(Slot *s, unsigned color, int check, int timed, KzCounts *c) {
     const KzMemory m = { S.ram.ptr, S.h.memory, S.vram, S.writes, S.h.writes, S.blobs, S.h.blobs };
@@ -94,11 +102,12 @@ static int load(const char *path) {
     rc = probe_alloc_block("kz-ram", S.h.memory + 256u, PROBE_MEM_MAIN_RW, &S.ram, NULL);
     if (rc) goto done;
     rc = -3;
+    S.scratch = malloc(INDICES * 2u);
     S.boxes = calloc(1, sizeof *S.boxes);
     S.vram = malloc(KZ_VRAM); S.vram_start = malloc(KZ_VRAM);
     S.writes = malloc(S.h.writes * sizeof(KzWrite) + 1u); S.blobs = malloc(S.h.blobs + 1u);
     S.reference = malloc(480u * 272u * 4u); S.picture = malloc(KZ_W * KZ_H * 4u);
-    if (!S.boxes || !S.vram || !S.vram_start || !S.writes || !S.blobs || !S.reference || !S.picture) goto done;
+    if (!S.scratch || !S.boxes || !S.vram || !S.vram_start || !S.writes || !S.blobs || !S.reference || !S.picture) goto done;
     if (part(fd, S.ram.ptr, S.h.memory) || part(fd, S.writes, S.h.writes * (uint32_t)sizeof(KzWrite)) || part(fd, S.blobs, S.h.blobs)
         || part(fd, S.vram_start, KZ_VRAM) || part(fd, S.reference, 480u * 272u * 4u)) goto done;
     memcpy(S.vram, S.vram_start, KZ_VRAM);
@@ -151,7 +160,7 @@ static void close_all(void) {
         if (s->uniforms.ptr) probe_free_block(&s->uniforms);
         free(s->groups); free(s->pool); free(s->transfers); free(s->list);
     }
-    free(S.boxes); free(S.vram); free(S.vram_start); free(S.writes); free(S.blobs); free(S.reference); free(S.picture);
+    free(S.scratch); free(S.boxes); free(S.vram); free(S.vram_start); free(S.writes); free(S.blobs); free(S.reference); free(S.picture);
     memset(&S, 0, sizeof S);
 }
 
@@ -269,7 +278,7 @@ static int two_cores(const char *tag, int check, unsigned count) {
 /* `once`: only the first picture, for the test over many recordings on a PC. */
 static int run(const char *tag, const char *path, uint32_t picture, int once) {
     int rc;
-    uint32_t us[6][REPS], crc;
+    uint32_t us[7][REPS], crc;
     KzCounts c;
     const unsigned reps = g_gpu.fast_mode ? 3u : 30u;
     Slot *s = &S.slot[0];
@@ -286,7 +295,7 @@ static int run(const char *tag, const char *path, uint32_t picture, int once) {
     if (s->stats.overflow) { rc = -6; goto done; }
     S.fill = 1;
     for (uint32_t i = 0; i < s->stats.groups; ++i) if ((s->pool[s->groups[i].state + 0xd3u] & 0x101u) == 0x101u) S.fill = 0;
-    probe_log("M1_CULL tag=%s groups=%u known=%u scanned=%u triangles=%u left_out=%u\n", tag, (unsigned)s->cull.groups, (unsigned)s->cull.known, (unsigned)s->cull.scanned, (unsigned)s->cull.looked, (unsigned)s->cull.left_out);
+    probe_log("M1_CULL tag=%s groups=%u known=%u scanned=%u triangles=%u left_out=%u near=%u\n", tag, (unsigned)s->cull.groups, (unsigned)s->cull.known, (unsigned)s->cull.scanned, (unsigned)s->cull.looked, (unsigned)s->cull.left_out, (unsigned)s->cull.near);
     probe_log("M1_GROUPS tag=%s prims=%u groups=%u indices=%u sprites=%u other=%u bad=%u transfers=%u writes=%u corner_bytes=%u pool_words=%u\n", tag, (unsigned)s->stats.prims,
         (unsigned)s->stats.groups, (unsigned)s->stats.indices, (unsigned)s->stats.sprites, (unsigned)s->stats.other, (unsigned)s->stats.bad_index, (unsigned)s->stats.transfers,
         (unsigned)S.h.writes, (unsigned)s->stats.corner_bytes, (unsigned)s->stats.pool_words);
@@ -309,9 +318,11 @@ static int run(const char *tag, const char *path, uint32_t picture, int once) {
         static const char *const issue_name[3] = { "issue_trusted", "issue_sixteenth", "issue_all_bytes" }, *const count_name[3] = { "trusted", "sixteenth", "all_bytes" };
         for (unsigned k = 0; k < reps; ++k) {
             a = now(); memcpy(s->list, S.ram.ptr, S.h.words * 4u); us[0][k] = now() - a;
+            s->out.index = S.scratch;
             a = now(); kz_group(s->list, S.h.words, S.ram.ptr, S.h.memory, KZ_RAM_BASE, S.h.address, 1, &s->work, &s->out, &s->stats); us[1][k] = now() - a;
             KzCull left = { 0 };
             a = now(); kz_cull(&s->out, &s->stats, S.ram.ptr, S.h.memory, KZ_RAM_BASE, check == 1 ? NULL : S.boxes, &left); us[5][k] = now() - a;
+            a = now(); copy_indices(s); us[6][k] = now() - a;
             a = now(); rc = issue(s, 1, check, 0, &c); us[2][k] = now() - a;
             if (rc) goto done;
             a = now();
@@ -321,6 +332,7 @@ static int run(const char *tag, const char *path, uint32_t picture, int once) {
         }
         if (!check) { timed(tag, "list_copy", us[0], reps); timed(tag, "group", us[1], reps); timed(tag, "gpu_vertices", us[3], reps); timed(tag, "gpu_all", us[4], reps); }
         timed(tag, check == 1 ? "cull_each_triangle" : "cull", us[5], reps);
+        if (!check) timed(tag, "copy_indices", us[6], reps);
         timed(tag, issue_name[check], us[2], reps);
         if ((rc = issue(s, 1, check, 1, &c)) != 0) goto done;
         gpu_done(S.pictures, "counted");
@@ -330,20 +342,9 @@ static int run(const char *tag, const char *path, uint32_t picture, int once) {
     if (g_gpu.dump_pixels && again != crc) probe_write_pixf_rect(picture + 2u, S.picture, KZ_W, KZ_H, KZ_W);
     if (again != crc) probe_log("M1_NOTE tag=%s the repeated picture differs from the first\n", tag);
 
-    /* Where grouping's time goes: reading the list alone (no draw is into this
-     * target), and all of it with the indices into the CPU's own memory. */
-    probe_log("STEP tag=%s parts of grouping\n", tag);
-    uint16_t *own = malloc(INDICES * 2u);
-    if (own) {
-        const KzOut kept = s->out;
-        for (unsigned k = 0; k < reps; ++k) { a = now(); kz_group(s->list, S.h.words, S.ram.ptr, S.h.memory, KZ_RAM_BASE, 0x1ffff0u, 1, &s->work, &s->out, &s->stats); us[0][k] = now() - a; }
-        timed(tag, "group_only_read", us[0], reps);
-        s->out.index = own;
-        for (unsigned k = 0; k < reps; ++k) { a = now(); kz_group(s->list, S.h.words, S.ram.ptr, S.h.memory, KZ_RAM_BASE, S.h.address, 1, &s->work, &s->out, &s->stats); us[0][k] = now() - a; }
-        timed(tag, "group_cached_indices", us[0], reps);
-        s->out = kept;
-        free(own);
-    }
+    /* Reading the list alone: no draw is into this target. */
+    for (unsigned k = 0; k < reps; ++k) { a = now(); kz_group(s->list, S.h.words, S.ram.ptr, S.h.memory, KZ_RAM_BASE, 0x1ffff0u, 1, &s->work, &s->out, &s->stats); us[0][k] = now() - a; }
+    timed(tag, "group_only_read", us[0], reps);
 
     probe_log("STEP tag=%s two cores\n", tag);
     if ((rc = two_cores(tag, 1, g_gpu.fast_mode ? 10u : 100u)) != 0) goto done;

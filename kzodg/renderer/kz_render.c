@@ -638,7 +638,16 @@ int kz_render_scene(const KzTarget *to, const KzMemory *mem, const KzOut *out, c
     float half[2] = { 240.0f, 136.0f };
     int keep_depth = 0, target = 0;
     uint32_t dirty = 15u, made = 0;
-    if (to->other) {
+    /* Most pictures never read themselves: then nothing of this is needed. */
+    int reads_itself = 0;
+    uint32_t reads_alpha = 0;
+    for (uint32_t i = 0; i < stats->groups; ++i) {
+        const KzGroup *g = &out->groups[i];
+        if (!g->count) continue;
+        reads_alpha |= g->asks & KZ_ASKS_ALPHA;
+        if ((g->asks & KZ_ASKS_VRAM) && !reads_itself) reads_itself = kz_own_picture(out->pool + g->state, NULL) != 0u;
+    }
+    if (to->other && reads_itself) {
         for (uint32_t i = 0; i < stats->groups; ++i) {
             const uint32_t *r = out->pool + out->groups[i].state;
             if (!out->groups[i].count) continue;
@@ -701,7 +710,7 @@ int kz_render_scene(const KzTarget *to, const KzMemory *mem, const KzOut *out, c
         if (g->kind != held_kind || g->vtype != held_vtype) todo |= KZ_PIXEL | KZ_VERTEX;
         const uint32_t *r = out->pool + g->state;
         if (shrunk != ~0u && i >= shrunk && i < shrunk_end) { half[0] = 240.0f; half[1] = 136.0f; todo = ~0u; held_scissor[0] = ~0u; continue; }
-        const uint32_t own = cuts ? kz_own_picture(r, NULL) : 0u;
+        const uint32_t own = cuts && (g->asks & KZ_ASKS_VRAM) ? kz_own_picture(r, NULL) : 0u;
         if (cuts && !again && new_scene(r, own, &dirty, made)) {
             ++made;
             if ((rc = sceGxmEndScene(ctx, NULL, NULL)) != 0) return rc;
@@ -787,7 +796,7 @@ int kz_render_scene(const KzTarget *to, const KzMemory *mem, const KzOut *out, c
             if (p.clear_stencil) { st[0] = 1u | 0xffu << 8 | 0xffu << 16; st[1] = 2u | 2u << 4 | 2u << 8; ref = vertex_alpha(base + (uint32_t)out->index[g->first] * g->step, g->vtype, r[0x58]) >> (p.s_full == 1u ? 7u : p.s_full == 15u ? 4u : 0u); }
             else if (p.stencil) { st[0] = p.s_func | (uint32_t)p.s_mask << 8 | (uint32_t)p.s_write << 16; st[1] = p.s_fail | (uint32_t)p.s_zfail << 4 | (uint32_t)p.s_pass << 8; }
             else ref = 0;
-            if (!pass) held_after(&held, &p, ref);
+            if (!pass && reads_alpha) held_after(&held, &p, ref);
             st[1] |= ref << 16;
             if (st[0] != held_stencil[0] || st[1] != held_stencil[1]) {
                 sceGxmSetFrontStencilFunc(ctx, stencil[st[0] & 7u], ops[st[1] & 7u], ops[st[1] >> 4 & 7u], ops[st[1] >> 8 & 7u], (uint8_t)(st[0] >> 8), (uint8_t)(st[0] >> 16));
