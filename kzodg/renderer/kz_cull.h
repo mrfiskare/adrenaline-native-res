@@ -499,6 +499,7 @@ static inline void kz_cull_part_of(const KzOut *out, uint32_t from, uint32_t to,
                     const KzPart *const part = (const KzPart *)(const void *)next;
                     const uint32_t end = first + KZ_PART * 3u < g->count ? first + KZ_PART * 3u : g->count - g->count % 3u;
                     next += part->words;
+                    __builtin_prefetch(next); /* the next one's box, while this one is tested */
                     fits = kz_box_fits(&part->box, side, bones, add, clips);
                     if (fits < 0) { c->left_out += (end - first) / 3u; continue; }
                     if (fits) {
@@ -507,8 +508,10 @@ static inline void kz_cull_part_of(const KzOut *out, uint32_t from, uint32_t to,
                         continue;
                     }
                     const float *const places = (const float *)(const void *)(part + 1);
+                    KZ_PHASE(KZ_AT_CULL, 9);
                     for (uint32_t k = 0; k < part->vertices; ++k) {
                         const float *const p = places + k * stride;
+                        __builtin_prefetch(p + 32);
                         if (!v.bones) { code[k] = kz_code(kz_sides_at(side[0].a, p), kz_sides_at(side[0].b, p), clips); continue; }
                         KzFour a = kz4_times(kz_sides_at(side[0].a, p), p[3]), b = kz4_times(kz_sides_at(side[0].b, p), p[3]);
                         float sum = p[3];
@@ -528,10 +531,12 @@ static inline void kz_cull_part_of(const KzOut *out, uint32_t from, uint32_t to,
                             int near_too = 0, gone = ((any & 1u) && !(any & 6u)) || (c0 & c1 & c2 & 10u); /* not so simple where it is cut: one of two pieces may stay */
                             if (!gone && (any & 7u)) { /* the near plane cuts it: rare */
                                 KzCullCorner t[3];
+                                KZ_PHASE(KZ_AT_CULL, 8);
                                 for (uint32_t j = 0; j < 3u; ++j) t[j] = kz_cull_place(&v, places + corner[j] * stride);
                                 gone = kz_cull_triangle(t, clips);
                                 near_too = kz_near(t);
                                 ++again;
+                                KZ_PHASE(KZ_AT_CULL, 9);
                             }
                             if (gone) { ++c->left_out; continue; }
                             if (near_too) kz_near_add(g, &near, &near_end, &runs, n);
@@ -539,6 +544,7 @@ static inline void kz_cull_part_of(const KzOut *out, uint32_t from, uint32_t to,
                         if (n != k) { index[n] = index[k]; index[n + 1u] = index[k + 1u]; index[n + 2u] = index[k + 2u]; }
                         n += 3u;
                     }
+                    KZ_PHASE(KZ_AT_CULL, 4);
                 }
                 g->count = n;
                 g->near = near == ~0u ? 0u : near; g->near_end = near_end;
