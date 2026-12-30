@@ -69,19 +69,26 @@ static inline int kz_cull_out(const KzCullCorner *c, int clips) {
     if (w < 0.0f) { x = -x; y = -y; z = -z; w = -w; } /* no division: x / w in 0..4096 */
     return !(w > 0.0f && x >= 0.0f && y >= 0.0f && x < 4096.0f * w && y < 4096.0f * w && (clips || (z >= 0.0f && z < 65536.0f * w)));
 }
+/* Where the near plane cuts the side from a, in front of it, to b. */
+static inline int kz_cull_cut(const KzCullCorner *a, const KzCullCorner *b, int clips) {
+    const float t = a->near / (a->near - b->near);
+    const KzCullCorner n = { a->x + t * (b->x - a->x), a->y + t * (b->y - a->y), a->z + t * (b->z - a->z), a->w + t * (b->w - a->w), 0.0f };
+    return kz_cull_out(&n, clips);
+}
 static inline int kz_cull_triangle(const KzCullCorner c[3], int clips) {
     int behind = 0;
     if (clips) for (int i = 0; i < 3; ++i) behind |= (c[i].near < 0.0f) << i;
     if (behind == 7) return 1;
-    for (int i = 0; i < 3; ++i) {
-        const int j = (i + 1) % 3, a = behind >> i & 1, b = behind >> j & 1;
-        if (!a && kz_cull_out(&c[i], clips)) return 1;
-        if (a == b) continue;
-        const float t = c[i].near / (c[i].near - c[j].near);
-        const KzCullCorner n = { c[i].x + t * (c[j].x - c[i].x), c[i].y + t * (c[j].y - c[i].y), c[i].z + t * (c[j].z - c[i].z), c[i].w + t * (c[j].w - c[i].w), 0.0f };
-        if (kz_cull_out(&n, clips)) return 1;
+    if (!behind) return kz_cull_out(&c[0], clips) || kz_cull_out(&c[1], clips) || kz_cull_out(&c[2], clips);
+    if (behind & (behind - 1)) { /* two of them: one piece is left */
+        const int i = behind == 6 ? 0 : behind == 5 ? 1 : 2;
+        return kz_cull_out(&c[i], clips) || kz_cull_cut(&c[i], &c[(i + 1) % 3], clips) || kz_cull_cut(&c[i], &c[(i + 2) % 3], clips);
     }
-    return 0;
+    /* One: two pieces are left, and the PSP looks at each by itself. Where only one of them
+     * stays the whole is drawn here: the other half is too much, but no hole is in the ground. */
+    const int o = behind >> 1, n = (o + 1) % 3, p = (o + 2) % 3;
+    if (kz_cull_out(&c[p], clips) || kz_cull_cut(&c[n], &c[o], clips)) return 1; /* both have these */
+    return kz_cull_cut(&c[p], &c[o], clips) && kz_cull_out(&c[n], clips);
 }
 
 
@@ -458,7 +465,7 @@ static inline void kz_cull_part_of(const KzOut *out, uint32_t from, uint32_t to,
                         const uint8_t *const corner = part->corner + (k - first);
                         const uint32_t c0 = code[corner[0]], c1 = code[corner[1]], c2 = code[corner[2]], any = c0 | c1 | c2;
                         if (any) {
-                            int gone = (any & 1u) || (c0 & c1 & c2 & 2u);
+                            int gone = ((any & 1u) && !(any & 6u)) || (c0 & c1 & c2 & 2u); /* not so simple where it is cut: one of two pieces may stay */
                             if (!gone) { /* the near plane cuts it: rare */
                                 KzCullCorner t[3];
                                 for (uint32_t j = 0; j < 3u; ++j) t[j] = kz_cull_corner(&v, base + (uint32_t)index[k + j] * g->step);

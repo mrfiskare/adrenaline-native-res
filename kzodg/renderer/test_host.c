@@ -67,12 +67,13 @@ static void blends(void) {
         if (p.missing) { assert(p.missing & KZ_MISS_BLEND_MIX); continue; }
         const float s = (float)(rnd() & 255u) / 255, a = (float)(rnd() & 255u) / 255, d = (float)(rnd() & 255u) / 255;
         const float A = (float)(fa & 255u) / 255, B = (float)(fb & 255u) / 255;
-        const float gs[11] = { d, 1 - d, a, 1 - a, held, 1 - held, 2 * a, cut(1 - 2 * a), cut(2 * held), cut(1 - 2 * held), A }, gd[11] = { s, 1 - s, a, 1 - a, held, 1 - held, src ? cut(2 * a) : 2 * a, cut(1 - 2 * a), cut(2 * held), cut(1 - 2 * held), B };
+        const float gs[11] = { d, 1 - d, a, 1 - a, held, 1 - held, 2 * a, cut(1 - 2 * a), cut(2 * held), cut(1 - 2 * held), A }, gd[11] = { s, 1 - s, a, 1 - a, held, 1 - held, src == 1u ? cut(2 * a) : 2 * a, cut(1 - 2 * a), src == 1u ? cut(2 * held) : 2 * held, cut(1 - 2 * held), B };
         /* What leaves the program ends at 1: so does the source with what the doubled factor has above 1. */
-        const float ge = !src && dst == 6u ? cut(d * cut(s + cut(2 * a - 1)) + d * cut(2 * a)) : cut(s * gs[src] + d * gd[dst]);
+        const float ge = !src && (dst == 6u || dst == 8u) ? cut(d * cut(s + cut(gd[dst] - 1)) + d * cut(gd[dst])) : cut(s * gs[src] + d * gd[dst]);
         float c = s, oa = a;
         if (p.fix) { oa = a * p.uniform[3][0] + p.uniform[3][1]; c = cut(s * (p.uniform[2][0] + p.uniform[2][3] * a) + cut(oa - 1) * p.uniform[3][2]); oa = cut(oa); }
-        const float mine = p.op == KZ_OP_NONE ? c : cut(c * want(p.src, c, oa, d) + d * want(p.dst, c, oa, d));
+        const float there = p.twice ? cut(d + d * cut(a * p.over[0] + p.over[1] - 1)) : d; /* the pass before it */
+        const float mine = p.op == KZ_OP_NONE ? c : cut(c * want(p.src, c, oa, there) + there * want(p.dst, c, oa, there));
         if (fabsf(ge - mine) > 1e-4f) { printf("blend %u %u fa=%06x fb=%06x ge=%f mine=%f\n", src, dst, fa, fb, ge, mine); assert(0); }
     }
 }
@@ -192,7 +193,7 @@ static void parts(void) {
             for (uint32_t bit = 0; bit < 24u; ++bit) {
                 r[c] = was ^ 1u << bit;
                 kz_pixel(r, kind, &q);
-                if (memcmp(&p, &q, sizeof p) && !(part & KZ_PIXEL)) { printf("register %02x is part of the pixel state\n", c); assert(0); }
+                if (memcmp(&p, &q, sizeof p) && !(part & KZ_PIXEL) && !(p.material && (part & KZ_VERTEX))) { printf("register %02x is part of the pixel state\n", c); assert(0); }
                 if (part & KZ_VERTEX) continue;
                 memset(&w, 0, sizeof w);
                 kz_vertex(r, m, &q, &w);

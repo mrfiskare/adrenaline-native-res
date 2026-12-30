@@ -34,6 +34,8 @@ typedef struct {
     uint8_t s_full, held;                /* the bits the picture's format has for it; held: a factor asks for its value */
     uint8_t textured, nothing;           /* nothing: draws nothing at all */
     uint8_t own;                         /* the texture is the picture so far: 1 as it is, 2 through a palette, 3 its depth through one */
+    uint8_t material;                    /* the material's color is part of it, though no register of it is one of KZ_PIXEL */
+    uint8_t twice; float over[2];        /* 1: a pass before it multiplies what is there by over[0] * alpha + over[1] where that is above 1 */
     uint8_t brighter; float more[3];     /* 1: a second pass multiplies by 1 + more * the color, which GXM's blending can't in one */
     uint8_t clip;                        /* a scissor that is off GXM's tiles: the vertex program cuts */
     uint16_t left, top, right, bottom;   /* PSP pixels, the last ones included */
@@ -91,6 +93,12 @@ static inline void kz_blend(uint32_t mode, uint32_t fix_a, uint32_t fix_b, float
     if (src > 10u) src = 10u;
     if (dst > 10u) dst = 10u;
 
+    /* The GE's doubled factors go up to 2, GXM's to 1. The rest of the destination's
+     * is a pass of its own, before: only the shape and the alpha count in it. */
+    float whole = 0.0f; /* a doubled factor out of the stored alpha, unless it's the source's too */
+    if (dst == 8u && held > 0.5f) {
+        if (src > 1u) { p->twice = 1; p->over[1] = 2.0f * held; } else if (!src) whole = 2.0f * held;
+    } else if (dst == 6u && src > 1u) { p->twice = 1; p->over[0] = 2.0f; }
     p->held = (uint8_t)(kz_held_factor(&src, &fix_a, held) | kz_held_factor(&dst, &fix_b, held));
 
     /* What the alpha that goes out has to be for the destination's factor. */
@@ -108,6 +116,7 @@ static inline void kz_blend(uint32_t mode, uint32_t fix_a, uint32_t fix_b, float
         dst_hw = kz_factor(dst, 1);
         if (dst == 6u || dst == 7u) { own_alpha = 1; alpha[0] = 2.0f; alpha[1] = 0.0f; alpha[2] = dst == 6u && !src ? 1.0f : 0.0f; }
     }
+    if (whole > 0.0f) { own_alpha = 1; alpha[0] = 0.0f; alpha[1] = whole; alpha[2] = 1.0f; dst_hw = KZ_F_SRC_ALPHA; }
     /* The source's: by GXM if its alpha stays, else in the program. */
     int multiply = 0;
     uint8_t src_hw = KZ_F_ONE;
@@ -250,6 +259,19 @@ static inline void kz_stencil_coarse(uint32_t psm, KzPixel *p) {
     p->s_full = 15u;
 }
 
+/* Colors in the vertices are for the caller to look at: the same goes for one that is in all of them. */
+static inline int kz_brightens(const uint32_t *r, const KzPixel *p) {
+    return (r[0x21] & 1u) && (r[0xdf] & 255u) == 0x60u && p->uniform[3][2] > 0.0f && !p->textured && (!(r[0x17] & 1u) || (r[0x12] >> 23 & 1u)) && !p->held;
+}
+static inline void kz_brighter(uint32_t color, KzPixel *p) {
+    const float a = 2.0f / 255.0f * (float)(color >> 24);
+    for (int i = 0; i < 3; ++i) {
+        const float c = (float)(color >> 8 * i & 255u) / 255.0f;
+        p->more[i] = c + a > 2.0f ? ((c + a) * 0.5f - 1.0f) / c : 0.0f;
+        p->brighter |= p->more[i] > 0.0f;
+    }
+}
+
 /* held: the stored alpha where it draws, 0..1, or -1: not known, p->held says if it matters. */
 static inline void kz_pixel_held(const uint32_t *r, uint32_t kind, float held, KzPixel *p) {
     memset(p, 0, sizeof *p);
@@ -338,17 +360,11 @@ static inline void kz_pixel_held(const uint32_t *r, uint32_t kind, float held, K
         p->uniform[0][0] = lo; p->uniform[0][1] = hi; p->uniform[0][2] = in;
     }
     if (r[0x21] & 1u) kz_blend(r[0xdf], r[0xe0], r[0xe1], held, p);
-    if ((r[0x28] & 1u) && (r[0xe6] & 15u) != 3u) kz_logic(r[0xe6] & 15u, r[0x55], !p->textured && !(vt >> 2 & 7u) && !(r[0x17] & 1u) && !(r[0x21] & 1u), p);
+    if ((r[0x28] & 1u) && (r[0xe6] & 15u) != 3u) kz_logic(r[0xe6] & 15u, r[0x55], !p->textured && !(vt >> 2 & 7u) && (!(r[0x17] & 1u) || through) && !(r[0x21] & 1u), p);
     /* Once the color itself, once twice the alpha: up to three times what is there. For
      * a color that is the same for the whole draw: games brighten their picture with it. */
-    if (p->uniform[3][2] > 0.0f && !p->textured && !(vt >> 2 & 7u) && !(r[0x17] & 1u) && !p->held) {
-        const float a = 2.0f / 255.0f * (float)(r[0x58] & 255u);
-        for (int i = 0; i < 3; ++i) {
-            const float c = (float)(r[0x55] >> 8 * i & 255u) / 255.0f;
-            p->more[i] = c + a > 2.0f ? ((c + a) * 0.5f - 1.0f) / c : 0.0f;
-            p->brighter |= p->more[i] > 0.0f;
-        }
-    }
+    p->material = !(vt >> 2 & 7u) && (kz_brightens(r, p) || ((r[0x28] & 1u) && (r[0xe6] & 15u) == 10u));
+    if (kz_brightens(r, p) && !(vt >> 2 & 7u)) kz_brighter((r[0x55] & 0xffffffu) | r[0x58] << 24, p);
     if (p->own >= 2u) {
         if ((p->func != 1u && p->func != 4u) || p->fog || p->key) { p->own = 0; p->missing |= KZ_MISS_OWN_PICTURE; }
         else p->lod = 0;

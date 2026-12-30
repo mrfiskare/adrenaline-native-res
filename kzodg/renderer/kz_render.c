@@ -406,14 +406,22 @@ void kz_render_close(void) {
 
 /* ---- the scene ---- */
 
+static uint32_t vertex_color(const uint8_t *v, uint32_t vtype) {
+    KzFormat f;
+    kz_format(vtype, &f);
+    uint32_t c = 0;
+    memcpy(&c, v + f.color, (vtype >> 2 & 7u) == 7u ? 4u : 2u);
+    switch (vtype >> 2 & 7u) {
+    case 7: return c;
+    case 6: return (c & 15u) * 17u | (c >> 4 & 15u) * 17u << 8 | (c >> 8 & 15u) * 17u << 16 | (c >> 12) * 17u << 24;
+    case 5: return (c & 31u) * 255u / 31u | (c >> 5 & 31u) * 255u / 31u << 8 | (c >> 10 & 31u) * 255u / 31u << 16 | (c >> 15) * 255u << 24;
+    default: return (c & 31u) * 255u / 31u | (c >> 5 & 63u) * 255u / 63u << 8 | (c >> 11) * 255u / 31u << 16 | 255u << 24;
+    }
+}
 static uint32_t vertex_alpha(const uint8_t *v, uint32_t vtype, uint32_t material) {
     KzFormat f;
     kz_format(vtype, &f);
-    uint16_t c = 0;
-    if (f.color == 0xffffu) return material & 255u;
-    if ((vtype >> 2 & 7u) == 7u) return v[f.color + 3u];
-    memcpy(&c, v + f.color, 2u);
-    return (vtype >> 2 & 7u) == 6u ? (c >> 12) * 17u : (vtype >> 2 & 7u) == 5u ? (c >> 15) * 255u : 255u;
+    return f.color == 0xffffu ? material & 255u : vertex_color(v, vtype) >> 24;
 }
 
 /* A finished picture of ours as a texture. Its alpha counts as 1: the PSP's is in our stencil. */
@@ -552,7 +560,7 @@ static uint32_t shrinking_copy(const KzOut *out, const KzStats *stats, uint32_t 
         const uint32_t psm = r[0xd2] & 3u, stride = r[0x9d] & 0x7fcu, wide = stride * (psm == 3u ? 4u : 2u);
         const uint32_t off = ((r[0xa0] & 0xfffff0u) - (r[0x9c] & 0x1ffff0u)) & 0x1fffffu;
         const int replaces = !(r[0x21] & 1u) || ((r[0xdf] & 0x7ffu) == 0xaau && (r[0xe0] & 0xffffffu) == 0xffffffu && !(r[0xe1] & 0xffffffu));
-        const int as_is = (r[0xc9] & 7u) == 3u || (!(r[0xc9] & 7u) && !(r[0x17] & 1u) && !(g->vtype >> 2 & 7u) && (r[0x55] & 0xffffffu) == 0xffffffu);
+        const int as_is = (r[0xc9] & 7u) == 3u || (!(r[0xc9] & 7u) && (!(r[0x17] & 1u) || (g->vtype >> 23 & 1u)) && !(g->vtype >> 2 & 7u) && (r[0x55] & 0xffffffu) == 0xffffffu);
         if (g->kind != KZ_SPRITES || !(r[0x1e] & 1u) || (r[0xd3] & 1u) || !wide || (r[0xa8] & 0x7ffu) != stride || (r[0xa8] & 0x0f0000u) != 0x040000u || (r[0xc2] & 1u) || (r[0xc3] & 15u) != psm
             || !replaces || !as_is || (r[0x24] & 1u) || (r[0xc0] & 3u)) break;
         const int through = g->vtype >> 23 & 1u, tt = g->vtype & 3u;
@@ -758,25 +766,39 @@ int kz_render_scene(const KzTarget *to, const KzMemory *mem, const KzOut *out, c
             flat = straight;
             todo |= KZ_VERTEX | ((r[0x1e] & 1u) && (r[0xc8] & 3u) == 2u ? KZ_PIXEL : 0u);
         }
-        const int new_pixel = (todo & KZ_PIXEL) || p.clear_stencil /* its value is in the vertices */ || p.held || p.brighter /* their last pass was special */;
+        const int new_pixel = (todo & KZ_PIXEL) || p.clear_stencil /* its value is in the vertices */ || p.held || p.brighter || p.twice /* their last pass was special */ || (p.material && (todo & KZ_VERTEX));
         if (new_pixel) {
             ++c->states;
             kz_pixel(r, g->kind, &p);
+            /* `again` counts in twos: a value of the stored alpha or the like, and whether what is there has been multiplied already. */
+            const uint32_t turn = again >> 1;
             if (p.held) {
                 if (!again && held_values(&held, &p)) p.missing |= KZ_MISS_DST_ALPHA;
                 const int stores = p.stencil && p.s_write && (p.s_fail | p.s_zfail | p.s_pass);
-                if (again < held.passes) {
-                    kz_pixel_held(r, g->kind, p.s_full ? (float)held.pass[again] / (float)p.s_full : 0.0f, &p);
-                    p.stencil = p.s_full != 0u; p.s_func = 2u; p.s_ref = held.pass[again]; p.s_mask = p.s_full; p.s_write = 0;
+                if (turn < held.passes) {
+                    kz_pixel_held(r, g->kind, p.s_full ? (float)held.pass[turn] / (float)p.s_full : 0.0f, &p);
+                    p.stencil = p.s_full != 0u; p.s_func = 2u; p.s_ref = held.pass[turn]; p.s_mask = p.s_full; p.s_write = 0;
                     if (stores) p.depth_write = 0;
-                } else p.write_r = p.write_g = p.write_b = 0;
-                if (again + 1u < held.passes + (uint32_t)stores) pass = again + 1u;
+                } else p.write_r = p.write_g = p.write_b = p.twice = 0;
+                if (turn + 1u < held.passes + (uint32_t)stores) pass = 2u * turn + 2u;
                 todo |= KZ_PIXEL;
+            } else if (g->count <= 96u && (g->vtype >> 2 & 7u) && kz_brightens(r, &p)) {
+                const uint32_t color = vertex_color(base + (uint32_t)out->index[g->first] * g->step, g->vtype);
+                uint32_t k = 1;
+                while (k < g->count && vertex_color(base + (uint32_t)out->index[g->first + k] * g->step, g->vtype) == color) ++k;
+                if (k == g->count) kz_brighter(color, &p);
             }
-            if (p.brighter && !again) pass = 1u;
+            if (p.brighter && !turn) pass = 2u;
             else if (p.brighter) {
                 memcpy(p.uniform[2], p.more, sizeof p.more);
                 p.uniform[2][3] = p.uniform[3][0] = p.uniform[3][2] = 0.0f; p.uniform[3][1] = 1.0f;
+            }
+            if (p.twice && !(again & 1u)) {
+                pass = again + 1u;
+                memset(p.uniform[2], 0, 16);
+                p.uniform[3][0] = p.over[0]; p.uniform[3][1] = p.over[1]; p.uniform[3][2] = 1.0f;
+                p.fix = 1; p.op = KZ_OP_ADD; p.src = KZ_F_DST_COLOR; p.dst = KZ_F_ONE;
+                p.depth_write = p.s_write = 0;
             }
             if (p.own == 3u) { p.uniform[7][3] = turned ? -p.uniform[7][0] : 0.0f; p.uniform[7][0] *= 2.0f; } /* as kz_depth() places it */
             if (p.lod && p.uniform[4][1] != 0.0f) p.uniform[4][1] = flat ? -1.0f : 1.0f; /* it gets 1 / w */
