@@ -111,10 +111,20 @@ static inline int kz_list_there(KzFlat *f, uint32_t at, const uint8_t *ram, uint
     uint32_t bytes = 4;
     return kz_list_at(f, at, &bytes, ram, ram_base, ram_bytes) != NULL;
 }
+static inline void kz_flat_format(KzFlat *f, uint32_t vt) {
+    if (vt != f->vtype || !f->size) { f->it = 0; f->size = kzodg_cpu_vtype_size(vt, &f->it); f->vtype = vt; }
+}
+/* A bounding box is not drawn, but its corners are read like a draw's: the next draw that
+ * brings no address of its own goes on after them (Medal of Honor Heroes' levels). */
+static inline void kz_flat_box(KzFlat *f, uint32_t cnt, const uint32_t *regs) {
+    kz_flat_format(f, regs[0x12] & 0xffffffu);
+    if (f->it) f->iaddr += cnt * (f->it == 1u ? 1u : 2u);
+    else f->vaddr += cnt * f->size;
+}
 /* A draw of a running game: takes what won't stay, and says where its vertices are now. */
 static inline uint32_t kz_flat_draw(KzFlat *f, uint32_t *out, uint32_t n, uint32_t word, const uint32_t *regs, const uint8_t *ram, uint32_t ram_base, uint32_t ram_bytes) {
     const uint32_t vt = regs[0x12] & 0xffffffu, op = word >> 24, cnt = op == 4u ? word & 0xffffu : (word & 255u) * (word >> 8 & 255u);
-    if (vt != f->vtype || !f->size) { f->it = 0; f->size = kzodg_cpu_vtype_size(vt, &f->it); f->vtype = vt; }
+    kz_flat_format(f, vt);
     const uint32_t it = f->it, wide = it == 1u ? 1u : 2u;
     uint32_t v = f->vaddr, i = f->iaddr, most = cnt;
     if (cnt && f->size) {
@@ -208,6 +218,7 @@ static inline KzWalk kz_walk(KzList *l, KzFlat *f, const uint8_t *ram, uint32_t 
                 out[n++] = op << 24 | (at & 0xffffffu);
                 continue;
             }
+            case 0x07: if (f->keep) kz_flat_box(f, val & 0xffffu, ge->regs); continue;
             case 0x10: f->base = (val & 0x0f0000u) << 8; continue;
             case 0x13: l->offset = val << 8; continue;
             case 0x14: l->offset = pc; continue;
@@ -253,7 +264,7 @@ static inline KzWalk kz_walk(KzList *l, KzFlat *f, const uint8_t *ram, uint32_t 
                 next = to;
                 break;
             }
-            default: continue; /* a bounding box, the jump past what it hides (we draw it), SIGNAL and FINISH: END looks at them */
+            default: continue; /* the jump past what a bounding box hides (we draw it), SIGNAL and FINISH: END looks at them */
             }
             count = i + 1u; /* went somewhere else */
         }

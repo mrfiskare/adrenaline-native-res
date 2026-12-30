@@ -576,8 +576,14 @@ static void keeps(void) {
         right = good == 18u ? right + 1u : 0u;
     }
     assert(right >= 20u && keep.rewritten);
-    /* A list in video memory that nothing brought there: asked for, and left out. */
+    /* A bounding box in front of its model: the draw goes on after the box's corners. */
     uint32_t *l = (uint32_t *)(void *)ram;
+    KzList boxed;
+    l[0] = 0x1200031eu; l[1] = 0x10080000u; l[2] = 0x01200000u; l[3] = 0x07000008u; l[4] = 0x04040005u; l[5] = 0x0f000000u; l[6] = 0x0c000000u;
+    kz_keep_frame(&keep, room, ROOM); kz_flat_start(&f, flat, 60000); kz_list_start(&boxed, 0x08000000u, 0);
+    f.vaddr = f.iaddr = 0;
+    assert(kz_walk(&boxed, &f, ram, 0x08000000u, BYTES, 1000u) == KZ_FINISHED && f.vaddr == 0x08200000u + 13u * 20u);
+    /* A list in video memory that nothing brought there: asked for, and left out. */
     l[0] = 0x10040000u; l[1] = 0x0a100000u; l[2] = 0x0f000000u; l[3] = 0x0c000000u;
     KzList list;
     kz_keep_frame(&keep, room, ROOM); kz_flat_start(&f, flat, 60000); kz_list_start(&list, 0x08000000u, 0);
