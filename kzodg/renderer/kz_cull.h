@@ -192,6 +192,71 @@ static inline void kz_box(const float low[3], const float high[3], KzBox *b) {
     }
     b->middle[3] = 1.0f; b->half[3] = 0.0f;
 }
+/* Vertices are read three numbers at once, and may be read past their end: this much. */
+enum { KZ_VERTEX_ROOM = 112 };
+static inline void kz_index_range(const uint16_t *index, uint32_t count, uint32_t *lowest, uint32_t *highest) {
+    uint32_t low = 65535u, high = 0u, k = 0;
+#ifdef __ARM_NEON
+    if (count >= 8u) {
+        uint16x8_t a = vld1q_u16(index), b = a;
+        for (k = 8; k + 8u <= count; k += 8u) { const uint16x8_t x = vld1q_u16(index + k); a = vminq_u16(a, x); b = vmaxq_u16(b, x); }
+        uint16x4_t c = vpmin_u16(vget_low_u16(a), vget_high_u16(a)), d = vpmax_u16(vget_low_u16(b), vget_high_u16(b));
+        c = vpmin_u16(c, c); c = vpmin_u16(c, c); d = vpmax_u16(d, d); d = vpmax_u16(d, d);
+        low = vget_lane_u16(c, 0); high = vget_lane_u16(d, 0);
+    }
+#endif
+    for (; k < count; ++k) { const uint32_t id = index[k]; if (id < low) low = id; if (id > high) high = id; }
+    *lowest = low; *highest = high;
+}
+/* The least weight, and the least and the largest sum of a vertex's: looked at once per mesh,
+ * as each look makes the A9 wait. What is not a number stays one, in all three. */
+#ifdef __ARM_NEON
+typedef struct { float32x2_t least, low, high; } KzWatch;
+static inline KzFour kz4_all(float a) { return vdupq_n_f32(a); }
+static inline KzFour kz4_least(KzFour a, KzFour b) { return vminq_f32(a, b); }
+static inline KzFour kz4_most(KzFour a, KzFour b) { return vmaxq_f32(a, b); }
+static inline KzFour kz4_numbers(const uint8_t *p, uint32_t type) { /* kz_cull_number: 3, and one that means nothing */
+    if (type == 3u) return vreinterpretq_f32_u8(vld1q_u8(p));
+    if (type == 2u) return vcvtq_f32_s32(vmovl_s16(vreinterpret_s16_u8(vld1_u8(p))));
+    return vcvtq_f32_s32(vmovl_s16(vget_low_s16(vmovl_s8(vreinterpret_s8_u8(vld1_u8(p))))));
+}
+static inline KzWatch kz_watch(void) { return (KzWatch){ vdup_n_f32(1.0f), vdup_n_f32(1.0f), vdup_n_f32(1.0f) }; }
+static inline void kz_watch_weights(KzWatch *w, float *to, const uint8_t *p, uint32_t type, uint32_t n) {
+    float32x4_t two[2];
+    if (type == 3u) { two[0] = vreinterpretq_f32_u8(vld1q_u8(p)); two[1] = vreinterpretq_f32_u8(vld1q_u8(p + 16)); }
+    else {
+        const uint16x8_t x = type == 2u ? vreinterpretq_u16_u8(vld1q_u8(p)) : vmovl_u8(vld1_u8(p));
+        const float unit = type == 2u ? 1.0f / 32768.0f : 1.0f / 128.0f;
+        two[0] = vmulq_n_f32(vcvtq_f32_u32(vmovl_u16(vget_low_u16(x))), unit); two[1] = vmulq_n_f32(vcvtq_f32_u32(vmovl_u16(vget_high_u16(x))), unit);
+    }
+    float all[8];
+    vst1q_f32(all, two[0]); vst1q_f32(all + 4, two[1]);
+    float32x2_t sum = vdup_n_f32(0.0f);
+    for (uint32_t i = 0; i < n; ++i) {
+        const float32x2_t share = vld1_dup_f32(all + i);
+        vst1_lane_f32(to + i, share, 0);
+        w->least = vmin_f32(w->least, share); sum = vadd_f32(sum, share);
+    }
+    w->low = vmin_f32(w->low, sum); w->high = vmax_f32(w->high, sum);
+}
+static inline int kz_watch_good(const KzWatch *w) { return vget_lane_f32(w->least, 0) >= 0.0f && vget_lane_f32(w->low, 0) > 0.99f && vget_lane_f32(w->high, 0) < 1.01f; }
+#else
+typedef struct { int bad; } KzWatch;
+static inline KzFour kz4_all(float a) { return (KzFour){ { a, a, a, a } }; }
+static inline KzFour kz4_least(KzFour a, KzFour b) { for (int i = 0; i < 4; ++i) if (!(a.f[i] < b.f[i])) a.f[i] = a.f[i] != a.f[i] ? a.f[i] : b.f[i]; return a; }
+static inline KzFour kz4_most(KzFour a, KzFour b) { for (int i = 0; i < 4; ++i) if (!(a.f[i] > b.f[i])) a.f[i] = a.f[i] != a.f[i] ? a.f[i] : b.f[i]; return a; }
+static inline KzFour kz4_numbers(const uint8_t *p, uint32_t type) {
+    const uint32_t unit = type == 3u ? 4u : type;
+    return (KzFour){ { kz_cull_number(p, type), kz_cull_number(p + unit, type), kz_cull_number(p + 2u * unit, type), 0.0f } };
+}
+static inline KzWatch kz_watch(void) { return (KzWatch){ 0 }; }
+static inline void kz_watch_weights(KzWatch *w, float *to, const uint8_t *p, uint32_t type, uint32_t n) {
+    float sum = 0.0f;
+    for (uint32_t i = 0; i < n; ++i) { to[i] = kz_cull_part(p + i * (type == 3u ? 4u : type), type); if (!(to[i] >= 0.0f)) w->bad = 1; sum += to[i]; }
+    if (!(sum > 0.99f && sum < 1.01f)) w->bad = 1;
+}
+static inline int kz_watch_good(const KzWatch *w) { return !w->bad; }
+#endif
 /* Reads a mesh, in parts, which are kept. Returns 0 for one that has to be looked at the slow way. */
 static inline int kz_mesh_read(KzMeshes *all, KzMesh *m, const KzGroup *g, const KzCullView *v, const uint8_t *base, uint32_t room, const uint16_t *index) {
     const uint32_t step = g->step, stride = 3u + v->bones, pt = v->vtype >> 7 & 3u, unit = v->f.unit[3];
@@ -205,50 +270,54 @@ static inline int kz_mesh_read(KzMeshes *all, KzMesh *m, const KzGroup *g, const
     if (!good) return 0;
     /* All its vertices at once, in bursts, where they lie close together: to the end of the parts'
      * memory, for as long as this takes. */
-    uint32_t lowest = ~0u, highest = 0;
-    for (uint32_t k = 0; k < count; ++k) { const uint32_t id = index[k]; if (id < lowest) lowest = id; if (id > highest) highest = id; }
+    uint32_t lowest, highest;
+    kz_index_range(index, count, &lowest, &highest);
     const uint32_t skipped = lowest * step, span = (highest - lowest) * step + g->size;
     const uint32_t near = span <= 65536u && span <= 2u * count * step && skipped + span <= room && most + span / 4u + 8u <= KZ_MESH_WORDS ? span / 4u + 8u : 0u;
     if (all->used + most + near > KZ_MESH_WORDS) { ++all->round; all->used = 0; }
     if (near) base = kz_near_copy((uint8_t *)(((uintptr_t)(all->words + KZ_MESH_WORDS - near) + 7u) & ~(uintptr_t)7u), near * 4u - 8u, base + skipped, span) - skipped;
     uint32_t at_word = all->used;
+    const uint32_t safe = near ? skipped + span : 0u; /* up to here `base` may be read past a vertex's end */
+    KzWatch watch = kz_watch();
     for (uint32_t k = 0; good && k < count; k += KZ_PART * 3u) {
         KzPart *const part = (KzPart *)(void *)(all->words + at_word);
         const uint32_t corners = count - k < KZ_PART * 3u ? count - k : KZ_PART * 3u;
-        float *to = (float *)(void *)(part + 1), a[3] = { 1e30f, 1e30f, 1e30f }, b[3] = { -1e30f, -1e30f, -1e30f };
+        float *to = (float *)(void *)(part + 1), a[4], b[4];
+        KzFour least = kz4_all(1e30f), most_of = kz4_all(-1e30f);
+        uint16_t mine[KZ_PART * 3];
         uint32_t n = 0;
         for (uint32_t j = 0; j < corners; ++j) {
             const uint32_t id = index[k + j], at = id * step;
             if (all->name[id]) { part->corner[j] = (uint8_t)(all->name[id] - 1u); continue; }
             if (at + g->size > room) { good = 0; break; }
-            uint8_t raw[16] __attribute__((aligned(4)));
+            uint8_t raw[KZ_VERTEX_ROOM] __attribute__((aligned(8)));
             const uint8_t *p = base + at;
+            if (at + KZ_VERTEX_ROOM > safe) { /* only what is needed of it */
+                memcpy(raw + v->f.position, p + v->f.position, 3u * unit);
+                if (v->bones) memcpy(raw + v->f.weight, p + v->f.weight, v->bones * v->f.unit[0]);
+                p = raw;
+            }
             part->corner[j] = (uint8_t)n;
+            mine[n] = (uint16_t)id;
             all->name[id] = (uint8_t)++n;
-            memcpy(raw, p + v->f.position, 3u * unit);
-            for (unsigned i = 0; i < 3u; ++i) {
-                const float x = kz_cull_number(raw + i * unit, pt) * v->scale;
-                if (!(x > -1e20f && x < 1e20f)) good = 0;
-                if (x < a[i]) a[i] = x;
-                if (x > b[i]) b[i] = x;
-                to[i] = x;
-            }
-            float sum = v->bones ? 0.0f : 1.0f;
-            for (uint32_t w = 0; w < v->bones; ++w) {
-                const float share = kz_cull_part(p + v->f.weight + w * v->f.unit[0], v->vtype >> 9 & 3u);
-                if (!(share >= 0.0f)) good = 0;
-                to[3u + w] = share;
-                sum += share;
-            }
-            if (!(sum > 0.99f && sum < 1.01f)) good = 0;
+            const KzFour x = kz4_times(kz4_numbers(p + v->f.position, pt), v->scale);
+            least = kz4_least(least, x); most_of = kz4_most(most_of, x);
+            kz4_store(to, x); /* the fourth is written over, and there is room behind the last */
+            if (v->bones) kz_watch_weights(&watch, to + 3, p + v->f.weight, v->vtype >> 9 & 3u, v->bones);
             to += stride;
         }
-        for (uint32_t j = 0; j < corners; ++j) all->name[index[k + j]] = 0;
+        for (uint32_t j = 0; j < n; ++j) all->name[mine[j]] = 0;
         part->vertices = n; part->words = head + n * stride;
         at_word += part->words;
+        kz4_store(a, least); kz4_store(b, most_of);
+        for (unsigned i = 0; i < 3u; ++i) {
+            if (!(a[i] > -1e20f && b[i] < 1e20f)) good = 0;
+            if (a[i] < low[i]) low[i] = a[i];
+            if (b[i] > high[i]) high[i] = b[i];
+        }
         kz_box(a, b, &part->box);
-        for (unsigned i = 0; i < 3u; ++i) { if (a[i] < low[i]) low[i] = a[i]; if (b[i] > high[i]) high[i] = b[i]; }
     }
+    if (v->bones && !kz_watch_good(&watch)) good = 0;
     if (!good) return 0;
     kz_box(low, high, &m->box);
     m->round = all->round; m->parts = all->used; m->usable = 1;
