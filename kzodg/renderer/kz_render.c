@@ -717,7 +717,7 @@ int kz_render_scene(const KzTarget *to, const KzMemory *mem, const KzOut *out, c
         if (g->kind == KZ_TRIANGLES && (g->base < KZ_RAM_BASE || g->base - KZ_RAM_BASE >= mem->ram_bytes)) { ++c->skipped; continue; }
 
         const uint64_t began = to->timed ? sceKernelGetProcessTimeWide() : 0;
-        const int new_pixel = (todo & KZ_PIXEL) || p.clear_stencil /* its value is in the vertices */ || p.held /* its last pass was special */;
+        const int new_pixel = (todo & KZ_PIXEL) || p.clear_stencil /* its value is in the vertices */ || p.held || p.brighter /* their last pass was special */;
         if (new_pixel) {
             ++c->states;
             kz_pixel(r, g->kind, &p);
@@ -731,6 +731,11 @@ int kz_render_scene(const KzTarget *to, const KzMemory *mem, const KzOut *out, c
                 } else p.write_r = p.write_g = p.write_b = 0;
                 if (again + 1u < held.passes + (uint32_t)stores) pass = again + 1u;
                 todo |= KZ_PIXEL;
+            }
+            if (p.brighter && !again) pass = 1u;
+            else if (p.brighter) {
+                memcpy(p.uniform[2], p.more, sizeof p.more);
+                p.uniform[2][3] = p.uniform[3][0] = p.uniform[3][2] = 0.0f; p.uniform[3][1] = 1.0f;
             }
             if (p.own == 3u) { p.uniform[7][3] = turned ? -p.uniform[7][0] : 0.0f; p.uniform[7][0] *= 2.0f; } /* as kz_depth() places it */
             c->missing |= p.missing;

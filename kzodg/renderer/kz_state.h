@@ -34,6 +34,7 @@ typedef struct {
     uint8_t s_full, held;                /* the bits the picture's format has for it; held: a factor asks for its value */
     uint8_t textured, nothing;           /* nothing: draws nothing at all */
     uint8_t own;                         /* the texture is the picture so far: 1 as it is, 2 through a palette, 3 its depth through one */
+    uint8_t brighter; float more[3];     /* 1: a second pass multiplies by 1 + more * the color, which GXM's blending can't in one */
     uint8_t clip;                        /* a scissor that is off GXM's tiles: the vertex program cuts */
     uint16_t left, top, right, bottom;   /* PSP pixels, the last ones included */
     float uniform[KZ_UNIFORMS][4];       /* test, env, fixColor, fixAlpha, lod, key, keyWide, look */
@@ -308,6 +309,16 @@ static inline void kz_pixel_held(const uint32_t *r, uint32_t kind, float held, K
         p->uniform[0][0] = lo; p->uniform[0][1] = hi; p->uniform[0][2] = in;
     }
     if (r[0x21] & 1u) kz_blend(r[0xdf], r[0xe0], r[0xe1], held, p);
+    /* Once the color itself, once twice the alpha: up to three times what is there. For
+     * a color that is the same for the whole draw: games brighten their picture with it. */
+    if (p->uniform[3][2] > 0.0f && !p->textured && !(vt >> 2 & 7u) && !(r[0x17] & 1u) && !p->held) {
+        const float a = 2.0f / 255.0f * (float)(r[0x58] & 255u);
+        for (int i = 0; i < 3; ++i) {
+            const float c = (float)(r[0x55] >> 8 * i & 255u) / 255.0f;
+            p->more[i] = c + a > 2.0f ? ((c + a) * 0.5f - 1.0f) / c : 0.0f;
+            p->brighter |= p->more[i] > 0.0f;
+        }
+    }
     if (p->own >= 2u) {
         if ((p->func != 1u && p->func != 4u) || p->fog || p->key) { p->own = 0; p->missing |= KZ_MISS_OWN_PICTURE; }
         else p->lod = 0;
