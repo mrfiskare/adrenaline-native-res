@@ -1,0 +1,7 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// As way_a, without a uniform or a type that asks for more than the texel has.
+fixed4 main(float3 uv : TEXCOORD0, fixed4 color : TEXCOORD1, uniform sampler2D tex : TEXUNIT0) : COLOR
+{
+	fixed4 t = tex2Dproj(tex, uv);
+	return t * color;
+}

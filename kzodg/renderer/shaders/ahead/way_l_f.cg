@@ -1,0 +1,8 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// As way_a, with fog and its color in one input.
+half4 main(float3 uv : TEXCOORD0, half4 color : TEXCOORD1, half4 fog : TEXCOORD4, uniform sampler2D tex : TEXUNIT0) : COLOR
+{
+	half4 c = tex2Dproj(tex, uv) * color;
+	c.rgb = saturate(c.rgb) * fog.a + fog.rgb;
+	return c;
+}

@@ -1,0 +1,7 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Does the compiler have the texel fetched ahead of the program this way?
+half4 main(float4 uv : TEXCOORD0, half4 color : TEXCOORD1, uniform sampler2D tex : TEXUNIT0) : COLOR
+{
+	half4 t = tex2Dproj(tex, uv.xyw);
+	return t * color;
+}
