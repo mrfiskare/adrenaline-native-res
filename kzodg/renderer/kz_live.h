@@ -32,7 +32,7 @@ typedef struct {
     int32_t group_thread, cull_thread;  /* for their CPU time */
     uint32_t rewritten;                 /* since the start: vertices or indices left in their place that were others by the end of the frame */
     uint32_t us_plan, scanned, looked, known, near; /* of the last one: planning, and kz_cull.h: meshes read anew, triangles looked at, groups their box was enough for */
-    uint32_t why[4];                    /* bytes of `kept` by reason, kz_keep.h */
+    uint32_t why[6];                    /* bytes of `kept` by reason, kz_keep.h */
 } KzLiveNumbers;
 
 void kz_live_bytes(uint32_t *surfaces, uint32_t *slots, uint32_t *cached);

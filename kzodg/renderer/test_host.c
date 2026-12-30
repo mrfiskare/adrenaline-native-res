@@ -606,6 +606,45 @@ static void keeps(void) {
     printf("keeps: %u bytes taken, %u of %u models drawn from where they are\n", taken, sources, (unsigned)MODELS);
 }
 
+/* Copies into video memory, some of them once and read for many frames, sources that change in
+ * between: every place kz_keep_run() gives holds what video memory would. */
+static uint32_t k_next = 9u;
+static uint32_t k_any(uint32_t below) { k_next = k_next * 1103515245u + 12345u; return (k_next >> 12) % below; }
+static int k_there(uint32_t a) { (void)a; return 1; }
+static void keeps_long(void) {
+    enum { RAM = 1 << 18, PLACES = 1 << 16 };
+    static uint8_t ram[RAM], truth[1 << 21], shown[1 << 21], room[1 << 19] __attribute__((aligned(16)));
+    static KzKeep k;
+    uint32_t still = 0;
+    for (uint32_t i = 0; i < RAM; ++i) ram[i] = (uint8_t)k_any(256u);
+    k.vram = shown; k.vram_ready = k_there;
+    for (uint32_t frame = 0; frame < 200u; ++frame) {
+        if (k_any(2u)) { const uint32_t b = k_any(64u) * 4096u; for (uint32_t i = 0; i < 4096u; ++i) ram[b + i] = (uint8_t)k_any(256u); }
+        memcpy(shown, truth, sizeof shown);
+        kz_keep_frame(&k, room, sizeof room);
+        const uint32_t copies = k_any(3u) ? 0u : 30u;
+        for (uint32_t i = 0; i < 400u; ++i) {
+            if (i < copies || (copies && !k_any(40u))) {
+                const uint32_t words = 256u << k_any(2u), rows = 1u + k_any(2u) * 2u, from = k_any(60u) * 4096u, to = 0x100000u + k_any(800u) * 64u;
+                uint32_t r[256] = { 0 };
+                r[0xb2] = from; r[0xb3] = 0x080000u | words; r[0xb4] = to; r[0xb5] = 0x040000u | words; r[0xee] = (words - 1u) | (rows - 1u) << 10;
+                kz_keep_transfer(&k, r, 1u, ram, 0x08000000u, RAM);
+                memcpy(truth + to, ram + from, words * rows * 4u);
+                continue;
+            }
+            if (!k_any(50u)) k.waited = 1;
+            const uint32_t to = 0x100000u + k_any(PLACES - 4096u), bytes = 1u + k_any(600u), at = kz_keep_run(&k, 0x04000000u + to, bytes, !k_any(4u), ram, 0x08000000u, RAM);
+            assert(!k.lost);
+            if (at < 0x08000000u) { assert(k.full); continue; }
+            assert(!memcmp(at >= KZ_OWN_BASE ? room + (at - KZ_OWN_BASE) : ram + (at - 0x08000000u), truth + to, bytes));
+            still += !copies && at < KZ_OWN_BASE;
+        }
+        kz_keep_over(&k, ram, 0x08000000u);
+    }
+    assert(still > 1000u);
+    printf("keeps: %u runs read where a copy of an earlier frame came from\n", still);
+}
+
 /* A frame with a glow: the main picture, made small, made smaller beside it in the same
  * rows, put over the main one; and a picture nobody uses. */
 static uint32_t pass_at(uint32_t *l, uint32_t n, uint32_t target, uint32_t texture, uint32_t size) {
@@ -750,7 +789,7 @@ static void side_stencil(void) {
 }
 
 int main(int n, char **a) {
-    textures(); fast(); sprites(); blends(); places(); parts(); steps(); curves(); lists(); keeps(); passes(); copies(); side_stencil(); turns();
+    textures(); fast(); sprites(); blends(); places(); parts(); steps(); curves(); lists(); keeps(); keeps_long(); passes(); copies(); side_stencil(); turns();
     for (int i = 1; i < n; ++i) recording(a[i]);
     puts("kzodg renderer host tests pass");
     return 0;
