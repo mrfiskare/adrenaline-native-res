@@ -754,10 +754,11 @@ uint8_t *kz_try_room; /* 4 KiB the GPU can read */
 static int beside(const KzOut *out, uint32_t i) { return out->groups[i].aux && !out->plan->pass[out->groups[i].aux - 1u].main; }
 /* Is it drawn before the main picture? */
 static int early(const KzOut *out, uint32_t i) { return out->groups[i].aux && out->plan->pass[out->groups[i].aux - 1u].early; }
-/* Does it need the depth or stencil that others have left? */
+/* Does it need the depth that others have left? And that or the stencil? */
+static int asks_depth(const uint32_t *r) { return !(r[0xd3] & 1u) && (r[0x23] & 1u) && (r[0xde] & 7u) != 1u; }
 static int asks_deep(const KzOut *out, uint32_t i) {
     const uint32_t *r = out->pool + out->groups[i].state;
-    return (out->groups[i].asks & KZ_ASKS_ALPHA) || (!(r[0xd3] & 1u) && ((r[0x24] & 1u) || ((r[0x23] & 1u) && (r[0xde] & 7u) != 1u)));
+    return (out->groups[i].asks & KZ_ASKS_ALPHA) || (!(r[0xd3] & 1u) && (r[0x24] & 1u)) || asks_depth(r);
 }
 /* Ends one that isn't the last. */
 static int end_scene(const KzTarget *to, KzCounts *c, uint32_t scene) {
@@ -855,6 +856,7 @@ int kz_render_scene(const KzTarget *to, const KzMemory *mem, const KzOut *out, c
     /* One that is left for others and gone on with needs its depth and stencil again. */
     const KzPlan *const plan = to->canvases && out->plan && out->plan->passes ? out->plan : NULL;
     uint32_t last_deep = 0; /* the last group that needs the depth or stencil of an earlier scene */
+    int whole = 0;          /* one of them needs the depth, not the stencil alone */
     int alpha_there = 0; /* the main picture's stored alpha is in its pixels, for those beside it */
     uint32_t main_psm = 0;
     for (uint32_t k = 0; plan && k < plan->passes; ++k) if (plan->pass[k].main) { main_psm = plan->pass[k].psm; break; }
@@ -866,8 +868,15 @@ int kz_render_scene(const KzTarget *to, const KzMemory *mem, const KzOut *out, c
             const uint32_t *r = out->pool + out->groups[i].state;
             if (beside(out, i)) gone = 1;
             else if (!scenes || gone) { ++scenes; gone = 0; }
-            if (scenes > 1 && (gone ? asks_stored(r) && kz_plan_main(plan, out->groups[i].aux - 1u, r) : asks_deep(out, i))) last_deep = i;
+            if (scenes > 1 && (gone ? asks_stored(r) && kz_plan_main(plan, out->groups[i].aux - 1u, r) : asks_deep(out, i))) { last_deep = i; whole |= !gone && asks_depth(r); }
         }
+    }
+    /* The stencil alone is a quarter of the bytes to store and load. The GPU has the depth in
+     * its tiles all the same while a scene is drawn. */
+    if (last_deep && !whole && !keep_depth && !KZ_TRYING(KZ_TRY_WHOLE)) {
+        const float ground = sceGxmDepthStencilSurfaceGetBackgroundDepth(&deep);
+        deep = to->canvases->stencil;
+        sceGxmDepthStencilSurfaceSetBackgroundDepth(&deep, ground);
     }
     if (keep_depth || last_deep) sceGxmDepthStencilSurfaceSetForceStoreMode(&deep, SCE_GXM_DEPTH_STENCIL_FORCE_STORE_ENABLED);
 

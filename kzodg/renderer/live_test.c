@@ -22,7 +22,7 @@ enum { TRIES = 18 };
 #endif
 static int tries(const char *tag) {
     static const struct { const char *name; uint32_t what; } way[] = {
-        { "as_it_is", 0 }, { "rows", KZ_TRY_ROWS }, { "small_textures", KZ_TRY_SMALL }, { "point", KZ_TRY_POINT }, { "no_texture", KZ_TRY_NO_TEXTURE }, { "no_fog", KZ_TRY_NO_FOG },
+        { "as_it_is", 0 }, { "depth_kept", KZ_TRY_WHOLE }, { "small_textures", KZ_TRY_SMALL }, { "point", KZ_TRY_POINT }, { "no_texture", KZ_TRY_NO_TEXTURE }, { "no_fog", KZ_TRY_NO_FOG },
         { "no_fog_no_texture", KZ_TRY_NO_FOG | KZ_TRY_NO_TEXTURE }, { "no_blended", KZ_TRY_NO_BLENDED }, { "no_opaque", KZ_TRY_NO_OPAQUE },
         { "scenes_alone", KZ_TRY_NOTHING }, { "as_it_is_again", 0 },
         { "vertices_alone", KZ_TRY_NO_PIXELS } };
@@ -58,12 +58,12 @@ static int tries(const char *tag) {
 /* What a scene costs that draws nothing, or one opaque picture: by where and how its pixels
  * and depth are kept. Four in a row, so that the time to start and to notice counts less. */
 static int surfaces(void) {
-    enum { TILED = 1, FAST = 2, DEPTH_FAST = 4, LOAD = 8, STORE = 16, D16 = 32, SMALL = 64, SAME = 128 };
+    enum { TILED = 1, FAST = 2, DEPTH_FAST = 4, LOAD = 8, STORE = 16, D16 = 32, SMALL = 64, S8 = 128 };
     static const struct { const char *name; uint32_t is; } way[] = {
         { "main", 0 }, { "main_tiled", TILED }, { "cdram", FAST }, { "cdram_tiled", FAST | TILED },
         { "main_store", STORE }, { "main_load_store", LOAD | STORE }, { "main_tiled_load_store", TILED | LOAD | STORE },
         { "main_d16_load_store", D16 | LOAD | STORE }, { "main_depth_cdram_load_store", DEPTH_FAST | LOAD | STORE },
-        { "cdram_all_load_store", FAST | DEPTH_FAST | LOAD | STORE }, { "main_quarter", SMALL }, { "main_quarter_load_store", SMALL | LOAD | STORE } };
+        { "cdram_all_load_store", FAST | DEPTH_FAST | LOAD | STORE }, { "main_s8_load_store", S8 | LOAD | STORE }, { "main_quarter", SMALL }, { "main_quarter_load_store", SMALL | LOAD | STORE } };
     const uint32_t bytes = 960u * 544u * 4u;
     ProbeBlock block[4];
     memset(block, 0, sizeof block);
@@ -84,7 +84,8 @@ static int surfaces(void) {
         SceGxmDepthStencilSurface depth;
         rc = sceGxmColorSurfaceInit(&color, SCE_GXM_COLOR_FORMAT_U8U8U8U8_ABGR, is & TILED ? SCE_GXM_COLOR_SURFACE_TILED : SCE_GXM_COLOR_SURFACE_LINEAR, SCE_GXM_COLOR_SURFACE_SCALE_NONE,
             SCE_GXM_OUTPUT_REGISTER_SIZE_32BIT, 960, 544, 960, block[is & FAST ? 1 : 0].ptr);
-        if (!rc) rc = sceGxmDepthStencilSurfaceInit(&depth, is & D16 ? SCE_GXM_DEPTH_STENCIL_FORMAT_D16 : SCE_GXM_DEPTH_STENCIL_FORMAT_S8D24, SCE_GXM_DEPTH_STENCIL_SURFACE_TILED, 960, block[is & DEPTH_FAST ? 3 : 2].ptr, NULL);
+        if (!rc && (is & S8)) rc = sceGxmDepthStencilSurfaceInit(&depth, SCE_GXM_DEPTH_STENCIL_FORMAT_S8, SCE_GXM_DEPTH_STENCIL_SURFACE_TILED, 960, NULL, block[2].ptr);
+        else if (!rc) rc = sceGxmDepthStencilSurfaceInit(&depth, is & D16 ? SCE_GXM_DEPTH_STENCIL_FORMAT_D16 : SCE_GXM_DEPTH_STENCIL_FORMAT_S8D24, SCE_GXM_DEPTH_STENCIL_SURFACE_TILED, 960, block[is & DEPTH_FAST ? 3 : 2].ptr, NULL);
         if (rc) { probe_log("SURFACE what=%s rc=%08x\n", way[w].name, (unsigned)rc); continue; }
         sceGxmDepthStencilSurfaceSetForceLoadMode(&depth, is & LOAD ? SCE_GXM_DEPTH_STENCIL_FORCE_LOAD_ENABLED : SCE_GXM_DEPTH_STENCIL_FORCE_LOAD_DISABLED);
         sceGxmDepthStencilSurfaceSetForceStoreMode(&depth, is & STORE ? SCE_GXM_DEPTH_STENCIL_FORCE_STORE_ENABLED : SCE_GXM_DEPTH_STENCIL_FORCE_STORE_DISABLED);

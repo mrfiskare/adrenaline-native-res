@@ -354,6 +354,7 @@ int kz_live_draw_open(SceGxmShaderPatcher *patcher) {
     rt.width = KZ_W; rt.height = KZ_H; rt.scenesPerFrame = 8; rt.driverMemBlock = -1; rt.multisampleMode = SCE_GXM_MULTISAMPLE_NONE;
     if ((rc = sceGxmCreateRenderTarget(&rt, &S.rt)) != 0) return rc;
     if ((rc = kz_canvases_open(&S.canvases, S.canvas, S.canvas + KZ_CANVASES * CANVAS)) != 0) return rc;
+    if ((rc = sceGxmDepthStencilSurfaceInit(&S.canvases.stencil, SCE_GXM_DEPTH_STENCIL_FORMAT_S8, SCE_GXM_DEPTH_STENCIL_SURFACE_TILED, KZ_PITCH, NULL, S.depth)) != 0) return rc;
     S.m.notify[0] = S.m.notify[1] = S.m.notify[2] = 0;
     if ((rc = kz_render_open(patcher, S.texels, TEXELS)) != 0) return rc;
     S.opened = 1;

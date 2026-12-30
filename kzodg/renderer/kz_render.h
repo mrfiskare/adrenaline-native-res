@@ -36,7 +36,9 @@ typedef struct {
 } KzCounts;
 
 /* Where a frame's pictures beside the main one go (kz_pass.h), at the PSP's size. */
-typedef struct { SceGxmRenderTarget *rt; SceGxmColorSurface surface[KZ_CANVASES]; SceGxmDepthStencilSurface depth; uint8_t *pixels[KZ_CANVASES]; } KzCanvases;
+typedef struct { SceGxmRenderTarget *rt; SceGxmColorSurface surface[KZ_CANVASES]; SceGxmDepthStencilSurface depth; uint8_t *pixels[KZ_CANVASES];
+    SceGxmDepthStencilSurface stencil; /* the main picture's stencil without its depth, in the same memory */
+} KzCanvases;
 /* `color`: KZ_CANVASES of KZ_CANVAS_W * KZ_CANVAS_H * 4 bytes, `depth`: KZ_CANVAS_W * 288 * 4. */
 int kz_canvases_open(KzCanvases *c, uint8_t *color, uint8_t *depth);
 
@@ -59,7 +61,8 @@ typedef struct {
 /* `texels`: memory of the GPU's that converted textures are kept in. */
 #ifdef KZ_LIVE_LIBC /* for a test app alone: what does the GPU's time go into? */
 enum { KZ_TRY_ROWS = 1 /* textures in rows */, KZ_TRY_SMALL = 2 /* every texture is one of 8x8 */, KZ_TRY_NO_FOG = 4, KZ_TRY_NO_BLENDED = 8, KZ_TRY_NO_OPAQUE = 16, KZ_TRY_NO_PIXELS = 32 /* cut to one tile: the vertices alone */,
-    KZ_TRY_POINT = 64, KZ_TRY_NOTHING = 128 /* the scenes alone */, KZ_TRY_NO_TEXTURE = 256 };
+    KZ_TRY_POINT = 64, KZ_TRY_NOTHING = 128 /* the scenes alone */, KZ_TRY_NO_TEXTURE = 256,
+    KZ_TRY_WHOLE = 512 /* the depth is kept between scenes where the stencil would do */ };
 extern uint32_t kz_try;
 #define KZ_TRYING(what) (kz_try & (what))
 #else
