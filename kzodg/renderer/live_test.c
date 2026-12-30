@@ -10,7 +10,9 @@
 
 enum { FRAMES = 6 };
 
-int kz_live_again(SceGxmContext *ctx, uint32_t us[24], uint8_t is[24], uint32_t *scenes);
+extern uint8_t *kz_try_room;
+int kz_try_fill(SceGxmContext *ctx);
+int kz_live_again(SceGxmContext *ctx, uint32_t issue[24], uint32_t us[24], uint8_t is[24], uint32_t *scenes);
 /* One thing left out at a time: what does the GPU's time go into? Few pictures in Vita3K:
  * it stops itself after about 180, as nothing is shown and no frame ever ends for it. */
 #ifdef FOR_VITA3K_BUILD
@@ -25,29 +27,89 @@ static int tries(const char *tag) {
         { "scenes_alone", KZ_TRY_NOTHING }, { "as_it_is_again", 0 },
         { "vertices_alone", KZ_TRY_NO_PIXELS } };
     for (unsigned w = 0; w < sizeof way / sizeof *way; ++w) {
-        static uint32_t us[24][TRIES - 2], all[TRIES - 2];
+        static uint32_t us[24][TRIES - 2], gave[24][TRIES - 2], all[TRIES - 2];
         uint32_t n = 0, least, middle, most;
         uint8_t is[24];
         kz_try = way[w].what;
         sceGxmFinish(g_gpu.ctx);
         kz_render_forget();
         for (unsigned k = 0; k < TRIES; ++k) {
-            uint32_t one[24] = { 0 };
-            const int rc = kz_live_again(g_gpu.ctx, one, is, &n);
+            uint32_t one[24] = { 0 }, issue[24] = { 0 };
+            const int rc = kz_live_again(g_gpu.ctx, issue, one, is, &n);
             if (rc) { probe_log("TRY tag=%s what=%s rc=%08x\n", tag, way[w].name, (unsigned)rc); n = 0; break; }
             if (k < 2u) continue; /* textures are made */
             all[k - 2u] = 0;
-            for (uint32_t i = 0; i < n; ++i) { us[i][k - 2u] = one[i]; all[k - 2u] += one[i]; }
+            for (uint32_t i = 0; i < n; ++i) { us[i][k - 2u] = one[i]; gave[i][k - 2u] = issue[i]; all[k - 2u] += one[i]; }
         }
         if (!n) continue;
         probe_stats_minmax_u32(all, TRIES - 2, &least, &middle, &most);
         probe_log("TRY tag=%s what=%s all min_us=%u med_us=%u max_us=%u\n", tag, way[w].name, (unsigned)least, (unsigned)middle, (unsigned)most);
         for (uint32_t i = 0; i < n; ++i) {
             probe_stats_minmax_u32(us[i], TRIES - 2, &least, &middle, &most);
-            probe_log("TRY_SCENE tag=%s what=%s scene=%u is=%u min_us=%u med_us=%u max_us=%u\n", tag, way[w].name, (unsigned)i, (unsigned)is[i], (unsigned)least, (unsigned)middle, (unsigned)most);
+            uint32_t first, usual, last;
+            probe_stats_minmax_u32(gave[i], TRIES - 2, &first, &usual, &last);
+            probe_log("TRY_SCENE tag=%s what=%s scene=%u is=%u gpu_us=%u/%u/%u cpu_us=%u\n", tag, way[w].name, (unsigned)i, (unsigned)is[i], (unsigned)least, (unsigned)middle, (unsigned)most, (unsigned)usual);
         }
     }
     kz_try = 0;
+    return 0;
+}
+
+/* What a scene costs that draws nothing, or one opaque picture: by where and how its pixels
+ * and depth are kept. Four in a row, so that the time to start and to notice counts less. */
+static int surfaces(void) {
+    enum { TILED = 1, FAST = 2, DEPTH_FAST = 4, LOAD = 8, STORE = 16, D16 = 32, SMALL = 64, SAME = 128 };
+    static const struct { const char *name; uint32_t is; } way[] = {
+        { "main", 0 }, { "main_tiled", TILED }, { "cdram", FAST }, { "cdram_tiled", FAST | TILED },
+        { "main_store", STORE }, { "main_load_store", LOAD | STORE }, { "main_tiled_load_store", TILED | LOAD | STORE },
+        { "main_d16_load_store", D16 | LOAD | STORE }, { "main_depth_cdram_load_store", DEPTH_FAST | LOAD | STORE },
+        { "cdram_all_load_store", FAST | DEPTH_FAST | LOAD | STORE }, { "main_quarter", SMALL }, { "main_quarter_load_store", SMALL | LOAD | STORE } };
+    const uint32_t bytes = 960u * 544u * 4u;
+    ProbeBlock block[4];
+    memset(block, 0, sizeof block);
+    int rc = 0;
+    for (unsigned i = 0; i < 4u && !rc; ++i) rc = probe_alloc_block("surface", bytes, i & 1u ? PROBE_MEM_CDRAM_RW : PROBE_MEM_MAIN_RW, &block[i], NULL);
+    if (rc) { probe_log("SURFACE rc=%08x\n", (unsigned)rc); return rc; }
+    SceGxmRenderTargetParams p;
+    SceGxmRenderTarget *rt;
+    memset(&p, 0, sizeof p);
+    p.width = 960; p.height = 544; p.scenesPerFrame = 8; p.driverMemBlock = -1; p.multisampleMode = SCE_GXM_MULTISAMPLE_NONE;
+    if ((rc = sceGxmCreateRenderTarget(&p, &rt)) != 0) return rc;
+    kz_try_room = S.slot[0].uniforms.ptr;
+    volatile unsigned int *const note = sceGxmGetNotificationRegion() + 30;
+    uint32_t value = *note = 0;
+    for (unsigned w = 0; w < sizeof way / sizeof *way; ++w) {
+        const uint32_t is = way[w].is;
+        SceGxmColorSurface color;
+        SceGxmDepthStencilSurface depth;
+        rc = sceGxmColorSurfaceInit(&color, SCE_GXM_COLOR_FORMAT_U8U8U8U8_ABGR, is & TILED ? SCE_GXM_COLOR_SURFACE_TILED : SCE_GXM_COLOR_SURFACE_LINEAR, SCE_GXM_COLOR_SURFACE_SCALE_NONE,
+            SCE_GXM_OUTPUT_REGISTER_SIZE_32BIT, 960, 544, 960, block[is & FAST ? 1 : 0].ptr);
+        if (!rc) rc = sceGxmDepthStencilSurfaceInit(&depth, is & D16 ? SCE_GXM_DEPTH_STENCIL_FORMAT_D16 : SCE_GXM_DEPTH_STENCIL_FORMAT_S8D24, SCE_GXM_DEPTH_STENCIL_SURFACE_TILED, 960, block[is & DEPTH_FAST ? 3 : 2].ptr, NULL);
+        if (rc) { probe_log("SURFACE what=%s rc=%08x\n", way[w].name, (unsigned)rc); continue; }
+        sceGxmDepthStencilSurfaceSetForceLoadMode(&depth, is & LOAD ? SCE_GXM_DEPTH_STENCIL_FORCE_LOAD_ENABLED : SCE_GXM_DEPTH_STENCIL_FORCE_LOAD_DISABLED);
+        sceGxmDepthStencilSurfaceSetForceStoreMode(&depth, is & STORE ? SCE_GXM_DEPTH_STENCIL_FORCE_STORE_ENABLED : SCE_GXM_DEPTH_STENCIL_FORCE_STORE_DISABLED);
+        const SceGxmValidRegion quarter = { 479, 271 };
+        uint32_t us[2][8], least, middle[2], most;
+        for (unsigned filled = 0; filled < 2u; ++filled) {
+            for (unsigned k = 0; k < 8u; ++k) {
+                sceGxmFinish(g_gpu.ctx);
+                const uint32_t from = (uint32_t)sceKernelGetProcessTimeWide();
+                for (unsigned n = 0; n < 4u; ++n) {
+                    if ((rc = sceGxmBeginScene(g_gpu.ctx, 0, rt, is & SMALL ? &quarter : NULL, NULL, NULL, &color, &depth)) != 0) { probe_log("SURFACE what=%s begin=%08x\n", way[w].name, (unsigned)rc); break; }
+                    if (filled) rc = kz_try_fill(g_gpu.ctx);
+                    const SceGxmNotification done = { note, ++value };
+                    sceGxmEndScene(g_gpu.ctx, NULL, &done);
+                }
+                while (*note != value && (uint32_t)sceKernelGetProcessTimeWide() - from < 1000000u) sceKernelDelayThread(50);
+                us[filled][k] = ((uint32_t)sceKernelGetProcessTimeWide() - from) / 4u;
+            }
+            probe_stats_minmax_u32(us[filled], 8, &least, &middle[filled], &most);
+        }
+        probe_log("SURFACE what=%s empty_us=%u filled_us=%u rc=%d\n", way[w].name, (unsigned)middle[0], (unsigned)middle[1], rc);
+    }
+    sceGxmFinish(g_gpu.ctx);
+    sceGxmDestroyRenderTarget(rt);
+    for (unsigned i = 0; i < 4u; ++i) probe_free_block(&block[i]);
     return 0;
 }
 
@@ -110,7 +172,7 @@ int main(void) {
     KzCounts c;
     probe_log_init();
     probe_log_thread();
-    probe_set_game_clocks();
+    probe_set_max_clocks(); /* 444/222/222/166, as inside a game with KZODG */
     int rc = probe_gpu_init();
     probe_log_clocks("live");
 #ifndef FOR_VITA3K_BUILD
@@ -133,6 +195,7 @@ int main(void) {
             kz_render_close();
             rc = live("live", 40u);
             if (!rc) rc = tries("live");
+            if (!rc) rc = surfaces();
         }
     }
     /* The threads have no end: the process is it. */

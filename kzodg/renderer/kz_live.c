@@ -412,8 +412,9 @@ void kz_live_numbers(KzLiveNumbers *n) {
 }
 
 #ifdef KZ_LIVE_LIBC
-/* The last picture again, alone on the GPU: the time of each scene and of all. The first
- * is measured from when it began to be given. */
+/* The last picture again, alone on the GPU: the time of each scene and of all. `issue`:
+ * what the CPU needed to give each. */
+extern uint32_t kz_try_gave[];
 static volatile uint32_t stamp[256], stamped; /* when each scene was done, by a thread of its own */
 static int stamping(SceSize bytes, void *data) {
     (void)bytes; (void)data;
@@ -421,7 +422,7 @@ static int stamping(SceSize bytes, void *data) {
         for (const uint32_t have = S.m.notify[2], t = now(); seen != have; stamped = seen) stamp[++seen & 255u] = t;
     return 0;
 }
-int kz_live_again(SceGxmContext *ctx, uint32_t us[24], uint8_t is[24], uint32_t *scenes) {
+int kz_live_again(SceGxmContext *ctx, uint32_t issue[24], uint32_t us[24], uint8_t is[24], uint32_t *scenes) {
     Slot *s = &S.slot[S.spare[1]];
     const KzMemory m = { S.m.ram, S.m.ram_bytes, S.m.vram, NULL, 0, NULL, 0, 1, S.gather, GATHER };
     ++S.pictures;
@@ -443,8 +444,15 @@ int kz_live_again(SceGxmContext *ctx, uint32_t us[24], uint8_t is[24], uint32_t 
     const uint32_t end = now(), to_come = S.scene_value;
     if (gpu_behind(S.pictures)) return -2;
     while (stamped != to_come && now() - end < 100000u) sceKernelDelayThread(50);
-    for (uint32_t i = from + 1u; i != to_come + 1u && k < 23u; ++i) { us[k++] = stamp[i & 255u] - at; at = stamp[i & 255u]; }
-    us[k++] = end - at;
+    for (uint32_t i = from + 1u; i != to_come + 1u && k < 23u; ++i) us[k++] = stamp[i & 255u];
+    us[k++] = end;
+    /* A scene's own time: from when it was given or the one before was done. */
+    for (uint32_t i = 0, before = at, gave = at; i < k; ++i) {
+        const uint32_t done = us[i], from_here = (int32_t)(kz_try_gave[i] - before) > 0 ? kz_try_gave[i] : before;
+        us[i] = (int32_t)(done - from_here) > 0 ? done - from_here : 0;
+        issue[i] = kz_try_gave[i] - gave;
+        before = done; gave = kz_try_gave[i];
+    }
     memcpy(is, c.scene_is, 24);
     *scenes = k;
     return 0;

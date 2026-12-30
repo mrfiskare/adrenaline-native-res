@@ -744,7 +744,11 @@ static int pixel_uniforms(SceGxmContext *ctx, const KzPixel *p, const float (*va
 }
 volatile uint32_t kz_render_at[2];
 #ifdef KZ_LIVE_LIBC
-uint32_t kz_try;
+uint32_t kz_try, kz_try_gave[KZ_SCENES];
+uint8_t *kz_try_room; /* 4 KiB the GPU can read */
+#define GAVE(c) ((c)->scenes < KZ_SCENES ? (void)(kz_try_gave[(c)->scenes] = (uint32_t)sceKernelGetProcessTimeWide()) : (void)0)
+#else
+#define GAVE(c) ((void)0)
 #endif
 /* Is the group of a picture beside the main one? */
 static int beside(const KzOut *out, uint32_t i) { return out->groups[i].aux && !out->plan->pass[out->groups[i].aux - 1u].main; }
@@ -759,6 +763,7 @@ static int asks_deep(const KzOut *out, uint32_t i) {
 static int end_scene(const KzTarget *to, KzCounts *c, uint32_t scene) {
     SceGxmNotification n = { to->scene_note, to->scene_note ? ++*to->scene_value : 0u };
     if (c->scenes < KZ_SCENES) c->scene_is[c->scenes] = (uint8_t)scene;
+    GAVE(c);
     ++c->scenes;
     return sceGxmEndScene(to->ctx, NULL, to->scene_note ? &n : NULL);
 }
@@ -1254,6 +1259,7 @@ end:;
     }
     kz_render_at[1] = 4;
     if (c->scenes < KZ_SCENES) c->scene_is[c->scenes] = 0;
+    GAVE(c);
     ++c->scenes;
     const int ended = sceGxmEndScene(ctx, to->vertex_note, to->fragment_note);
     c->uniform_bytes = used;
@@ -1339,3 +1345,17 @@ end:;
     const int ended = sceGxmEndScene(ctx, to->vertex_note, to->fragment_note);
     return rc ? rc : ended;
 }
+
+#ifdef KZ_LIVE_LIBC
+/* One opaque picture over the scene that is begun. */
+int kz_try_fill(SceGxmContext *ctx) {
+    static uint8_t *room;
+    if (!room && !(room = kz_try_room)) return -1;
+    const KzTarget to = { .ctx = ctx, .uniforms = room, .uniform_bytes = 4096 };
+    uint32_t used = 0;
+    sceGxmSetFrontFragmentProgramEnable(ctx, SCE_GXM_FRAGMENT_PROGRAM_ENABLED);
+    sceGxmSetTwoSidedEnable(ctx, SCE_GXM_TWO_SIDED_DISABLED);
+    sceGxmSetViewport(ctx, KZ_W / 2.0f, KZ_W / 2.0f, KZ_H / 2.0f, -(KZ_H / 2.0f), 0.5f, 0.5f);
+    return fill(&to, 0xff102030u, 255u, -1, NULL, &used);
+}
+#endif
