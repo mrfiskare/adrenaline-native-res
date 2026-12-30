@@ -67,7 +67,8 @@ static void blends(void) {
         const float s = (float)(rnd() & 255u) / 255, a = (float)(rnd() & 255u) / 255, d = (float)(rnd() & 255u) / 255;
         const float A = (float)(fa & 255u) / 255, B = (float)(fb & 255u) / 255;
         const float gs[11] = { d, 1 - d, a, 1 - a, held, 1 - held, 2 * a, cut(1 - 2 * a), cut(2 * held), cut(1 - 2 * held), A }, gd[11] = { s, 1 - s, a, 1 - a, held, 1 - held, src ? cut(2 * a) : 2 * a, cut(1 - 2 * a), cut(2 * held), cut(1 - 2 * held), B };
-        const float ge = cut(s * gs[src] + d * gd[dst]);
+        /* What leaves the program ends at 1: so does the source with what the doubled factor has above 1. */
+        const float ge = !src && dst == 6u ? cut(d * cut(s + cut(2 * a - 1)) + d * cut(2 * a)) : cut(s * gs[src] + d * gd[dst]);
         float c = s, oa = a;
         if (p.fix) { oa = a * p.uniform[3][0] + p.uniform[3][1]; c = cut(s * (p.uniform[2][0] + p.uniform[2][3] * a) + cut(oa - 1) * p.uniform[3][2]); oa = cut(oa); }
         const float mine = p.op == KZ_OP_NONE ? c : cut(c * want(p.src, c, oa, d) + d * want(p.dst, c, oa, d));
