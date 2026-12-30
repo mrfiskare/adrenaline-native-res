@@ -773,7 +773,7 @@ int kz_render_scene(const KzTarget *to, const KzMemory *mem, const KzOut *out, c
             flat = straight;
             todo |= KZ_VERTEX | ((r[0x1e] & 1u) && (r[0xc8] & 3u) == 2u ? KZ_PIXEL : 0u);
         }
-        const int new_pixel = (todo & KZ_PIXEL) || p.clear_stencil /* its value is in the vertices */ || p.held || p.brighter || p.twice /* their last pass was special */ || (p.material && (todo & KZ_VERTEX));
+        const int new_pixel = (todo & KZ_PIXEL) || p.clear_stencil /* its value is in the vertices */ || p.held || p.brighter || p.twice || p.apart || p.split /* their last pass was special */ || (p.material && (todo & KZ_VERTEX));
         if (new_pixel) {
             ++c->states;
             kz_pixel(r, g->kind, &p);
@@ -786,7 +786,7 @@ int kz_render_scene(const KzTarget *to, const KzMemory *mem, const KzOut *out, c
                     kz_pixel_held(r, g->kind, p.s_full ? (float)held.pass[turn] / (float)p.s_full : 0.0f, &p);
                     p.stencil = p.s_full != 0u; p.s_func = 2u; p.s_ref = held.pass[turn]; p.s_mask = p.s_full; p.s_write = 0;
                     if (stores) p.depth_write = 0;
-                } else p.write_r = p.write_g = p.write_b = p.twice = 0;
+                } else p.write_r = p.write_g = p.write_b = p.twice = p.apart = 0;
                 if (turn + 1u < held.passes + (uint32_t)stores) pass = 2u * turn + 2u;
                 todo |= KZ_PIXEL;
             } else if (g->count <= 96u && (g->vtype >> 2 & 7u) && kz_brightens(r, &p)) {
@@ -799,6 +799,16 @@ int kz_render_scene(const KzTarget *to, const KzMemory *mem, const KzOut *out, c
             else if (p.brighter) {
                 memcpy(p.uniform[2], p.more, sizeof p.more);
                 p.uniform[2][3] = p.uniform[3][0] = p.uniform[3][2] = 0.0f; p.uniform[3][1] = 1.0f;
+            }
+            if (p.split) { /* channel by channel */
+                if (turn < 2u) { pass = 2u * turn + 2u; p.depth_write = p.s_write = 0; }
+                p.write_r &= turn == 0u; p.write_g &= turn == 1u; p.write_b &= turn == 2u;
+                p.uniform[3][1] = p.part[turn];
+            }
+            if (p.apart && !(again & 1u)) {
+                pass = again + 1u;
+                p.fix = 0; p.op = KZ_OP_ADD; p.src = KZ_F_ZERO; p.dst = p.apart;
+                p.depth_write = p.s_write = 0;
             }
             if (p.twice && !(again & 1u)) {
                 pass = again + 1u;

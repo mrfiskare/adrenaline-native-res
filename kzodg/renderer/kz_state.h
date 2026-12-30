@@ -36,6 +36,8 @@ typedef struct {
     uint8_t own;                         /* the texture is the picture so far: 1 as it is, 2 through a palette, 3 its depth through one */
     uint8_t material;                    /* the material's color is part of it, though no register of it is one of KZ_PIXEL */
     uint8_t twice; float over[2];        /* 1: a pass before it multiplies what is there by over[0] * alpha + over[1] where that is above 1 */
+    uint8_t apart;                       /* a factor: what is there is multiplied by it in a pass before, which leaves out the source; 0: none */
+    uint8_t split; float part[3];        /* 1: a pass for each channel, whose factor of what is there is its own */
     uint8_t brighter; float more[3];     /* 1: a second pass multiplies by 1 + more * the color, which GXM's blending can't in one */
     uint8_t clip;                        /* a scissor that is off GXM's tiles: the vertex program cuts */
     uint16_t left, top, right, bottom;   /* PSP pixels, the last ones included */
@@ -109,7 +111,10 @@ static inline void kz_blend(uint32_t mode, uint32_t fix_a, uint32_t fix_b, float
         if (!(fix_b & 0xffffffu)) dst_hw = KZ_F_ZERO;
         else if ((fix_b & 0xffffffu) == 0xffffffu) dst_hw = KZ_F_ONE;
         else {
-            if (r != g || g != b) p->missing |= KZ_MISS_FIX_COLOR;
+            if (r != g || g != b) {
+                if (p->held) p->missing |= KZ_MISS_FIX_COLOR;
+                else { p->split = 1; kz_rgb(p->part, fix_b); }
+            }
             own_alpha = 1; alpha[0] = 0.0f; alpha[1] = (float)(r + g + b) * (1.0f / 765.0f);
             dst_hw = KZ_F_SRC_ALPHA;
         }
@@ -131,7 +136,10 @@ static inline void kz_blend(uint32_t mode, uint32_t fix_a, uint32_t fix_b, float
         color[3] = src & 1u ? -times : times;
         multiply = 1;
     } else src_hw = kz_factor(src, 0);
-    if (multiply && dst < 2u) p->missing |= KZ_MISS_BLEND_MIX; /* the destination wants the source's own color */
+    if (multiply && dst < 2u) { /* the destination wants the source's own color */
+        if (op == 1u) p->missing |= KZ_MISS_BLEND_MIX;
+        else { p->apart = (uint8_t)dst_hw; dst_hw = KZ_F_ONE; }
+    }
     if (!own_alpha) { alpha[0] = 1.0f; alpha[1] = 0.0f; }
     p->fix = (uint8_t)(multiply || own_alpha);
     p->src = src_hw; p->dst = (uint8_t)dst_hw;
@@ -151,19 +159,23 @@ static inline void kz_logic(uint32_t op, uint32_t color, int plain, KzPixel *p) 
     p->missing |= KZ_MISS_LOGIC;
 }
 
+/* Does a place in a picture of that stride lie right of the screen's 480 columns? Games keep
+ * textures of their own there (SmackDown's crowd): nothing is drawn over them. */
+static inline int kz_beside(uint32_t off, uint32_t stride, uint32_t wide) { return stride >= 512u && off / wide % stride >= 480u; }
+
 /* Is the texture the depth of the picture, for a palette of 256 out of a run of its bits? */
 static inline int kz_own_depth(const uint32_t *r) {
     const uint32_t stride = r[0x9f] & 0x7fcu, off = ((r[0xa0] & 0xfffff0u) - (r[0x9e] & 0x1ffff0u)) & 0x1fffffu;
-    return stride && off < stride * 272u * 2u && (r[0xa8] & 0x7ffu) == stride && (r[0xc3] & 15u) == 6u && !(r[0xc2] & 1u) && !(r[0xc0] & 3u)
+    return stride && off < stride * 272u * 2u && !kz_beside(off, stride, 2u) && (r[0xa8] & 0x7ffu) == stride && (r[0xc3] & 15u) == 6u && !(r[0xc2] & 1u) && !(r[0xc0] & 3u)
         && (r[0xc5] >> 8 & 255u) == 255u && (r[0xc5] >> 2 & 31u) <= 8u && ((r[0x9e] ^ r[0x9c]) & 0x1ffff0u);
 }
 
 /* The bytes of a picture of 16 bits as an indexed texture of twice the width. Games take the
  * upper ones that way (one of two, by the coordinates): mostly blue, a little green under it. */
 static inline int kz_own_bytes(const uint32_t *r) {
-    const uint32_t stride = r[0x9d] & 0x7fcu;
+    const uint32_t stride = r[0x9d] & 0x7fcu, off = ((r[0xa0] & 0xfffff0u) - (r[0x9c] & 0x1ffff0u)) & 0x1fffffu;
     return (r[0xd2] & 3u) < 2u && (r[0xc3] & 15u) == 5u && stride && (r[0xa8] & 0x7ffu) == 2u * stride && !(r[0xc2] & 1u) && !(r[0xc0] & 3u)
-        && (((r[0xa0] & 0xfffff0u) - (r[0x9c] & 0x1ffff0u)) & 0x1fffffu) < stride * 272u * 2u && (r[0xc5] >> 2 & 31u) == 0u && (r[0xc5] >> 8 & 255u) == 255u;
+        && off < stride * 272u * 2u && !kz_beside(off, stride, 2u) && (r[0xc5] >> 2 & 31u) == 0u && (r[0xc5] >> 8 & 255u) == 255u;
 }
 
 /* Is the texture the picture that is being drawn? 1: as it is, 2: a palette
@@ -183,7 +195,7 @@ static inline uint32_t kz_own_picture(const uint32_t *r, float *look) {
     }
     const uint32_t psm = r[0xd2] & 3u, format = r[0xc3] & 15u, stride = r[0x9d] & 0x7fcu;
     const uint32_t off = ((r[0xa0] & 0xfffff0u) - (r[0x9c] & 0x1ffff0u)) & 0x1fffffu;
-    if ((r[0xc2] & 1u) || (r[0xa8] & 0x7ffu) != stride || off >= stride * 272u * (psm == 3u ? 4u : 2u) || (r[0xc0] & 3u)) return 0;
+    if ((r[0xc2] & 1u) || (r[0xa8] & 0x7ffu) != stride || off >= stride * 272u * (psm == 3u ? 4u : 2u) || kz_beside(off, stride, psm == 3u ? 4u : 2u) || (r[0xc0] & 3u)) return 0;
     if (format == psm) return 1;
     if (format != (psm == 3u ? 7u : 6u)) return 0;
     static const uint8_t from[4][4] = { { 0, 5, 11, 16 }, { 0, 5, 10, 15 }, { 0, 4, 8, 12 }, { 0, 8, 16, 24 } };
@@ -206,7 +218,7 @@ static inline uint32_t kz_texture_log(uint32_t size) { return (size & 15u) > 10u
 static inline uint32_t kz_texture_missing(const uint32_t *r) {
     const uint32_t wide = (r[0xd2] & 3u) == 3u ? 4u : 2u, texture = (r[0xa0] & 0xfffff0u) | (r[0xa8] & 0xff0000u) << 8, from = r[0x9c] & 0x1ffff0u, at = texture & 0x1fffffu;
     /* A texture out of the picture that is being drawn: how the recordings came, it is not there. */
-    const uint32_t own = (texture & 0x3f800000u) == 0x04000000u && at >= from && at < from + (r[0x9d] & 0x7fcu) * wide * 272u;
+    const uint32_t own = (texture & 0x3f800000u) == 0x04000000u && at >= from && at < from + (r[0x9d] & 0x7fcu) * wide * 272u && !kz_beside(at - from, r[0x9d] & 0x7fcu, wide);
     return ((r[0xc6] & 4u) && (r[0xc2] >> 16 & 7u) && (r[0xc8] & 3u) == 3u ? KZ_MISS_LOD : 0u) | (own && !kz_own_picture(r, NULL) ? KZ_MISS_OWN_PICTURE : 0u);
 }
 
@@ -427,11 +439,11 @@ static inline void kz_depth(const uint32_t *r, float scale, float center, int fl
     if (keeps && (turned ? !min : max == 65535u)) v->draw[12][3] = flat ? ((turned ? 0.0f : 1.0f) - range[0]) / range[1] : 1.0f - 1e-6f;
 }
 
-/* Does MINZ..MAXZ leave out more than the near plane and the ends 0 and 65535 do? */
+/* Does MINZ..MAXZ leave out some of what lies between the near and the far plane? */
 static inline int kz_depth_cuts(const uint32_t *r) {
-    const float min = (float)(r[0xd6] & 0xffffu), max = (float)(r[0xd7] & 0xffffu), scale = kz_f24(r[0x44]), near = kz_f24(r[0x47]) - scale;
-    const int keeps = r[0x1c] & 1u;
-    return min > (keeps && scale > 0.0f && near > 0.0f ? near : 0.0f) + 2.0f || max < (keeps && scale < 0.0f && near < 65535.0f ? near : 65535.0f) - 2.0f;
+    const float min = (float)(r[0xd6] & 0xffffu), max = (float)(r[0xd7] & 0xffffu), scale = fabsf(kz_f24(r[0x44])), center = kz_f24(r[0x47]);
+    const float low = center - scale > 0.0f ? center - scale : 0.0f, high = center + scale < 65535.0f ? center + scale : 65535.0f;
+    return min > low + 2.0f || max < high - 2.0f;
 }
 
 /* Does a through mode group lie at an end of the range, where it cleans the depth or

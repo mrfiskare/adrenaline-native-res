@@ -169,7 +169,7 @@ void main(
 	vClip2 = inside.z;
 	vClip3 = inside.w;
 	// The near plane, or the end of the depth range before it, and the other end: Vita3K
-	// doesn't cut there. What lies on it stays.
+	// has no clip distances and doesn't cut there. What lies on it stays.
 	vClip4 = (place.w * 1.000004f + place.z) * over;
 	vClip5 = (place.w * 1.000004f - place.z) * over;
 #endif

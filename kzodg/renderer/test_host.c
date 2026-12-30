@@ -59,12 +59,13 @@ static float want(int f, float s, float a, float d) { /* a destination factor of
 static float cut(float v) { return v < 0 ? 0 : v > 1 ? 1 : v; }
 static void blends(void) {
     for (uint32_t src = 0; src <= 10u; ++src) for (uint32_t dst = 0; dst <= 10u; ++dst) for (int k = 0; k < 40; ++k) {
-        const uint32_t fa = k % 4 == 0 ? 0 : k % 4 == 1 ? 0xffffff : (rnd() & 255u) * 0x010101u, fb = k % 3 == 0 ? 0 : k % 3 == 1 ? 0xffffff : (rnd() & 255u) * 0x010101u;
+        const uint32_t fa = k % 4 == 0 ? 0 : k % 4 == 1 ? 0xffffff : (rnd() & 255u) * 0x010101u, fb = k % 3 == 0 ? 0 : k % 3 == 1 ? 0xffffff : k % 9 == 2 ? rnd() & 0xffffffu : (rnd() & 255u) * 0x010101u;
         const float held = (float)(rnd() & 15u) / 15.0f;
         KzPixel p; memset(&p, 0, sizeof p);
         kz_blend(src | dst << 4, fa, fb, held, &p);
         assert(p.held == (src == 4u || src == 5u || src == 8u || src == 9u || dst == 4u || dst == 5u || dst == 8u || dst == 9u));
-        if (p.missing) { assert(p.missing & KZ_MISS_BLEND_MIX); continue; }
+        if (p.missing) { assert(p.held && (p.missing & KZ_MISS_FIX_COLOR)); continue; }
+        if (p.split) p.uniform[3][1] = p.part[0]; /* red */
         const float s = (float)(rnd() & 255u) / 255, a = (float)(rnd() & 255u) / 255, d = (float)(rnd() & 255u) / 255;
         const float A = (float)(fa & 255u) / 255, B = (float)(fb & 255u) / 255;
         const float gs[11] = { d, 1 - d, a, 1 - a, held, 1 - held, 2 * a, cut(1 - 2 * a), cut(2 * held), cut(1 - 2 * held), A }, gd[11] = { s, 1 - s, a, 1 - a, held, 1 - held, src == 1u ? cut(2 * a) : 2 * a, cut(1 - 2 * a), src == 1u ? cut(2 * held) : 2 * held, cut(1 - 2 * held), B };
@@ -72,7 +73,7 @@ static void blends(void) {
         const float ge = !src && (dst == 6u || dst == 8u) ? cut(d * cut(s + cut(gd[dst] - 1)) + d * cut(gd[dst])) : cut(s * gs[src] + d * gd[dst]);
         float c = s, oa = a;
         if (p.fix) { oa = a * p.uniform[3][0] + p.uniform[3][1]; c = cut(s * (p.uniform[2][0] + p.uniform[2][3] * a) + cut(oa - 1) * p.uniform[3][2]); oa = cut(oa); }
-        const float there = p.twice ? cut(d + d * cut(a * p.over[0] + p.over[1] - 1)) : d; /* the pass before it */
+        const float there = p.twice ? cut(d + d * cut(a * p.over[0] + p.over[1] - 1)) : p.apart ? cut(d * want(p.apart, s, a, d)) : d; /* the pass before it */
         const float mine = p.op == KZ_OP_NONE ? c : cut(c * want(p.src, c, oa, there) + there * want(p.dst, c, oa, there));
         if (fabsf(ge - mine) > 1e-4f) { printf("blend %u %u fa=%06x fb=%06x ge=%f mine=%f\n", src, dst, fa, fb, ge, mine); assert(0); }
     }
