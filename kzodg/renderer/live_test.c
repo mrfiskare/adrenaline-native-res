@@ -57,7 +57,7 @@ static int live(const char *tag, uint32_t picture) {
     int rc;
     kz_live_bytes(&bytes[0], &bytes[1], &bytes[2]);
     uint8_t *const cached = memalign(64, bytes[2]);
-    if (!cached) return -20;
+    if (!cached) { probe_log("LIVE tag=%s no room for cached=%u\n", tag, (unsigned)bytes[2]); return -20; }
     if ((rc = probe_alloc_block("live-surfaces", bytes[0], PROBE_MEM_MAIN_RW, &surfaces, NULL)) != 0) return rc;
     if ((rc = probe_alloc_block("live-slots", bytes[1], PROBE_MEM_MAIN_RW, &slots, NULL)) != 0) return rc;
     probe_log("LIVE tag=%s surfaces=%u slots=%u cached=%u\n", tag, (unsigned)bytes[0], (unsigned)bytes[1], (unsigned)bytes[2]);
