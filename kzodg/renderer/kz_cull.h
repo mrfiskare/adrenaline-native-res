@@ -197,7 +197,14 @@ static inline int kz_mesh_read(KzMeshes *all, KzMesh *m, const KzGroup *g, const
     KZ_PHASE(KZ_AT_CULL, g->base < KZ_OWN_BASE ? 3 : 6);
     m->usable = 0; m->round = KZ_NO_PLACE;
     if (!good) return 0;
-    if (all->used + most > KZ_MESH_WORDS) { ++all->round; all->used = 0; }
+    /* All its vertices at once, in bursts, where they lie close together: to the end of the parts'
+     * memory, for as long as this takes. */
+    uint32_t lowest = ~0u, highest = 0;
+    for (uint32_t k = 0; k < count; ++k) { const uint32_t id = index[k]; if (id < lowest) lowest = id; if (id > highest) highest = id; }
+    const uint32_t skipped = lowest * step, span = (highest - lowest) * step + g->size;
+    const uint32_t near = span <= 65536u && span <= 2u * count * step && skipped + span <= room && most + span / 4u + 8u <= KZ_MESH_WORDS ? span / 4u + 8u : 0u;
+    if (all->used + most + near > KZ_MESH_WORDS) { ++all->round; all->used = 0; }
+    if (near) base = kz_near_copy((uint8_t *)(((uintptr_t)(all->words + KZ_MESH_WORDS - near) + 7u) & ~(uintptr_t)7u), near * 4u - 8u, base + skipped, span) - skipped;
     uint32_t at_word = all->used;
     for (uint32_t k = 0; good && k < count; k += KZ_PART * 3u) {
         KzPart *const part = (KzPart *)(void *)(all->words + at_word);

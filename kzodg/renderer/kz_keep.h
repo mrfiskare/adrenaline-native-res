@@ -31,13 +31,14 @@ typedef struct {
     uint32_t copied, full, lost, sources; /* since the frame began: bytes, runs without room, reads of nothing, runs drawn from a copy's source */
     uint32_t plain_free;            /* up to where a run after `plain_end` needs no other question */
     uint32_t plain_end, unlooked;   /* where the last run that stays in its place ended, and how much went by since one was looked at */
+    uint32_t near, near_end, near_source; /* places the last copy that supplied a run is the newest for, and where `near` came from */
     uint8_t index[16384 + 8] __attribute__((aligned(8)));
 } KzKeep;
 
 static inline void kz_keep_frame(KzKeep *k, uint8_t *room, uint32_t bytes) {
     k->moves = 0; k->low = ~0u; k->high = 0;
     k->room = room; k->bytes = bytes; k->used = 0;
-    k->from = k->end = k->to = k->plain_end = 0;
+    k->from = k->end = k->to = k->plain_end = k->near_end = 0;
     k->copied = k->full = k->lost = k->sources = 0;
     k->checks = k->looks = 0; ++k->frames;
 }
@@ -132,15 +133,18 @@ static inline void kz_keep_transfer(KzKeep *k, const uint32_t *r, uint32_t word,
     const int whole = rows == 1u || (from_pitch == row && to_pitch == row);
     const uint32_t size = whole ? row * rows : to_pitch * (rows - 1u) + row, end = to + size;
     KzMoved n = { to, end, 0, 0 };
-    k->end = k->plain_end = 0; /* what was copied for a draw may be something else now */
+    k->end = k->plain_end = k->near_end = 0; /* what was copied for a draw may be something else now */
     if (whole) {
         uint32_t len = size;
         const KzMoved *m;
         const uint8_t *p = from >= ram_base ? kz_keep_view(k, ram, ram_base, ram_bytes, from, &len, &m) : NULL;
         if (p && len == size && !m && (from >= end || from + size <= to)) { n.source = from; n.steady = (uint8_t)kz_keep_same(k, from, p, size, 8u); }
     }
-    uint32_t kept = 0;
-    for (uint32_t i = 0; i < k->moves; ++i) if (k->moved[i].start < to || k->moved[i].end > end) k->moved[kept++] = k->moved[i];
+    uint32_t kept = k->moves;
+    if (to < k->high && end > k->low) { /* else it covers none of them: most follow one another */
+        kept = 0;
+        for (uint32_t i = 0; i < k->moves; ++i) if (k->moved[i].start < to || k->moved[i].end > end) { if (kept != i) k->moved[kept] = k->moved[i]; ++kept; }
+    }
     if (kept == KZ_MOVES) { memmove(k->moved, k->moved + 1, (KZ_MOVES - 1u) * sizeof k->moved[0]); --kept; ++k->lost; }
     k->moved[kept] = n; k->moves = kept + 1u;
     if (to < k->low) k->low = to;
@@ -199,9 +203,20 @@ static inline uint32_t kz_keep_run(KzKeep *k, uint32_t a, uint32_t bytes, int wo
     }
     if (k->waited) { kz_keep_again(k, ram, ram_base); k->plain_end = 0; }
     if (k->end && place >= k->from && place + bytes <= k->end) return KZ_OWN_BASE + k->to + (place - k->from);
+    /* Models a game has copied into video memory: thousands of strips out of a few copies, in a list of hundreds. */
+    if (place >= k->near && place + bytes <= k->near_end) { ++k->sources; return k->near_source + (place - k->near); }
     const uint8_t *p = kz_keep_view(k, ram, ram_base, ram_bytes, place, &len, &m);
     if (p && len == bytes) {
-        if (m && m->steady) { ++k->sources; return m->source + (place - m->start); }
+        if (m && m->steady) {
+            uint32_t from = m->start, end = m->end;
+            for (const KzMoved *n = k->moved + k->moves; --n > m; ) { /* `m` is the newest at `place`, and newer ones lie around it */
+                if (n->end <= place) { if (n->end > from) from = n->end; }
+                else if (n->start < end) end = n->start;
+            }
+            ++k->sources;
+            k->near = from; k->near_end = end; k->near_source = m->source + (from - m->start);
+            return m->source + (place - m->start);
+        }
         if (!m && place >= ram_base && !worked_out && !(place < k->data_end && place + bytes > k->data_start)) {
             /* Models come as thousands of short strips, one behind the other in memory, some with a few words between. What a game
              * changes it changes as a whole: of such a row one strip in KZ_UNLOOKED bytes is looked

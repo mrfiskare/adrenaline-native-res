@@ -8,7 +8,7 @@
 
 #include "kz_keep.h"
 
-enum { KZ_CALLS = 32, KZ_LOOK = 64 /* words read at once */ };
+enum { KZ_CALLS = 32, KZ_LOOK = 64 /* words read at once */, KZ_LINE = 64, KZ_LINES_NEAR = 64 /* bytes, and how many such: see kz_line() */ };
 typedef enum { KZ_STALLED = 0, KZ_FINISHED, KZ_PAUSED, KZ_BAD_ADDRESS, KZ_NO_ROOM, KZ_TOO_LONG } KzWalk;
 
 typedef struct {
@@ -118,6 +118,28 @@ static inline int kz_list_there(KzFlat *f, uint32_t at, const uint8_t *ram, uint
     uint32_t bytes = 4;
     return kz_list_at(f, at, &bytes, ram, ram_base, ram_bytes) != NULL;
 }
+/* The memory lists are in isn't cached. Some games (Daxter) call a few words thousands of times a
+ * frame and come back: what was read around the call is still there then, and of what lies
+ * behind a jump only a little is taken. For one walk: the game writes on between two. */
+typedef struct { uintptr_t is[KZ_LINES_NEAR]; uint32_t words[KZ_LINES_NEAR][KZ_LINE / 4] __attribute__((aligned(8))); } KzLines;
+/* `*count` words at `from`, or fewer; `ahead`: it goes on from the words before. */
+static inline const uint32_t *kz_line(KzLines *l, const uint8_t *from, uint32_t *count, int ahead) {
+    const uintptr_t first = (uintptr_t)from / KZ_LINE, last = ((uintptr_t)from + *count * 4u - 1u) / KZ_LINE;
+    const uint32_t slot = (uint32_t)first % KZ_LINES_NEAR;
+    uint32_t n = 0;
+    do {
+        const uintptr_t line = first + n;
+        if (l->is[slot + n] != line) {
+            if (n && !ahead) break;
+            kz_fetch((uint8_t *)l->words[slot + n], (const uint8_t *)(line * KZ_LINE), KZ_LINE);
+            l->is[slot + n] = line;
+        }
+        ++n;
+    } while (first + n <= last && slot + n < KZ_LINES_NEAR);
+    const uint32_t at = (uint32_t)((uintptr_t)from % KZ_LINE) / 4u, there = n * (KZ_LINE / 4u) - at;
+    if (*count > there) *count = there;
+    return l->words[slot] + at;
+}
 static inline void kz_flat_format(KzFlat *f, uint32_t vt) {
     if (vt != f->vtype || !f->size) { f->it = 0; f->size = kzodg_cpu_vtype_size(vt, &f->it); f->vtype = vt; }
 }
@@ -174,6 +196,9 @@ static inline KzWalk kz_walk(KzList *l, KzFlat *f, const uint8_t *ram, uint32_t 
     static KzGe nobody;
     KzGe *const ge = f->ge ? f->ge : &nobody;
     uint32_t near[KZ_LOOK + 2] __attribute__((aligned(8)));
+    KzLines lines;
+    uint32_t ahead = ~0u;
+    memset(lines.is, 0, sizeof lines.is);
     uint32_t *out = f->out, n = f->words;
     const uint32_t said = f->ge == NULL; /* every word, where no state was given before the list */
     if (l->paused) return KZ_PAUSED;
@@ -196,7 +221,12 @@ static inline KzWalk kz_walk(KzList *l, KzFlat *f, const uint8_t *ram, uint32_t 
         count = bytes / 4u;
         if (n + 5u * count > f->room) KZ_WALK_END(KZ_NO_ROOM); /* an address may need a BASE before it */
         KZ_PHASE(KZ_AT_CAPTURE, 3);
-        const uint32_t *w = (const uint32_t *)(const void *)kz_near_copy((uint8_t *)near, sizeof near, from, count * 4u);
+        const uint8_t *const line = (const uint8_t *)((uintptr_t)from & ~(uintptr_t)(KZ_LINE - 1));
+        const uint32_t *w;
+        if ((uintptr_t)line >= (uintptr_t)ram && (uintptr_t)from - (uintptr_t)ram < ram_bytes && ram_bytes - (uint32_t)((uintptr_t)line - (uintptr_t)ram) >= KZ_LOOK * 4u + KZ_LINE)
+            w = kz_line(&lines, from, &count, l->pc == ahead);
+        else w = (const uint32_t *)(const void *)kz_near_copy((uint8_t *)near, sizeof near, from, count * 4u);
+        ahead = l->pc + count * 4u;
         KZ_PHASE(KZ_AT_CAPTURE, 2);
         for (uint32_t k = 0; k < f->calleds; ++k) if (f->called[k].address == l->pc) {
             w = memcpy(near, f->called[k].words, 12);
@@ -240,6 +270,7 @@ static inline KzWalk kz_walk(KzList *l, KzFlat *f, const uint8_t *ram, uint32_t 
                 kz_keep_transfer(f->keep, ge->regs, word, ram, ram_base, ram_bytes);
                 KZ_PHASE(KZ_AT_CAPTURE, 2);
                 count = i + 1u; next = pc + 4u; /* what comes next may be what was copied */
+                memset(lines.is, 0, sizeof lines.is);
                 break;
             }
             uint32_t to = 0;

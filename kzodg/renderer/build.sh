@@ -24,8 +24,17 @@ if [ "${LIVE_TEST:-0}" = 1 ]; then MAIN="$DIR/live_test.c $DIR/kz_live.c"; NAME=
 # linker makes, and some linkers put an address into it that nothing corrects when the Vita
 # loads the program elsewhere.
 arm-vita-eabi-gcc -std=c11 -O3 -fno-optimize-sibling-calls -fno-tree-vectorize -mcpu=cortex-a9 -marm -mfpu=neon -Wall -Wextra -Werror -DKZ_TEX_NEON -c "$DIR/texconv.c" -o "$OUT/texconv.o"
-arm-vita-eabi-gcc -std=gnu11 -O2 -ftree-vectorize -mcpu=cortex-a9 -mfpu=neon -Wall -Wextra -Werror $DEFS ${M1_DEFS:-} -I"$DIR" -I"$OUT" -I"$PROBE" -I"$GXM/include" -DKZ_HANG_HUNT \
-    $MAIN "$DIR/kz_render.c" "$DIR/kz_texfast.c" "$OUT/texconv.o" "$PROBE/probe_common.c" "$OUT/hunt.c" -Wl,-q -Wl,--defsym,__sce_headroom=0x2000 -o "$OUT/$NAME.elf" \
+FLAGS="-std=gnu11 -O2 -ftree-vectorize -mcpu=cortex-a9 -mfpu=neon -Wall -Wextra -Werror $DEFS ${M1_DEFS:-} -DKZ_HANG_HUNT"
+OBJECTS= ; JOBS=
+for f in $MAIN "$DIR/kz_render.c" "$DIR/kz_texfast.c" "$PROBE/probe_common.c" "$OUT/hunt.c"; do # side by side: one of them takes most of a minute
+    o="$OUT/$NAME.$(basename "$f" .c).o"; OBJECTS="$OBJECTS $o"
+    # shellcheck disable=SC2086
+    arm-vita-eabi-gcc $FLAGS -I"$DIR" -I"$OUT" -I"$PROBE" -I"$GXM/include" -c "$f" -o "$o" &
+    JOBS="$JOBS $!"
+done
+for j in $JOBS; do wait "$j"; done
+# shellcheck disable=SC2086
+arm-vita-eabi-gcc $OBJECTS "$OUT/texconv.o" -Wl,-q -Wl,--defsym,__sce_headroom=0x2000 -o "$OUT/$NAME.elf" \
     -lSceGxm_stub -lSceDisplay_stub -lSceCtrl_stub -lSceLibKernel_stub -lSceSysmem_stub -lSceKernelThreadMgr_stub -lSceIofilemgr_stub \
     -lScePower_stub -lSceProcessmgr_stub -lm
 if arm-vita-eabi-nm "$OUT/$NAME.elf" | grep -E '_from_arm$|_veneer$'; then echo "jumps through the linker's own code, see above" >&2; exit 1; fi
