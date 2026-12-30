@@ -82,3 +82,43 @@ something the renderer lacks.
 - God of War's picture is identical byte for byte (e8239cc7). The race's is new
   (4e86ae37): 5,140 pixels far from the PSP-sized picture, 5,533 before.
 - Slowest picture in the sixteenth mode: 29.1 and 44.5 (43.3 and 73.2 before).
+
+### Fourth and fifth build, 30 December, early morning: the triangle check
+
+The PSP leaves out a triangle with a corner outside its 4096 x 4096 screen. The
+CPU checks that since 15b77fb. Same clocks, one run each, both finished cleanly.
+Fourth: 15b77fb. Fifth: 5adc41a, SHA-256
+`136565a317de3275a8d0e30464cde4bddec5725f311dea9fd387c716d390cffc`.
+
+| ms, fifth build (fourth) | God of War | Race | Carbon, garage | Pursuit Force, curves |
+|---|---|---|---|---|
+| Two cores, per picture | 39.7 (72.9) | 34.3 (61.1) | 34.7 (51.8) | 227.7 (321.3) |
+| Triangle check | 16.2 (44.9) | 13.2 (36.8) | 6.6 (16.9) | 93.4 (187.2) |
+| Group alone | 17.3 (21.7) | 13.0 (16.1) | 23.0 (28.7) | 133.9 (135.9) |
+| Issue alone, textures trusted | 18.2 (20.4) | 26.4 (26.1) | 18.0 (18.2) | 5.3 (5.4) |
+| GPU | 20.9 (20.9) | 22.4 (22.3) | 24.9 (24.8) | 23.7 (23.7) |
+
+- Slower than the third build (21.2 and 30.7): the check runs behind the
+  grouping on the same core. The GPU gains nothing from it.
+- It is for the picture, not for speed: without it triangles appear that the PSP
+  never draws.
+- Reading memory that the GPU also uses is not cached: the fourth build's check
+  read indices and vertices there, about 4 us per triangle. Vita3K shows no such
+  cost.
+- After that, e1a9798: the check looks at 4,989 triangles instead of 11,085 (God
+  of War) and 2,595 instead of 10,395 (race), and can run on a third core while
+  the groups are made. NOT yet measured on the Vita.
+
+**A recording made on a PC can be wrong.** God of War's orange sky on the Vita came
+from the recording: preparing it in Vita3K on an NVIDIA chip with
+`high-accuracy: true` put orange streaks into the captured effect picture. With it
+off the values are the cloud's to the digit, and the sky is right.
+
+### All recorded frames, new preparation (Vita3K in the cloud)
+
+615 frames prepared with the captures of 15b77fb and the PSP's own picture as
+reference; "right" is under 1% of the area off. 281 at 15b77fb, 293 at d4bce3f.
+d4bce3f: later layers get a depth lead in steps the buffer can hold (stripes in
+Juiced 2, SSX On Tour, OutRun 2006, Dissidia 012). e1a9798: two clears in a row no
+longer share one stencil value (Colin McRae Dirt 2, OutRun 2006), alpha tests with
+a mask.
