@@ -32,7 +32,11 @@ uniform float4 uDraw[KZ_DRAW_VECTORS] : BUFFER[0];
 #define uColorFrom uDraw[7].x
 #define uColorBase uDraw[8]
 // Last of all: doubling, FIX A, "replace", an alpha of its own.
-#define uColorTimes uDraw[9]
+#define uColorTimes uDraw[9].xxxw
+// 1: no corner lies behind the eye, and w is divided by here. The PSP doesn't
+// correct colors and fog for perspective, only texture coordinates: this way
+// GXM interpolates them the same, and the coordinates bring 1 / w along.
+#define uFlat uDraw[9].y
 #define uColorPlus uDraw[10]
 // Weights to numbers, and 1 for a format without any.
 #define uWeightScale uDraw[7].y
@@ -237,6 +241,16 @@ void main(
 	vTexcoord = float3(aTexcoord * uTexcoord.xy + uTexcoord.zw, 1.0f);
 #endif
 	float fog = saturate(dot(uFogRow, v));
-	vFog = float2(fog, vPosition.w); // the distance: kz_fragment.cg's LOD
 	vAdd = uFogColor * (1.0f - fog) + separate * fog;
+	// The distance, or 1 over it: kz_fragment.cg's LOD.
+	float over = uFlat > 0.5f ? 1.0f / vPosition.w : 1.0f;
+	vFog = float2(fog, uFlat > 0.5f ? over : vPosition.w);
+	vPosition = float4(vPosition.xyz * over, uFlat > 0.5f ? 1.0f : vPosition.w);
+	vTexcoord *= over;
+#if CLIP
+	vClip0 *= over;
+	vClip1 *= over;
+	vClip2 *= over;
+	vClip3 *= over;
+#endif
 }

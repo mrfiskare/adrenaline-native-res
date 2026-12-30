@@ -97,7 +97,9 @@ static const uint8_t *source(Events *e, uint32_t address, uint32_t bytes, uint32
                 *origin = (t->from & 0x3fffffffu) + (a - to);
                 return guest(e->mem, *origin, left);
             }
+            const uint64_t before = sceKernelGetProcessTimeWide();
             settle(e, e->transfer);
+            e->counts->us_replay += (uint32_t)(sceKernelGetProcessTimeWide() - before);
             break;
         }
     }
@@ -608,6 +610,14 @@ static uint32_t held_depth(const KzMemory *mem, const uint32_t *r) {
     return seen[best];
 }
 
+static int pixel_uniforms(SceGxmContext *ctx, const KzPixel *p, const float (*values)[4]) {
+    void *u = NULL;
+    const int rc = sceGxmReserveFragmentDefaultUniformBuffer(ctx, &u);
+    if (rc) return rc;
+    const int *slot = R.slot[kz_program_index(p)];
+    for (int k = 0; k < KZ_UNIFORMS; ++k) if (slot[k] >= 0) memcpy((float *)u + slot[k], values[k], 16);
+    return 0;
+}
 int kz_render_scene(const KzTarget *to, const KzMemory *mem, const KzOut *out, const KzStats *stats, KzCounts *c) {
     static const SceGxmDepthFunc depth[8] = {
         SCE_GXM_DEPTH_FUNC_NEVER, SCE_GXM_DEPTH_FUNC_ALWAYS, SCE_GXM_DEPTH_FUNC_EQUAL, SCE_GXM_DEPTH_FUNC_NOT_EQUAL,
@@ -695,6 +705,8 @@ int kz_render_scene(const KzTarget *to, const KzMemory *mem, const KzOut *out, c
     uint32_t held_stencil[2] = { ~0u, ~0u }, held_depth = ~0u, held_cull = ~0u;
     float held_uniform[KZ_UNIFORMS][4], held_range[2] = { 0.5f, 0.5f };
     int uniforms_there = 0, was_own = 0;
+    int flat = 0; /* no corner of the group lies behind the eye, or only those of some triangles, which are drawn by themselves */
+    const uint8_t *vectors = NULL; /* what the vertex program has now */
     if (to->fill && (rc = fill(to, to->fill_color, NULL, &used)) != 0) goto end;
 #define KZ_FAIL(code) do { rc = (code); goto end; } while (0)
     Held held = { .can = { 1 }, .passes = 0 };
@@ -731,11 +743,21 @@ int kz_render_scene(const KzTarget *to, const KzMemory *mem, const KzOut *out, c
             held_vp = NULL; held_fp = NULL; uniforms_there = 0;
         }
         const uint32_t transfers = e.transfer, writes = e.write;
-        events_until(&e, g->at);
+        if (to->timed && ((e.write < mem->write_count && mem->writes[e.write].at / 4u <= g->at) || (e.transfer < stats->transfers && out->transfers[e.transfer].at < g->at))) {
+            const uint64_t a = sceKernelGetProcessTimeWide();
+            events_until(&e, g->at);
+            c->us_replay += (uint32_t)(sceKernelGetProcessTimeWide() - a);
+        } else events_until(&e, g->at);
         const uint8_t *base = g->kind != KZ_TRIANGLES ? out->corner + g->base : mem->ram + (g->base - KZ_RAM_BASE);
         if (g->kind == KZ_TRIANGLES && (g->base < KZ_RAM_BASE || g->base - KZ_RAM_BASE >= mem->ram_bytes)) { ++c->skipped; continue; }
 
         const uint64_t began = to->timed ? sceKernelGetProcessTimeWide() : 0;
+        const int some = g->near_end && (g->near || g->near_end < g->count);
+        const int straight = g->vtype >> 23 & 1u ? flat : g->kind != KZ_LINES && g->kind != KZ_SPRITES && (!g->near_end || some);
+        if (straight != flat) {
+            flat = straight;
+            todo |= KZ_VERTEX | ((r[0x1e] & 1u) && (r[0xc8] & 3u) == 2u ? KZ_PIXEL : 0u);
+        }
         const int new_pixel = (todo & KZ_PIXEL) || p.clear_stencil /* its value is in the vertices */ || p.held || p.brighter /* their last pass was special */;
         if (new_pixel) {
             ++c->states;
@@ -757,6 +779,7 @@ int kz_render_scene(const KzTarget *to, const KzMemory *mem, const KzOut *out, c
                 p.uniform[2][3] = p.uniform[3][0] = p.uniform[3][2] = 0.0f; p.uniform[3][1] = 1.0f;
             }
             if (p.own == 3u) { p.uniform[7][3] = turned ? -p.uniform[7][0] : 0.0f; p.uniform[7][0] *= 2.0f; } /* as kz_depth() places it */
+            if (p.lod && p.uniform[4][1] != 0.0f) p.uniform[4][1] = flat ? -1.0f : 1.0f; /* it gets 1 / w */
             c->missing |= p.missing;
             if (shrunk != ~0u && i < shrunk) p.clip = p.left | p.top || (float)(p.right + 1u) < 2.0f * half[0] || (float)(p.bottom + 1u) < 2.0f * half[1];
         }
@@ -768,10 +791,7 @@ int kz_render_scene(const KzTarget *to, const KzMemory *mem, const KzOut *out, c
             if (!fp) goto end;
             if (fp != held_fp) { sceGxmSetFragmentProgram(ctx, fp); held_fp = fp; uniforms_there = 0; ++c->fragment_programs; }
             if (uniforms && !(uniforms_there && !memcmp(held_uniform, p.uniform, sizeof held_uniform))) {
-                void *u = NULL;
-                if ((rc = sceGxmReserveFragmentDefaultUniformBuffer(ctx, &u)) != 0) goto end;
-                const int *slot = R.slot[kz_program_index(&p)];
-                for (int k = 0; k < KZ_UNIFORMS; ++k) if (slot[k] >= 0) memcpy((float *)u + slot[k], p.uniform[k], 16);
+                if ((rc = pixel_uniforms(ctx, &p, (const float (*)[4])p.uniform)) != 0) goto end;
                 memcpy(held_uniform, p.uniform, sizeof held_uniform);
                 uniforms_there = 1;
             }
@@ -836,6 +856,7 @@ int kz_render_scene(const KzTarget *to, const KzMemory *mem, const KzOut *out, c
             const uint64_t a = to->timed ? sceKernelGetProcessTimeWide() : 0;
             v.turned = turned; v.half[0] = half[0]; v.half[1] = half[1]; v.late = (float)i / (float)stats->groups;
             kz_vertex(r, out->pool + g->matrices, &p, &v);
+            v.draw[9][1] = flat ? 1.0f : 0.0f;
             if (own) picture_coordinates(r, &v);
             if (end) { v.draw[2][2] = 0.0f; v.draw[2][3] = end == 1u ? -1.0f : 1.0f; v.depth[0] = v.depth[1] = 0.5f; }
             if (v.depth[0] != held_range[0] || v.depth[1] != held_range[1]) {
@@ -844,7 +865,8 @@ int kz_render_scene(const KzTarget *to, const KzMemory *mem, const KzOut *out, c
             }
             if (used + v.draw_vectors * 16u + v.light_vectors * 16u > to->uniform_bytes) KZ_FAIL(-24);
             memcpy(to->uniforms + used, v.draw, v.draw_vectors * 16u);
-            sceGxmSetVertexUniformBuffer(ctx, 0, to->uniforms + used);
+            vectors = to->uniforms + used;
+            sceGxmSetVertexUniformBuffer(ctx, 0, vectors);
             used += v.draw_vectors * 16u;
             if (v.lights) {
                 memcpy(to->uniforms + used, v.light, v.light_vectors * 16u);
@@ -895,7 +917,31 @@ int kz_render_scene(const KzTarget *to, const KzMemory *mem, const KzOut *out, c
         if (screen) todo |= KZ_VERTEX; /* these uniforms were for this group alone */
         if ((rc = sceGxmSetVertexStream(ctx, 0, base)) != 0) goto end;
         const uint64_t drawn = to->timed ? sceKernelGetProcessTimeWide() : 0;
-        if ((rc = sceGxmDraw(ctx, SCE_GXM_PRIMITIVE_TRIANGLES, SCE_GXM_INDEX_FORMAT_U16, out->index + g->first, g->count)) != 0) goto end;
+        if (flat && some && !(g->vtype >> 23 & 1u)) {
+            /* In their order: those before the near plane's, up to its last one with GXM's perspective, those after. */
+            const uint32_t all = v.draw_vectors * 16u, part[4] = { 0u, g->near, g->near_end, g->count };
+            if (used + all > to->uniform_bytes) KZ_FAIL(-24);
+            float (*d)[4] = (float (*)[4])(void *)(to->uniforms + used);
+            memcpy(d, v.draw, all);
+            d[9][1] = 0.0f;
+            used += all;
+            const int far = p.lod && p.uniform[4][1] != 0.0f; /* the level goes by the distance */
+            for (int k = 0; k < 3; ++k) {
+                if (part[k] == part[k + 1]) continue;
+                if (k) sceGxmSetVertexUniformBuffer(ctx, 0, k == 1 ? (const void *)d : vectors);
+                if (k && far) {
+                    p.uniform[4][1] = k == 1 ? 1.0f : -1.0f;
+                    if ((rc = pixel_uniforms(ctx, &p, (const float (*)[4])p.uniform)) != 0) goto end;
+                }
+                if ((rc = sceGxmDraw(ctx, SCE_GXM_PRIMITIVE_TRIANGLES, SCE_GXM_INDEX_FORMAT_U16, out->index + g->first + part[k], part[k + 1] - part[k])) != 0) goto end;
+                ++c->draws;
+            }
+            if (part[2] == part[3]) {
+                sceGxmSetVertexUniformBuffer(ctx, 0, vectors);
+                if (far) { p.uniform[4][1] = -1.0f; if ((rc = pixel_uniforms(ctx, &p, (const float (*)[4])p.uniform)) != 0) goto end; }
+            }
+            --c->draws; /* counted once more below */
+        } else if ((rc = sceGxmDraw(ctx, SCE_GXM_PRIMITIVE_TRIANGLES, SCE_GXM_INDEX_FORMAT_U16, out->index + g->first, g->count)) != 0) goto end;
         if (to->timed) c->us_draw += (uint32_t)(sceKernelGetProcessTimeWide() - drawn);
         ++c->draws;
     }

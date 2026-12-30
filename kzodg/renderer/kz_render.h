@@ -21,7 +21,7 @@ typedef struct {
 typedef struct {
     uint32_t draws, vertex_programs, fragment_programs, textures, uniform_bytes, states, scissors;
     uint32_t looked_up, converted, converted_bytes, hashed_bytes, copied_bytes, palettes, remembered;
-    uint32_t us_texture, us_vertex, us_pixel, us_draw;         /* only with KzTarget.timed */
+    uint32_t us_texture, us_vertex, us_pixel, us_draw, us_replay; /* replay: copies the PSP's own chip makes in a game */         /* only with KzTarget.timed */
     uint32_t own_pictures;                  /* scenes more, for a picture that is its own texture */
     uint32_t missing, skipped;              /* KZ_MISS_*, groups not drawn */
 } KzCounts;

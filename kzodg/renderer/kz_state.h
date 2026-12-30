@@ -545,7 +545,7 @@ static inline void kz_vertex(const uint32_t *r, const uint32_t *m, const KzPixel
         if (k == 0u) d[8][3] = 1.0f;
     }
     const float twice = p->func == 1u ? p->uniform[1][3] : 1.0f;
-    d[9][0] = d[9][1] = d[9][2] = twice; d[9][3] = 1.0f;
+    d[9][0] = twice; d[9][1] = 0.0f; d[9][3] = 1.0f; /* [1]: the caller's KZ_FLAT */
     if (v->clip) {
         d[18][0] = 1.0f - (float)p->left / hx; d[18][1] = (float)(p->right + 1u) / hx - 1.0f;
         d[18][2] = 1.0f - (float)p->top / hy; d[18][3] = (float)(p->bottom + 1u) / hy - 1.0f;

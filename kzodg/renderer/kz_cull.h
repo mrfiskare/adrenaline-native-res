@@ -412,6 +412,7 @@ static inline void kz_cull_part_of(const KzOut *out, uint32_t from, uint32_t to,
             int fits = 0;
             if (mesh->usable && (fits = kz_box_fits(&mesh->box, side, bones, add, clips)) != 0) {
                 ++c->known;
+                g->near = g->near_end = 0u;
                 if (fits < 0) { c->left_out += g->count / 3u; g->count = 0; }
                 continue;
             }
@@ -426,6 +427,7 @@ static inline void kz_cull_part_of(const KzOut *out, uint32_t from, uint32_t to,
                     plus_a = whole.a[3]; plus_b = whole.b[3];
                 }
                 const uint32_t *next = meshes->words + mesh->parts;
+                uint32_t near = ~0u, near_end = 0u;
                 for (uint32_t first = 0; first + 3u <= g->count; first += KZ_PART * 3u) {
                     const KzPart *const part = (const KzPart *)(const void *)next;
                     const uint32_t end = first + KZ_PART * 3u < g->count ? first + KZ_PART * 3u : g->count - g->count % 3u;
@@ -464,18 +466,22 @@ static inline void kz_cull_part_of(const KzOut *out, uint32_t from, uint32_t to,
                                 ++again;
                             }
                             if (gone) { ++c->left_out; continue; }
+                            if (near == ~0u) near = n;
+                            near_end = n + 3u;
                         }
                         if (n != k) { index[n] = index[k]; index[n + 1u] = index[k + 1u]; index[n + 2u] = index[k + 2u]; }
                         n += 3u;
                     }
                 }
                 g->count = n;
+                g->near = near == ~0u ? 0u : near; g->near_end = near_end;
                 continue;
             }
         }
         KzCullCorner kept[64];
         uint32_t name[64];
         memset(name, 255, sizeof name);
+        uint32_t near = ~0u, near_end = 0u;
         c->looked += g->count / 3u;
         for (uint32_t k = 0; k + 3u <= g->count; k += 3u) {
             KzCullCorner t[3];
@@ -490,9 +496,14 @@ static inline void kz_cull_part_of(const KzOut *out, uint32_t from, uint32_t to,
             }
             if (kz_cull_triangle(t, clips)) { ++c->left_out; continue; }
             if (n != k) memmove(index + n, index + k, 6);
+            if (t[0].near < 0.0f || t[1].near < 0.0f || t[2].near < 0.0f || !(t[0].w > 0.0f && t[1].w > 0.0f && t[2].w > 0.0f)) {
+                if (near == ~0u) near = n;
+                near_end = n + 3u;
+            }
             n += 3u;
         }
         g->count = n;
+        g->near = near == ~0u ? 0u : near; g->near_end = near_end;
     }
     c->near += (uint32_t)again;
 }

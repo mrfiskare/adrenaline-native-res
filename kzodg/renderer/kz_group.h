@@ -48,6 +48,7 @@ typedef struct {
     uint32_t at;            /* its first PRIM, in words of the list */
     uint32_t asks;          /* KZ_ASKS_*: what its state may read of the picture itself */
     uint32_t mesh;          /* KZ_TRIANGLES: a hash of which vertices and indices its draws take */
+    uint32_t near, near_end; /* which of its indices may have a corner behind the near plane: all, until kz_cull() looked */
 } KzGroup;
 
 typedef struct {
@@ -416,6 +417,7 @@ static inline void kz_group(const uint32_t *list, uint32_t words, const uint8_t 
             if (stats->groups >= out->group_cap || pool + KZ_POOL_STATE + 52u + 96u > out->pool_cap) { stats->overflow = 1; break; }
             if (out->done) __atomic_store_n(out->done, stats->groups, __ATOMIC_RELEASE);
             KzGroup *n = &out->groups[stats->groups++];
+            n->near = 0u; n->near_end = ~0u;
             const int first = g == NULL;
             const uint32_t bones = !curve && (vt >> 9) & 3u ? ((vt >> 14) & 7u) + 1u : 0u;
             n->first = indices; n->count = 0; n->at = i; n->mesh = 0;
