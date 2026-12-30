@@ -7,7 +7,7 @@
 #include <psp2/kernel/processmgr.h>
 #include <stdlib.h>
 
-enum { FRAGMENTS = 256, VERTICES = 128, TEXTURES = 1024, PALETTES = 1024, LEVELS = 8, OWN_SCENES = 6 /* main.c's target allows 8 in a frame */, MEMO = 512, MEMO_WORDS = 2 + 7 + 3 * LEVELS,
+enum { FRAGMENTS = 256, VERTICES = 128, TEXTURES = 1024, PALETTES = 1024, LEVELS = 8, HELD_PASSES = 8, OWN_SCENES = 6 /* main.c's target allows 8 in a frame */, MEMO = 512, MEMO_WORDS = 2 + 7 + 3 * LEVELS,
     STAGE = 1536 * 1024 /* the largest texture there is, 512x512 in 32 bits, with its levels */ };
 
 typedef struct { uint32_t key; SceGxmFragmentProgram *fp; uint8_t uniforms; } Fragment;
@@ -474,6 +474,32 @@ static int fill(const KzTarget *to, uint32_t color, const uint32_t *pixels, uint
     return sceGxmDraw(to->ctx, SCE_GXM_PRIMITIVE_TRIANGLES, SCE_GXM_INDEX_FORMAT_U16, index, 6);
 }
 
+/* Which values the PSP's stored alpha can have by now, as steps of its format. */
+typedef struct { uint8_t can[256]; uint8_t pass[HELD_PASSES + 1]; uint32_t passes; } Held;
+
+/* The values a group that asks for them meets: one pass each. It stores later, in a pass without color. */
+static int held_values(Held *h, const KzPixel *p) {
+    int more = 0;
+    h->passes = 0;
+    for (uint32_t v = 0; v <= p->s_full; ++v) {
+        if (!h->can[v] || (p->stencil && !kz_compare(p->s_func, p->s_ref & p->s_mask, v & p->s_mask))) continue;
+        if (h->passes < HELD_PASSES) h->pass[h->passes++] = (uint8_t)v;
+        else more = 1;
+    }
+    return more;
+}
+static void held_after(Held *h, const KzPixel *p, uint32_t cleared) {
+    if (p->clear_stencil) { h->can[cleared & p->s_full] = 1; return; }
+    if (!p->stencil || !p->s_write || !(p->s_fail | p->s_zfail | p->s_pass)) return;
+    uint8_t now[256];
+    memcpy(now, h->can, sizeof now);
+    for (uint32_t v = 0; v <= p->s_full; ++v) {
+        if (!now[v]) continue;
+        if (kz_compare(p->s_func, p->s_ref & p->s_mask, v & p->s_mask)) { h->can[kz_stencil_after(p, p->s_pass, v)] = 1; h->can[kz_stencil_after(p, p->s_zfail, v)] = 1; }
+        else h->can[kz_stencil_after(p, p->s_fail, v)] = 1;
+    }
+}
+
 /* Does this draw have to see what others have drawn since the last scene began?
  * `dirty`: the colors they wrote, 1 red, 2 green, 4 blue; `made`: scenes begun. */
 static int new_scene(const uint32_t *r, uint32_t own, uint32_t *dirty, uint32_t made) {
@@ -643,8 +669,13 @@ int kz_render_scene(const KzTarget *to, const KzMemory *mem, const KzOut *out, c
     int uniforms_there = 0, was_own = 0;
     if (to->fill && (rc = fill(to, to->fill_color, NULL, &used)) != 0) goto end;
 #define KZ_FAIL(code) do { rc = (code); goto end; } while (0)
-    for (uint32_t i = 0; i < stats->groups; ++i) {
+    Held held = { .can = { 1 }, .passes = 0 };
+    uint32_t pass = 0; /* of a group that is drawn more than once */
+    for (uint32_t i = 0; i < stats->groups; pass ? (void)0 : (void)++i) {
         const KzGroup *g = &out->groups[i];
+        const uint32_t again = pass;
+        pass = 0;
+        if (again) todo |= KZ_PIXEL;
         todo |= g->changed; /* what no draw has taken up yet, also from groups left out */
 #ifdef KZ_STOP /* looking for the group that spoils a picture */
         if (i >= KZ_STOP) break;
@@ -654,7 +685,7 @@ int kz_render_scene(const KzTarget *to, const KzMemory *mem, const KzOut *out, c
         const uint32_t *r = out->pool + g->state;
         if (shrunk != ~0u && i >= shrunk && i < shrunk_end) { half[0] = 240.0f; half[1] = 136.0f; todo = ~0u; held_scissor[0] = ~0u; continue; }
         const uint32_t own = cuts ? kz_own_picture(r, NULL) : 0u;
-        if (cuts && new_scene(r, own, &dirty, made)) {
+        if (cuts && !again && new_scene(r, own, &dirty, made)) {
             ++made;
             if ((rc = sceGxmEndScene(ctx, NULL, NULL)) != 0) return rc;
 #ifdef FOR_VITA3K_BUILD /* it reads textures from memory while the GPU still draws them */
@@ -677,10 +708,21 @@ int kz_render_scene(const KzTarget *to, const KzMemory *mem, const KzOut *out, c
         if (g->kind == KZ_TRIANGLES && (g->base < KZ_RAM_BASE || g->base - KZ_RAM_BASE >= mem->ram_bytes)) { ++c->skipped; continue; }
 
         const uint64_t began = to->timed ? sceKernelGetProcessTimeWide() : 0;
-        const int new_pixel = (todo & KZ_PIXEL) || p.clear_stencil; /* its value is in the vertices */
+        const int new_pixel = (todo & KZ_PIXEL) || p.clear_stencil /* its value is in the vertices */ || p.held /* its last pass was special */;
         if (new_pixel) {
             ++c->states;
             kz_pixel(r, g->kind, &p);
+            if (p.held) {
+                if (!again && held_values(&held, &p)) p.missing |= KZ_MISS_DST_ALPHA;
+                const int stores = p.stencil && p.s_write && (p.s_fail | p.s_zfail | p.s_pass);
+                if (again < held.passes) {
+                    kz_pixel_held(r, g->kind, p.s_full ? (float)held.pass[again] / (float)p.s_full : 0.0f, &p);
+                    p.stencil = p.s_full != 0u; p.s_func = 2u; p.s_ref = held.pass[again]; p.s_mask = p.s_full; p.s_write = 0;
+                    if (stores) p.depth_write = 0;
+                } else p.write_r = p.write_g = p.write_b = 0;
+                if (again + 1u < held.passes + (uint32_t)stores) pass = again + 1u;
+                todo |= KZ_PIXEL;
+            }
             c->missing |= p.missing;
             if (shrunk != ~0u && i < shrunk) p.clip = p.left | p.top || (float)(p.right + 1u) < 2.0f * half[0] || (float)(p.bottom + 1u) < 2.0f * half[1];
         }
@@ -719,9 +761,10 @@ int kz_render_scene(const KzTarget *to, const KzMemory *mem, const KzOut *out, c
                 ++c->scissors;
             }
             uint32_t ref = p.s_ref, st[2] = { 1u, 0u }; /* always, nothing written */
-            if (p.clear_stencil) { st[0] = 1u | 0xffu << 8 | 0xffu << 16; st[1] = 2u | 2u << 4 | 2u << 8; ref = vertex_alpha(base + (uint32_t)out->index[g->first] * g->step, g->vtype, r[0x58]); }
+            if (p.clear_stencil) { st[0] = 1u | 0xffu << 8 | 0xffu << 16; st[1] = 2u | 2u << 4 | 2u << 8; ref = vertex_alpha(base + (uint32_t)out->index[g->first] * g->step, g->vtype, r[0x58]) >> (p.s_full == 1u ? 7u : p.s_full == 15u ? 4u : 0u); }
             else if (p.stencil) { st[0] = p.s_func | (uint32_t)p.s_mask << 8 | (uint32_t)p.s_write << 16; st[1] = p.s_fail | (uint32_t)p.s_zfail << 4 | (uint32_t)p.s_pass << 8; }
             else ref = 0;
+            if (!pass) held_after(&held, &p, ref);
             st[1] |= ref << 16;
             if (st[0] != held_stencil[0] || st[1] != held_stencil[1]) {
                 sceGxmSetFrontStencilFunc(ctx, stencil[st[0] & 7u], ops[st[1] & 7u], ops[st[1] >> 4 & 7u], ops[st[1] >> 8 & 7u], (uint8_t)(st[0] >> 8), (uint8_t)(st[0] >> 16));

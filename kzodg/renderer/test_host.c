@@ -59,15 +59,17 @@ static float cut(float v) { return v < 0 ? 0 : v > 1 ? 1 : v; }
 static void blends(void) {
     for (uint32_t src = 0; src <= 10u; ++src) for (uint32_t dst = 0; dst <= 10u; ++dst) for (int k = 0; k < 40; ++k) {
         const uint32_t fa = k % 4 == 0 ? 0 : k % 4 == 1 ? 0xffffff : (rnd() & 255u) * 0x010101u, fb = k % 3 == 0 ? 0 : k % 3 == 1 ? 0xffffff : (rnd() & 255u) * 0x010101u;
+        const float held = (float)(rnd() & 15u) / 15.0f;
         KzPixel p; memset(&p, 0, sizeof p);
-        kz_blend(src | dst << 4, fa, fb, &p);
-        if (p.missing) { assert(p.missing & (KZ_MISS_DST_ALPHA | KZ_MISS_BLEND_MIX)); continue; }
+        kz_blend(src | dst << 4, fa, fb, held, &p);
+        assert(p.held == (src == 4u || src == 5u || src == 8u || src == 9u || dst == 4u || dst == 5u || dst == 8u || dst == 9u));
+        if (p.missing) { assert(p.missing & KZ_MISS_BLEND_MIX); continue; }
         const float s = (float)(rnd() & 255u) / 255, a = (float)(rnd() & 255u) / 255, d = (float)(rnd() & 255u) / 255;
         const float A = (float)(fa & 255u) / 255, B = (float)(fb & 255u) / 255;
-        const float gs[11] = { d, 1 - d, a, 1 - a, 0, 0, cut(2 * a), cut(1 - 2 * a), 0, 0, A }, gd[11] = { s, 1 - s, a, 1 - a, 0, 0, cut(2 * a), cut(1 - 2 * a), 0, 0, B };
+        const float gs[11] = { d, 1 - d, a, 1 - a, held, 1 - held, 2 * a, cut(1 - 2 * a), cut(2 * held), cut(1 - 2 * held), A }, gd[11] = { s, 1 - s, a, 1 - a, held, 1 - held, src ? cut(2 * a) : 2 * a, cut(1 - 2 * a), cut(2 * held), cut(1 - 2 * held), B };
         const float ge = cut(s * gs[src] + d * gd[dst]);
         float c = s, oa = a;
-        if (p.fix) { c = s * cut(p.uniform[2][0] + p.uniform[2][3] * a); oa = cut(a * p.uniform[3][0] + p.uniform[3][1]); }
+        if (p.fix) { oa = a * p.uniform[3][0] + p.uniform[3][1]; c = cut(s * (p.uniform[2][0] + p.uniform[2][3] * a) + cut(oa - 1) * p.uniform[3][2]); oa = cut(oa); }
         const float mine = p.op == KZ_OP_NONE ? c : cut(c * want(p.src, c, oa, d) + d * want(p.dst, c, oa, d));
         if (fabsf(ge - mine) > 1e-4f) { printf("blend %u %u fa=%06x fb=%06x ge=%f mine=%f\n", src, dst, fa, fb, ge, mine); assert(0); }
     }
@@ -237,6 +239,28 @@ static void recording(const char *path) {
     free(mem);
 }
 
+/* The stencil of 5551 and 4444 pictures, counted in steps, against the GE's own way with 8 bits. */
+static void steps(void) {
+    for (int k = 0; k < 200000; ++k) {
+        const uint32_t psm = 1u + (rnd() & 1u), n = psm == 1u ? 1u : 15u, spread = psm == 1u ? 255u : 17u;
+        KzPixel p; memset(&p, 0, sizeof p);
+        p.s_func = rnd() & 7u; p.s_ref = (uint8_t)rnd(); p.s_mask = rnd() & 1u ? 255u : psm == 1u ? (uint8_t)rnd() : 255u; p.s_write = rnd() & 1u ? 255u : 0u;
+        p.s_fail = rnd() % 6u; p.s_pass = rnd() % 6u;
+        const KzPixel was = p;
+        if (psm == 2u && (p.s_fail == 2u || p.s_pass == 2u)) { if (p.s_func != 1u) p.s_ref = (uint8_t)(rnd() & 15u) * 17u; }
+        const uint32_t ref = p.s_ref;
+        kz_stencil_coarse(psm, &p);
+        for (uint32_t v = 0; v <= n; ++v) {
+            const int ge = kz_compare(was.s_func, ref & was.s_mask, v * spread & was.s_mask), mine = kz_compare(p.s_func, p.s_ref & p.s_mask, v & p.s_mask);
+            assert(ge == mine);
+            const uint32_t op = ge ? was.s_pass : was.s_fail;
+            uint32_t to = op == 1u ? 0u : op == 2u ? ref >> (psm == 1u ? 7u : 4u) : op == 3u ? n - v : op == 4u ? (v < n ? v + 1u : n) : op == 5u ? (v ? v - 1u : 0u) : v;
+            if (!was.s_write) to = v;
+            assert(kz_stencil_after(&p, mine ? p.s_pass : p.s_fail, v) == to);
+        }
+    }
+}
+
 /* Curves against the formulas written out, and seams between patches. */
 static void curves(void) {
     static KzBasis b[KZ_CURVE_SIDE + 1];
@@ -267,7 +291,7 @@ static void curves(void) {
 }
 
 int main(int n, char **a) {
-    textures(); fast(); sprites(); blends(); places(); parts(); curves();
+    textures(); fast(); sprites(); blends(); places(); parts(); steps(); curves();
     for (int i = 1; i < n; ++i) recording(a[i]);
     puts("kzodg renderer host tests pass");
     return 0;

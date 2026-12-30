@@ -31,6 +31,7 @@ typedef struct {
     uint8_t cull;                        /* 0 none, 1 or 2: which side goes */
     uint8_t stencil, s_func, s_ref, s_mask, s_write, s_fail, s_zfail, s_pass; /* ops as the GE counts them */
     uint8_t clear, clear_stencil;        /* clear_stencil: the vertex's alpha becomes the stencil */
+    uint8_t s_full, held;                /* the bits the picture's format has for it; held: a factor asks for its value */
     uint8_t textured, nothing;           /* nothing: draws nothing at all */
     uint8_t own;                         /* the texture is the picture so far: 1 as it is, 2 through a palette */
     uint8_t clip;                        /* a scissor that is off GXM's tiles: the vertex program cuts */
@@ -59,15 +60,26 @@ static inline uint32_t kz_program_index(const KzPixel *p) { /* below KZ_PROGRAMS
 }
 
 /* The part of one side's factor that GXM lacks. */
-static inline uint8_t kz_factor(uint32_t f, int destination, uint32_t *missing) {
+static inline uint8_t kz_factor(uint32_t f, int destination) {
     static const uint8_t source[10] = { KZ_F_DST_COLOR, KZ_F_INV_DST_COLOR, KZ_F_SRC_ALPHA, KZ_F_INV_SRC_ALPHA, KZ_F_DST_ALPHA, KZ_F_INV_DST_ALPHA,
         KZ_F_SRC_ALPHA, KZ_F_INV_SRC_ALPHA, KZ_F_DST_ALPHA, KZ_F_INV_DST_ALPHA };
-    if (f == 4u || f == 5u || f == 8u || f == 9u) *missing |= KZ_MISS_DST_ALPHA;
     if (destination && f < 2u) return f ? KZ_F_INV_SRC_COLOR : KZ_F_SRC_COLOR;
     return f < 10u ? source[f] : KZ_F_ONE;
 }
 
-static inline void kz_blend(uint32_t mode, uint32_t fix_a, uint32_t fix_b, KzPixel *p) {
+/* A factor out of the alpha that is stored: GXM can't take it from the stencil, so
+ * the group is drawn once for each value, 0..1, and there it is a constant. */
+static inline int kz_held_factor(uint32_t *f, uint32_t *fix, float held) {
+    if (*f != 4u && *f != 5u && *f != 8u && *f != 9u) return 0;
+    if (held < 0.0f) return 1;
+    float a = *f >= 8u ? 2.0f * held : held;
+    if (*f & 1u) a = 1.0f - a;
+    *fix = (uint32_t)((a < 0.0f ? 0.0f : a > 1.0f ? 1.0f : a) * 255.0f + 0.5f) * 0x10101u;
+    *f = 10u;
+    return 1;
+}
+
+static inline void kz_blend(uint32_t mode, uint32_t fix_a, uint32_t fix_b, float held, KzPixel *p) {
     static const uint8_t ops[8] = { KZ_OP_ADD, KZ_OP_SUBTRACT, KZ_OP_REVERSE, KZ_OP_MIN, KZ_OP_MAX, KZ_OP_ADD, KZ_OP_ADD, KZ_OP_ADD };
     uint32_t src = mode & 15u, dst = mode >> 4 & 15u;
     const uint32_t op = mode >> 8 & 7u;
@@ -77,6 +89,8 @@ static inline void kz_blend(uint32_t mode, uint32_t fix_a, uint32_t fix_b, KzPix
     if (op == 3u || op == 4u) { p->src = p->dst = KZ_F_ONE; return; }
     if (src > 10u) src = 10u;
     if (dst > 10u) dst = 10u;
+
+    p->held = (uint8_t)(kz_held_factor(&src, &fix_a, held) | kz_held_factor(&dst, &fix_b, held));
 
     /* What the alpha that goes out has to be for the destination's factor. */
     int own_alpha = 0, dst_hw = -1;
@@ -90,8 +104,8 @@ static inline void kz_blend(uint32_t mode, uint32_t fix_a, uint32_t fix_b, KzPix
             dst_hw = KZ_F_SRC_ALPHA;
         }
     } else {
-        dst_hw = kz_factor(dst, 1, &p->missing);
-        if (dst == 6u || dst == 7u) { own_alpha = 1; alpha[0] = 2.0f; alpha[1] = 0.0f; }
+        dst_hw = kz_factor(dst, 1);
+        if (dst == 6u || dst == 7u) { own_alpha = 1; alpha[0] = 2.0f; alpha[1] = 0.0f; alpha[2] = dst == 6u && !src ? 1.0f : 0.0f; }
     }
     /* The source's: by GXM if its alpha stays, else in the program. */
     int multiply = 0;
@@ -105,7 +119,7 @@ static inline void kz_blend(uint32_t mode, uint32_t fix_a, uint32_t fix_b, KzPix
         color[0] = color[1] = color[2] = src & 1u ? 1.0f : 0.0f;
         color[3] = src & 1u ? -times : times;
         multiply = 1;
-    } else src_hw = kz_factor(src, 0, &p->missing);
+    } else src_hw = kz_factor(src, 0);
     if (multiply && dst < 2u) p->missing |= KZ_MISS_BLEND_MIX; /* the destination wants the source's own color */
     if (!own_alpha) { alpha[0] = 1.0f; alpha[1] = 0.0f; }
     p->fix = (uint8_t)(multiply || own_alpha);
@@ -146,13 +160,66 @@ static inline uint32_t kz_texture_missing(const uint32_t *r) {
     return ((r[0xc6] & 4u) && (r[0xc2] >> 16 & 7u) && (r[0xc8] & 3u) == 3u ? KZ_MISS_LOD : 0u) | (own && !kz_own_picture(r, NULL) ? KZ_MISS_OWN_PICTURE : 0u);
 }
 
-static inline void kz_pixel(const uint32_t *r, uint32_t kind, KzPixel *p) {
+static inline int kz_compare(uint32_t func, uint32_t a, uint32_t b) {
+    switch (func & 7u) {
+    case 0: return 0;
+    case 1: return 1;
+    case 2: return a == b;
+    case 3: return a != b;
+    case 4: return a < b;
+    case 5: return a <= b;
+    case 6: return a > b;
+    default: return a >= b;
+    }
+}
+/* What becomes of a stored value, by an op as the GE counts them. */
+static inline uint32_t kz_stencil_after(const KzPixel *p, uint32_t op, uint32_t v) {
+    uint32_t to = v;
+    if (op == 1u) to = 0;
+    if (op == 2u) to = p->s_ref;
+    if (op == 3u) to = ~v;
+    if (op == 4u && v < p->s_full) to = v + 1u;
+    if (op == 5u && v) to = v - 1u;
+    return ((to & p->s_write) | (v & ~(uint32_t)p->s_write)) & p->s_full;
+}
+
+/* A 5551 or 4444 picture keeps 1 or 4 bits of it. They are counted as such here, 0..1
+ * or 0..15, so that a step up or down is one; the GE compares them spread to 8 bits. */
+static inline void kz_stencil_coarse(uint32_t psm, KzPixel *p) {
+    const uint32_t ref = p->s_ref, mask = p->s_mask;
+    if (psm == 1u) {
+        const int none = kz_compare(p->s_func, ref & mask, 0u), one = kz_compare(p->s_func, ref & mask, mask);
+        uint8_t *const op[3] = { &p->s_fail, &p->s_zfail, &p->s_pass };
+        for (int i = 0; i < 3; ++i) {
+            if (*op[i] == 4u) *op[i] = 2u;
+            else if (*op[i] == 5u || (*op[i] == 2u && ref < 128u)) *op[i] = 1u;
+        }
+        p->s_func = none ? (one ? 1u : 3u) : one ? 2u : 0u;
+        p->s_ref = p->s_mask = p->s_full = 1u;
+        p->s_write = p->s_write >> 7;
+        return;
+    }
+    const int stores = p->s_fail == 2u || p->s_zfail == 2u || p->s_pass == 2u;
+    p->s_ref = (uint8_t)(stores ? ref >> 4 : ref / 17u);
+    if (!stores && ref % 17u && mask == 255u) {
+        static const uint8_t between[8] = { 0, 1, 0, 1, 4, 4, 7, 7 };
+        p->s_func = between[p->s_func];
+    }
+    p->s_mask = (mask >> 4 | mask) & 15u;
+    p->s_write >>= 4;
+    p->s_full = 15u;
+}
+
+/* held: the stored alpha where it draws, 0..1, or -1: not known, p->held says if it matters. */
+static inline void kz_pixel_held(const uint32_t *r, uint32_t kind, float held, KzPixel *p) {
     memset(p, 0, sizeof *p);
     const uint32_t vt = r[0x12], through = vt >> 23 & 1u;
     p->left = (uint16_t)(r[0xd4] & 1023u); p->top = (uint16_t)(r[0xd4] >> 10 & 1023u);
     p->right = (uint16_t)(r[0xd5] & 1023u); p->bottom = (uint16_t)(r[0xd5] >> 10 & 1023u);
     if (p->right < p->left || p->bottom < p->top) p->nothing = 1;
     /* GXM cuts at tiles of 32 of its pixels: 16 PSP pixels. The screen's own end is no cut. */
+    p->s_full = 255u;
+    if ((r[0xd2] & 3u) != 3u) p->s_full = (r[0xd2] & 3u) == 2u ? 15u : (r[0xd2] & 1u);
     p->clip = (p->left | p->top) & 15u || (p->right < 479u && (p->right + 1u) & 15u) || (p->bottom < 271u && (p->bottom + 1u) & 15u);
     if ((kind == KZ_SPRITES || kind == KZ_LINES) && !through && (vt >> 9 & 3u)) p->missing |= KZ_MISS_SPRITE_3D;
     p->uniform[1][3] = 1.0f;
@@ -227,7 +294,7 @@ static inline void kz_pixel(const uint32_t *r, uint32_t kind, KzPixel *p) {
         p->test = f > 1u && !(f == 7u && ref == 0.0f) && !(f == 5u && ref == 255.0f);
         p->uniform[0][0] = lo; p->uniform[0][1] = hi; p->uniform[0][2] = in;
     }
-    if (r[0x21] & 1u) kz_blend(r[0xdf], r[0xe0], r[0xe1], p);
+    if (r[0x21] & 1u) kz_blend(r[0xdf], r[0xe0], r[0xe1], held, p);
     if (p->own == 2u) {
         if ((p->func != 1u && p->func != 4u) || p->fog || p->key) { p->own = 0; p->missing |= KZ_MISS_OWN_PICTURE; }
         else p->lod = 0;
@@ -243,11 +310,12 @@ static inline void kz_pixel(const uint32_t *r, uint32_t kind, KzPixel *p) {
         p->s_func = r[0xdc] & 7u; p->s_ref = r[0xdc] >> 8 & 255u; p->s_mask = r[0xdc] >> 16 & 255u;
         p->s_fail = r[0xdd] & 7u; p->s_zfail = r[0xdd] >> 8 & 7u; p->s_pass = r[0xdd] >> 16 & 7u;
         p->s_write = (uint8_t)~(r[0xe9] & 255u);
+        if ((r[0xd2] & 3u) != 3u) kz_stencil_coarse(r[0xd2] & 3u, p);
         p->stencil = p->s_func != 1u || (p->s_write && (p->s_fail | p->s_zfail | p->s_pass));
-        /* A step up or down is one of 8 bits here; 5551 and 4444 count coarser. */
-        if (p->stencil && (r[0xd2] & 3u) != 3u && (p->s_fail > 3u || p->s_zfail > 3u || p->s_pass > 3u)) p->missing |= KZ_MISS_STENCIL_STEP;
     }
 }
+
+static inline void kz_pixel(const uint32_t *r, uint32_t kind, KzPixel *p) { kz_pixel_held(r, kind, -1.0f, p); }
 
 /* Rows of `a` times `b`; both as rows, `n` rows of a. The last row of a 3 row b is 0 0 0 1. */
 static inline void kz_rows(float (*to)[4], const float (*a)[4], unsigned n, const float (*b)[4]) {

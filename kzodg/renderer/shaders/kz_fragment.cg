@@ -102,8 +102,11 @@ half4 main(
 	if ((a - (half)test.x) * ((half)test.y - a) * (half)test.z < 0.0h) discard;
 #endif
 #if FIX
-	c.rgb = saturate(c.rgb) * saturate((half3)fixColor.rgb + (half)fixColor.w * c.a);
-	c.a = saturate(c.a * (half)fixAlpha.x + (half)fixAlpha.y);
+	// The GE's doubled factors go up to 2. What the destination's has above 1 is
+	// added here where the source is multiplied by the destination too (fixAlpha.z).
+	half over = c.a * (half)fixAlpha.x + (half)fixAlpha.y;
+	c.rgb = saturate(saturate(c.rgb) * ((half3)fixColor.rgb + (half)fixColor.w * c.a) + saturate(over - 1.0h) * (half)fixAlpha.z);
+	c.a = saturate(over);
 #endif
 	return c;
 }
