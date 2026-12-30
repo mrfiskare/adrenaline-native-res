@@ -12,7 +12,12 @@
 #include <stdio.h>
 #include <stdlib.h>
 
-enum { SLOTS = 3, GROUPS = 8192, INDICES = 384 * 1024, POOL = 512 * 1024, CORNERS = 1536 * 1024, UNIFORMS = 1536 * 1024, TRANSFERS = 2048,
+#ifdef FOR_VITA3K_BUILD /* the largest of the recorded frames fit */
+enum { POOL = 2048 * 1024, INDICES = 512 * 1024, CORNERS = 2048 * 1024 };
+#else
+enum { POOL = 512 * 1024, INDICES = 384 * 1024, CORNERS = 1536 * 1024 };
+#endif
+enum { SLOTS = 3, GROUPS = 8192, UNIFORMS = 1536 * 1024, TRANSFERS = 2048,
        TEXELS = 12 * 1024 * 1024, NOTE_V = 8, NOTE_F = 9, PATIENCE = 5000000, REPS = 32 };
 
 typedef struct { uint32_t magic, memory, rows, words, writes, blobs, address, display; } Header;
@@ -25,13 +30,13 @@ typedef struct {
 
 static struct {
     Header h;
-    ProbeBlock ram, texels, color[2], depth;
+    ProbeBlock ram, texels, color[3], depth;   /* the third color: kz_render.h's `other` */
     uint8_t *vram, *vram_start, *blobs;
     KzWrite *writes;
     uint32_t *reference, *picture;
     Slot slot[SLOTS];
     SceGxmRenderTarget *rt;
-    SceGxmColorSurface surface[2];
+    SceGxmColorSurface surface[3];
     SceGxmDepthStencilSurface ds;
     volatile uint32_t *nv, *nf;
     uint32_t pictures;            /* issued so far: the value their notifications get */
@@ -61,7 +66,7 @@ static int issue(Slot *s, unsigned color, int check, int timed, KzCounts *c) {
     const KzMemory m = { S.ram.ptr, S.h.memory, S.vram, S.writes, S.h.writes, S.blobs, S.h.blobs };
     ++S.pictures;
     const SceGxmNotification v = { .address = S.nv, .value = S.pictures }, f = { .address = S.nf, .value = S.pictures };
-    const KzTarget t = { g_gpu.ctx, S.rt, &S.surface[color], &S.ds, s->uniforms.ptr, UNIFORMS, check, timed, S.fill, 0, &v, &f };
+    const KzTarget t = { g_gpu.ctx, S.rt, &S.surface[color], &S.surface[2], S.color[color].ptr, S.color[2].ptr, &S.ds, s->uniforms.ptr, UNIFORMS, check, timed, S.fill, 0, &v, &f };
     return kz_render_scene(&t, &m, &s->out, &s->stats, c);
 }
 
@@ -108,7 +113,7 @@ static int open_all(void) {
     }
     if ((rc = probe_alloc_block("kz-texels", TEXELS, PROBE_MEM_MAIN_RW, &S.texels, NULL)) != 0) return rc;
     if ((rc = probe_alloc_block("kz-depth", KZ_PITCH * KZ_H * 4u, PROBE_MEM_MAIN_RW, &S.depth, NULL)) != 0) return rc;
-    for (unsigned i = 0; i < 2u; ++i) {
+    for (unsigned i = 0; i < 3u; ++i) {
         if ((rc = probe_alloc_block("kz-color", KZ_PITCH * KZ_H * 4u, PROBE_MEM_MAIN_RW, &S.color[i], NULL)) != 0) return rc;
         if ((rc = sceGxmColorSurfaceInit(&S.surface[i], SCE_GXM_COLOR_FORMAT_U8U8U8U8_ABGR, SCE_GXM_COLOR_SURFACE_LINEAR, SCE_GXM_COLOR_SURFACE_SCALE_NONE,
             SCE_GXM_OUTPUT_REGISTER_SIZE_32BIT, KZ_W, KZ_H, KZ_PITCH, S.color[i].ptr)) != 0) return rc;
@@ -117,7 +122,7 @@ static int open_all(void) {
     sceGxmDepthStencilSurfaceSetBackgroundDepth(&S.ds, 0.0f); /* the PSP's depth 0 */
     SceGxmRenderTargetParams rt;
     memset(&rt, 0, sizeof rt);
-    rt.width = KZ_W; rt.height = KZ_H; rt.scenesPerFrame = 1; rt.driverMemBlock = -1; rt.multisampleMode = SCE_GXM_MULTISAMPLE_NONE;
+    rt.width = KZ_W; rt.height = KZ_H; rt.scenesPerFrame = 8; rt.driverMemBlock = -1; rt.multisampleMode = SCE_GXM_MULTISAMPLE_NONE;
     if ((rc = sceGxmCreateRenderTarget(&rt, &S.rt)) != 0) return rc;
     S.nv = sceGxmGetNotificationRegion() + NOTE_V; S.nf = sceGxmGetNotificationRegion() + NOTE_F;
     *S.nv = *S.nf = 0;
@@ -128,7 +133,7 @@ static void close_all(void) {
     probe_gpu_reset_context(); /* nothing the context still has bound may go before it is new */
     kz_render_close();
     if (S.rt) sceGxmDestroyRenderTarget(S.rt);
-    ProbeBlock *const blocks[] = { &S.ram, &S.texels, &S.color[0], &S.color[1], &S.depth };
+    ProbeBlock *const blocks[] = { &S.ram, &S.texels, &S.color[0], &S.color[1], &S.color[2], &S.depth };
     for (unsigned i = 0; i < sizeof blocks / sizeof blocks[0]; ++i) if (blocks[i]->ptr) probe_free_block(blocks[i]);
     for (unsigned i = 0; i < SLOTS; ++i) {
         Slot *s = &S.slot[i];

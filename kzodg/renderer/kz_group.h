@@ -326,7 +326,8 @@ static inline void kz_group(const uint32_t *list, uint32_t words, const uint8_t 
             flat = k < cnt;
         }
         const uint32_t kind = type == 6u ? KZ_SPRITES : type < 3u ? KZ_LINES : mixed || flat ? KZ_OWN : KZ_TRIANGLES;
-        const uint32_t step = small_step && kind == KZ_TRIANGLES ? kz_gcd(size, 16u) : size, times = size / step;
+        const uint32_t small = small_step && kind == KZ_TRIANGLES ? kz_gcd(size, 16u) : size;
+        const uint32_t step = most * (size / small) > 65535u ? size : small, times = size / step; /* a long strip needs whole steps */
         const uint32_t tris = type == 3u ? cnt / 3u : type == 4u || type == 5u ? (cnt > 2u ? cnt - 2u : 0u) : type == 6u ? cnt / 2u * 2u
             : type == 0u ? cnt * 2u : type == 1u ? cnt / 2u * 2u : (cnt - 1u) * 2u;
         const uint32_t made = kind == KZ_TRIANGLES ? 0u : kind != KZ_OWN ? tris * 2u : flat ? tris * 3u : most + 1u; /* vertices */
@@ -359,7 +360,7 @@ static inline void kz_group(const uint32_t *list, uint32_t words, const uint8_t 
             } else {
                 const uint32_t gap = vaddr - g->base;
                 start = gap / step;
-                why_vertex = kind != last_kind || size != g->size || vaddr < g->base || gap % step != 0u
+                why_vertex = kind != last_kind || size != g->size || step != g->step || vaddr < g->base || gap % step != 0u
                     || start > 65535u || most * times > 65535u - start;
             }
         }

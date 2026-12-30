@@ -81,7 +81,8 @@ static void places(void) { /* model to screen, against the GE's steps one by one
         for (int i = 0; i < 52; ++i) { f[i] = (float)(int)(rnd() % 2001u) / 1000.0f - 1.0f; m[i] = bits_of(f[i]); f[i] = kz_f24(m[i]); }
         r[0x12] = 3u << 7; r[0x42] = bits_of(240); r[0x43] = bits_of(-136); r[0x44] = bits_of(-32767); r[0x45] = bits_of(2048); r[0x46] = bits_of(2048); r[0x47] = bits_of(32767);
         r[0x4c] = 1808 * 16; r[0x4d] = 1912 * 16; r[0x1f] = 1; r[0xcd] = bits_of(5); r[0xce] = bits_of(0.125f);
-        KzPixel p; KzVertex v;
+        KzPixel p; KzVertex v = { 0 };
+        v.turned = round & 1;
         kz_pixel(r, KZ_TRIANGLES, &p); kz_vertex(r, m, &p, &v);
         const float at[4] = { 0.5f, -2.0f, 3.0f, 1.0f };
         float w[4] = { 0, 0, 0, 1 }, e[4] = { 0, 0, 0, 1 }, c[4], g[4];
@@ -91,7 +92,7 @@ static void places(void) { /* model to screen, against the GE's steps one by one
         for (int i = 0; i < 4; ++i) g[i] = v.draw[i][0] * at[0] + v.draw[i][1] * at[1] + v.draw[i][2] * at[2] + v.draw[i][3];
         if (fabsf(c[3]) < 0.05f) continue;
         const float x = 240 * c[0] / c[3] + 2048 - 1808, y = -136 * c[1] / c[3] + 2048 - 1912, z = -32767 * c[2] / c[3] + 32767;
-        const float gx = 240 + 240 * g[0] / g[3], gy = 136 - 136 * g[1] / g[3], gz = (v.depth[0] + v.depth[1] * g[2] / g[3]) * 65535;
+        const float gx = 240 + 240 * g[0] / g[3], gy = 136 - 136 * g[1] / g[3], gz = (v.depth[0] + v.depth[1] * g[2] / g[3] - (round & 1 ? 0.5f : 0.0f)) * 131070;
         const float near = 0.02f + 0.0002f * (fabsf(x) + fabsf(y));
         if (fabsf(x - gx) > near || fabsf(y - gy) > near || fabsf(z - gz) > 1.0f + 0.001f * fabsf(z)) { printf("%f %f %f, %f %f %f\n", x, y, z, gx, gy, gz); assert(0); }
         const float fog = (e[2] + 5) * 0.125f, gf = v.draw[4][0] * at[0] + v.draw[4][1] * at[1] + v.draw[4][2] * at[2] + v.draw[4][3];
@@ -216,7 +217,7 @@ static void recording(const char *path) {
     printf("  transfers=%u bytes=%llu\n", s.transfers, (unsigned long long)moved);
     uint32_t count[KZ_MISS_COUNT] = { 0 }, fragment[KZ_PROGRAMS] = { 0 }, vertex[1024] = { 0 }, nothing = 0;
     for (uint32_t i = 0; i < s.groups; ++i) {
-        KzPixel p; KzVertex v;
+        KzPixel p; KzVertex v = { 0 };
         const uint32_t *r = pool + groups[i].state;
         kz_pixel(r, groups[i].kind, &p); kz_vertex(r, pool + groups[i].matrices, &p, &v);
         if (p.nothing) { ++nothing; continue; }

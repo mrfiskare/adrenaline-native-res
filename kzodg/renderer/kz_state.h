@@ -16,7 +16,7 @@ enum { /* blend factors; the GXM side has a table */
     KZ_F_DST_COLOR, KZ_F_INV_DST_COLOR, KZ_F_DST_ALPHA, KZ_F_INV_DST_ALPHA,
 };
 enum { KZ_OP_NONE, KZ_OP_ADD, KZ_OP_SUBTRACT, KZ_OP_REVERSE, KZ_OP_MIN, KZ_OP_MAX };
-enum { KZ_UNIFORMS = 7, KZ_PROGRAMS = 252 };
+enum { KZ_UNIFORMS = 8, KZ_PROGRAMS = 268 };
 enum {
     KZ_MISS_SHADE_MAP = 1, KZ_MISS_DST_ALPHA = 2, KZ_MISS_FIX_COLOR = 4, KZ_MISS_BLEND_OP = 8, KZ_MISS_SCISSOR = 16,
     KZ_MISS_MASK = 32, KZ_MISS_LOGIC = 64, KZ_MISS_COLOR_TEST = 128, KZ_MISS_FLAT = 256, KZ_MISS_MORPH = 512,
@@ -32,15 +32,19 @@ typedef struct {
     uint8_t stencil, s_func, s_ref, s_mask, s_write, s_fail, s_zfail, s_pass; /* ops as the GE counts them */
     uint8_t clear, clear_stencil;        /* clear_stencil: the vertex's alpha becomes the stencil */
     uint8_t textured, nothing;           /* nothing: draws nothing at all */
+    uint8_t own;                         /* the texture is the picture so far: 1 as it is, 2 through a palette */
     uint8_t clip;                        /* a scissor that is off GXM's tiles: the vertex program cuts */
     uint16_t left, top, right, bottom;   /* PSP pixels, the last ones included */
-    float uniform[KZ_UNIFORMS][4];       /* test, env, fixColor, fixAlpha, lod, key, keyWide */
+    float uniform[KZ_UNIFORMS][4];       /* test, env, fixColor, fixAlpha, lod, key, keyWide, look */
     uint32_t missing;
 } KzPixel;
 
 typedef struct {
     uint8_t lights, bones, narrow, texgen, clip; /* the vertex program */
     uint8_t draw_vectors, light_vectors;
+    float half[2];                       /* set before kz_vertex(): half the picture in PSP pixels, 0 for the screen's 480x272 */
+    uint8_t turned;                      /* set before kz_vertex(): the frame's near plane is the depth 65535 */
+    float late;                          /* set before kz_vertex(): how far into the frame, 0..1 */
     float depth[2];                      /* GXM's viewport: depth = depth[0] + depth[1] * z / w */
     float draw[19][4], light[37][4];
 } KzVertex;
@@ -48,7 +52,8 @@ typedef struct {
 static inline float kz_f24(uint32_t val) { uint32_t u = val << 8; float f; memcpy(&f, &u, 4); return f; }
 static inline void kz_rgb(float *to, uint32_t c) { for (int i = 0; i < 3; ++i) to[i] = (float)(c >> (8 * i) & 255u) * (1.0f / 255.0f); }
 
-static inline uint32_t kz_program_index(const KzPixel *p) { /* below KZ_PROGRAMS: 88, 80 with their own mip level, 44 and 40 with a color test */
+static inline uint32_t kz_program_index(const KzPixel *p) { /* below KZ_PROGRAMS: 88, 80 with their own mip level, 44 and 40 with a color test, 16 through a palette */
+    if (p->own == 2u) return 252u + ((p->func == 4u ? 8u : 0u) | (uint32_t)p->tcc << 2 | (uint32_t)p->test << 1 | p->fix);
     if (p->key) return (p->lod ? 208u : 168u) + (((p->func ? p->func * 2u - 1u + p->tcc : 0u) << 2) | (uint32_t)p->fog << 1 | p->fix);
     return (p->lod ? 80u : 0u) + (((p->func ? p->func * 2u - 1u + p->tcc : 0u) << 3) | (uint32_t)p->fog << 2 | (uint32_t)p->test << 1 | p->fix);
 }
@@ -108,12 +113,34 @@ static inline void kz_blend(uint32_t mode, uint32_t fix_a, uint32_t fix_b, KzPix
     if (p->op == KZ_OP_ADD && src_hw == KZ_F_ONE && dst_hw == KZ_F_ZERO && !p->fix) p->op = KZ_OP_NONE;
 }
 
+/* Is the texture the picture that is being drawn? 1: as it is, 2: a palette
+ * takes a channel of it for the place of a color; `look` picks that channel. */
+static inline uint32_t kz_own_picture(const uint32_t *r, float *look) {
+    if (!(r[0x1e] & 1u) || (r[0xd3] & 1u) || (r[0xa8] & 0x0f0000u) != 0x040000u) return 0;
+    const uint32_t psm = r[0xd2] & 3u, format = r[0xc3] & 15u, stride = r[0x9d] & 0x7fcu;
+    const uint32_t off = ((r[0xa0] & 0xfffff0u) - (r[0x9c] & 0x1ffff0u)) & 0x1fffffu;
+    if ((r[0xc2] & 1u) || (r[0xa8] & 0x7ffu) != stride || off >= stride * 272u * (psm == 3u ? 4u : 2u) || (r[0xc0] & 3u)) return 0;
+    if (format == psm) return 1;
+    if (format != (psm == 3u ? 7u : 6u)) return 0;
+    static const uint8_t from[4][4] = { { 0, 5, 11, 16 }, { 0, 5, 10, 15 }, { 0, 4, 8, 12 }, { 0, 8, 16, 24 } };
+    const uint32_t shift = r[0xc5] >> 2 & 31u, mask = r[0xc5] >> 8 & 255u;
+    for (uint32_t k = 0; k < 3u; ++k) {
+        const uint32_t end = from[psm][k + 1u], bits = end - from[psm][k];
+        if (shift < from[psm][k] || shift >= end) continue;
+        if (((mask + 1u) & mask) || mask + 1u < 1u << (end - shift) || (shift + 8u > end && mask >> (end - shift) && psm != 3u)) return 0;
+        const float over = (float)(1u << (8u - bits + shift - from[psm][k])) * 256.0f;
+        if (look) { look[0] = look[1] = look[2] = 0.0f; look[k] = 255.0f / over; look[3] = 0.5f / over; }
+        return 2;
+    }
+    return 0;
+}
+
 /* The texture's own part of `missing`. */
 static inline uint32_t kz_texture_missing(const uint32_t *r) {
     const uint32_t wide = (r[0xd2] & 3u) == 3u ? 4u : 2u, texture = (r[0xa0] & 0xfffff0u) | (r[0xa8] & 0xff0000u) << 8, from = r[0x9c] & 0x1ffff0u, at = texture & 0x1fffffu;
     /* A texture out of the picture that is being drawn: how the recordings came, it is not there. */
     const uint32_t own = (texture & 0x3f800000u) == 0x04000000u && at >= from && at < from + (r[0x9d] & 0x7fcu) * wide * 272u;
-    return ((r[0xc6] & 4u) && (r[0xc2] >> 16 & 7u) && (r[0xc8] & 3u) == 3u ? KZ_MISS_LOD : 0u) | (own ? KZ_MISS_OWN_PICTURE : 0u);
+    return ((r[0xc6] & 4u) && (r[0xc2] >> 16 & 7u) && (r[0xc8] & 3u) == 3u ? KZ_MISS_LOD : 0u) | (own && !kz_own_picture(r, NULL) ? KZ_MISS_OWN_PICTURE : 0u);
 }
 
 static inline void kz_pixel(const uint32_t *r, uint32_t kind, KzPixel *p) {
@@ -166,6 +193,7 @@ static inline void kz_pixel(const uint32_t *r, uint32_t kind, KzPixel *p) {
         const float offset = (float)(int8_t)(r[0xc8] >> 16) / 16.0f;
         if ((r[0xc8] & 3u) == 1u && offset > 0.0f) { p->lod = 1; p->uniform[4][0] = offset; }
         if ((r[0xc8] & 3u) == 2u) { p->lod = 1; p->uniform[4][0] = 1.0f + (float)((int32_t)(r[0xd0] >> 11 & 0xfffu) - 127 * 16) / 16.0f + offset; p->uniform[4][1] = 1.0f; }
+        p->own = (uint8_t)kz_own_picture(r, p->uniform[7]);
         /* Shade mapping goes by the light's direction, the same for the whole draw. */
         if ((r[0xc0] & 3u) == 2u && !through)
             for (uint32_t i = 0; i < 16u; i += 8u) if (r[0x5f + (r[0xc1] >> i & 3u)] >> 8 & 3u) p->missing |= KZ_MISS_SHADE_MAP;
@@ -197,6 +225,10 @@ static inline void kz_pixel(const uint32_t *r, uint32_t kind, KzPixel *p) {
         p->uniform[0][0] = lo; p->uniform[0][1] = hi; p->uniform[0][2] = in;
     }
     if (r[0x21] & 1u) kz_blend(r[0xdf], r[0xe0], r[0xe1], p);
+    if (p->own == 2u) {
+        if ((p->func != 1u && p->func != 4u) || p->fog || p->key) { p->own = 0; p->missing |= KZ_MISS_OWN_PICTURE; }
+        else p->lod = 0;
+    }
 
     const uint32_t deep = r[0x23] & 1u;
     p->depth_func = deep ? r[0xde] & 7u : 1u;
@@ -225,27 +257,56 @@ static inline void kz_rows3(float (*to)[4], const uint32_t *m) {
 
 /* What of the depth range is seen. GXM cuts at z / w = -1 and 1. The PSP cuts at its
  * near plane, drops pixels outside MINZ..MAXZ, and with clipping on it keeps what lies
- * beyond an end of 0..65535, at that end's depth (kz_vertex.cg does it by the vertex);
- * with it off, a triangle that reaches beyond is left out, which is only cut here.
- * scale, center: depth 0..1 = center + scale * z / w. */
-static inline void kz_depth(const uint32_t *r, float scale, float center, KzVertex *v) {
+ * beyond an end of 0..65535, at that end's depth; with it off, a triangle that reaches
+ * beyond is left out, which is only cut here. A depth can't be held at the end without
+ * tilting the triangle, so half the buffer is room beyond the far end: the PSP's 0..1 is
+ * its 0.5..1 where the near plane is at 1 (`turned`, by the frame's first matrix), else
+ * its 0..0.5, and what cleans the depth to the far end (kz_depth_end) goes all the way.
+ * The near plane has to be an end of the buffer: Vita3K cuts there, not at z = -w.
+ * `flat`, without perspective, whole layers may lie beyond, equal for the PSP: those are
+ * held at the end after all, by the vertex.
+ * scale, center: depth 0..1 = center + scale * z / w; range: the same for the clip space
+ * made here, in the PSP's depths. */
+#define KZ_FAR_OFF 1e10f /* a z / w that nothing reaches */
+static inline void kz_depth(const uint32_t *r, float scale, float center, int flat, KzVertex *v, float *range) {
     const uint32_t min = r[0xd6] & 0xffffu, max = r[0xd7] & 0xffffu, keeps = r[0x1c] & 1u;
     const float near = center - scale; /* the depth of z = -w */
     float lo = (float)min / 65535.0f, hi = (float)max / 65535.0f;
-    if (keeps && !min) lo = -0.5f;
-    if (keeps && max == 65535u) hi = 1.5f;
+    if (keeps && !min) lo = -0.99f;
+    if (keeps && max == 65535u) hi = 1.99f;
     if (keeps && scale > 0.0f && near > lo) lo = near;
     if (keeps && scale < 0.0f && near < hi) hi = near;
     if (hi - lo < 1.0f / 65535.0f) { const float half = 0.5f / 65535.0f; lo -= half; hi += half; }
     /* The near plane is GXM's -1; the end that is kept lies on the other side. */
     const int turned = scale < 0.0f;
-    v->depth[0] = (lo + hi) * 0.5f;
-    v->depth[1] = (hi - lo) * (turned ? -0.5f : 0.5f);
-    if (keeps && (turned ? !min : max == 65535u)) {
-        /* A hair inside, so that rounding never puts it behind a cleared depth. */
-        v->draw[12][3] = ((turned ? 2e-7f : 1.0f - 2e-7f) - v->depth[0]) / v->depth[1];
-        v->draw[11][3] = 0.0f;
+    range[0] = (lo + hi) * 0.5f;
+    range[1] = (hi - lo) * (turned ? -0.5f : 0.5f);
+    v->depth[0] = 0.5f * range[0] + (v->turned ? 0.5f : 0.0f); v->depth[1] = 0.5f * range[1];
+    if (keeps && (turned ? !min : max == 65535u)) v->draw[12][3] = flat ? ((turned ? 0.0f : 1.0f) - range[0]) / range[1] : 1.0f - 1e-6f;
+}
+
+/* Does a through mode group lie at an end of the range, where it cleans the depth or
+ * asks for what was cleaned? 1: 0, 2: 65535. */
+static inline uint32_t kz_depth_end(const uint32_t *r, const KzPixel *p, uint32_t vtype, const uint8_t *vertices, uint32_t step, const uint16_t *index, uint32_t n) {
+    if (!(vtype >> 23 & 1u) || (vtype >> 7 & 3u) != 2u || (p->depth_func == 1u && !p->depth_write)) return 0;
+    KzFormat f;
+    kz_format(vtype, &f);
+    uint16_t first = 0, z;
+    for (uint32_t i = 0; i < n; ++i) {
+        memcpy(&z, vertices + (uint32_t)index[i] * step + f.position + 4u, 2);
+        if (!i) first = z;
+        if (z != first || (z && z != 65535u)) return 0;
     }
+    /* What stays in the buffer may only be at the far end: at the near one nothing could be equal to it. */
+    if (p->depth_write && (p->depth_func != 1u || (kz_f24(r[0x44]) < 0.0f) != (first == 0u))) return 0;
+    if (p->depth_func == 1u || p->depth_func == 2u) return first ? 2u : 1u;
+    return first ? (p->depth_func >= 6u ? 2u : 0u) : p->depth_func == 4u || p->depth_func == 5u ? 1u : 0u;
+}
+
+/* "Equal" asks for the surface that is there already, drawn through another matrix
+ * perhaps: here for one that isn't behind it. */
+static inline uint32_t kz_depth_func(const uint32_t *r, const KzPixel *p, uint32_t vtype) {
+    return p->depth_func != 2u || (vtype >> 23 & 1u) ? p->depth_func : kz_f24(r[0x44]) < 0.0f ? 7u : 5u;
 }
 
 /* The view direction in world space, at length 1. */
@@ -260,6 +321,7 @@ static inline void kz_vertex(const uint32_t *r, const uint32_t *m, const KzPixel
     static const float weigh[4] = { 0.0f, 1.0f / 128.0f, 1.0f / 32768.0f, 1.0f };
     const uint32_t vt = r[0x12], through = vt >> 23 & 1u, bones = vt >> 9 & 3u ? (vt >> 14 & 7u) + 1u : 0u;
     const uint32_t ct = vt >> 2 & 7u, tt = vt & 3u;
+    const float hx = v->half[0] > 0.0f ? v->half[0] : 240.0f, hy = v->half[1] > 0.0f ? v->half[1] : 136.0f;
     float (*d)[4] = v->draw;
     memset(d, 0, sizeof v->draw);
     const uint32_t shade = p->textured && !through && (r[0xc0] & 3u) == 2u;
@@ -277,16 +339,16 @@ static inline void kz_vertex(const uint32_t *r, const uint32_t *m, const KzPixel
     v->lights = 0;
     v->clip = p->clip;
     v->draw_vectors = v->clip ? 19u : v->texgen ? 18u : 14u;
-    v->depth[0] = v->depth[1] = 0.5f;
-    d[11][3] = 1e30f; /* no end of the depth range within reach */
+    v->depth[0] = v->turned ? 0.75f : 0.25f; v->depth[1] = 0.25f;
+    d[12][3] = KZ_FAR_OFF; d[11][3] = -KZ_FAR_OFF; /* no end of the depth range within reach */
     v->light_vectors = 0;
 
     float world[3][4], view[3][4], vw[3][4];
     if (through) {
-        d[0][0] = 1.0f / 240.0f; d[0][3] = -1.0f;
-        d[1][1] = -1.0f / 136.0f; d[1][3] = 1.0f;
+        d[0][0] = 1.0f / hx; d[0][3] = -1.0f;
+        d[1][1] = -1.0f / hy; d[1][3] = 1.0f;
         d[2][2] = 2.0f / 65535.0f; d[2][3] = -1.0f;
-        d[11][3] = 0.0f; d[12][3] = 1.0f; /* floats may be anything */
+        d[11][3] = -KZ_FAR_OFF; d[12][3] = 1.0f; /* floats may be anything */
         d[3][3] = 1.0f;
         d[7][3] = (vt >> 7 & 3u) == 3u ? 0.0f : 65536.0f;
     } else {
@@ -294,17 +356,24 @@ static inline void kz_vertex(const uint32_t *r, const uint32_t *m, const KzPixel
         const uint32_t *pm = m + 24;
         for (unsigned a = 0; a < 4u; ++a) for (unsigned c = 0; c < 4u; ++c) proj[a][c] = kz_f24(pm[4u * c + a]);
         /* The viewport goes into the matrix: GXM's own stays the whole picture. */
-        const float sx = kz_f24(r[0x42]) / 240.0f, sy = -kz_f24(r[0x43]) / 136.0f, sz = kz_f24(r[0x44]) / 65535.0f;
-        const float cx = (kz_f24(r[0x45]) - (float)(r[0x4c] & 0xffffu) / 16.0f) / 240.0f - 1.0f;
-        const float cy = 1.0f - (kz_f24(r[0x46]) - (float)(r[0x4d] & 0xffffu) / 16.0f) / 136.0f;
+        const float sx = kz_f24(r[0x42]) / hx, sy = -kz_f24(r[0x43]) / hy, sz = kz_f24(r[0x44]) / 65535.0f;
+        const float cx = (kz_f24(r[0x45]) - (float)(r[0x4c] & 0xffffu) / 16.0f) / hx - 1.0f;
+        const float cy = 1.0f - (kz_f24(r[0x46]) - (float)(r[0x4d] & 0xffffu) / 16.0f) / hy;
         const float cz = kz_f24(r[0x47]) / 65535.0f;
-        kz_depth(r, sz, cz, v);
+        float range[2];
+        kz_depth(r, sz, cz, proj[3][0] == 0.0f && proj[3][1] == 0.0f && proj[3][2] == 0.0f, v, range);
         for (unsigned c = 0; c < 4u; ++c) {
             screen[0][c] = sx * proj[0][c] + cx * proj[3][c];
             screen[1][c] = sy * proj[1][c] + cy * proj[3][c];
-            screen[2][c] = (sz * proj[2][c] + (cz - v->depth[0]) * proj[3][c]) / v->depth[1];
+            screen[2][c] = (sz * proj[2][c] + (cz - range[0]) * proj[3][c]) / range[1];
             screen[3][c] = proj[3][c];
         }
+        /* The PSP compares 16 bit depths: a surface drawn once more, through another
+         * matrix, is the same there. Ours would differ by its last bits, so what comes
+         * later is ahead by up to half of one of the PSP's steps. */
+        const uint32_t func = kz_depth_func(r, p, vt);
+        const float lead = func != 5u && func != 7u ? 0.0f : (func == 5u ? -v->late : v->late) / 131070.0f;
+        for (unsigned c = 0; c < 4u; ++c) screen[2][c] += lead / range[1] * proj[3][c];
         kz_rows3(world, m); kz_rows3(view, m + 12);
         kz_rows(vw, (const float (*)[4])view, 3u, (const float (*)[4])world);
         for (unsigned a = 0; a < 4u; ++a) for (unsigned c = 0; c < 4u; ++c) pv[a][c] = screen[a][c];
@@ -347,8 +416,8 @@ static inline void kz_vertex(const uint32_t *r, const uint32_t *m, const KzPixel
     const float twice = p->func == 1u ? p->uniform[1][3] : 1.0f;
     d[9][0] = d[9][1] = d[9][2] = twice; d[9][3] = 1.0f;
     if (v->clip) {
-        d[18][0] = 1.0f - (float)p->left / 240.0f; d[18][1] = (float)(p->right + 1u) / 240.0f - 1.0f;
-        d[18][2] = 1.0f - (float)p->top / 136.0f; d[18][3] = (float)(p->bottom + 1u) / 136.0f - 1.0f;
+        d[18][0] = 1.0f - (float)p->left / hx; d[18][1] = (float)(p->right + 1u) / hx - 1.0f;
+        d[18][2] = 1.0f - (float)p->top / hy; d[18][3] = (float)(p->bottom + 1u) / hy - 1.0f;
     }
     if (shade) {
         /* (1 + light . normal) / 2 for two of the lights; the normal's length goes by the world matrix as a whole. */

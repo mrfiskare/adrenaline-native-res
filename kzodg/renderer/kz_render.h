@@ -6,7 +6,7 @@
 #include "kz_state.h"
 #include <psp2/gxm.h>
 
-enum { KZ_W = 960, KZ_H = 544, KZ_PITCH = 1024, KZ_VRAM = 2 * 1024 * 1024, KZ_RAM_BASE = 0x08000000 };
+enum { KZ_W = 960, KZ_H = 544, KZ_PITCH = 960, KZ_VRAM = 2 * 1024 * 1024, KZ_RAM_BASE = 0x08000000 };
 
 /* Bytes a recording puts into video memory before a place in the list. */
 typedef struct { uint32_t at, to, size, pitch, rows, from; } KzWrite;
@@ -22,6 +22,7 @@ typedef struct {
     uint32_t draws, vertex_programs, fragment_programs, textures, uniform_bytes, states, scissors;
     uint32_t looked_up, converted, converted_bytes, hashed_bytes, copied_bytes, palettes, remembered;
     uint32_t us_texture, us_vertex, us_pixel, us_draw;         /* only with KzTarget.timed */
+    uint32_t own_pictures;                  /* scenes more, for a picture that is its own texture */
     uint32_t missing, skipped;              /* KZ_MISS_*, groups not drawn */
 } KzCounts;
 
@@ -29,6 +30,8 @@ typedef struct {
     SceGxmContext *ctx;
     SceGxmRenderTarget *rt;
     const SceGxmColorSurface *color;
+    const SceGxmColorSurface *other;        /* for pictures that are their own texture: another like it, or NULL */
+    const uint32_t *pixels, *other_pixels;  /* of the two */
     const SceGxmDepthStencilSurface *depth;
     uint8_t *uniforms; uint32_t uniform_bytes; /* the GPU's, for this picture alone */
     int check;                              /* 0: kept textures are trusted, 1: read a sixteenth, 2: read all */
