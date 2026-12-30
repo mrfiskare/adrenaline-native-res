@@ -148,6 +148,22 @@ static inline KzFour kz4_more(KzFour sum, KzFour a, float b) { for (int i = 0; i
 static inline KzFour kz4_abs(KzFour a) { for (int i = 0; i < 4; ++i) a.f[i] = fabsf(a.f[i]); return a; }
 static inline void kz4_store(float *p, KzFour a) { memcpy(p, &a, 16); }
 #endif
+/* kz_rows3 */
+static inline void kz4_rows3(float (*to)[4], const uint32_t *m) {
+#ifdef __ARM_NEON
+    const uint32x4x3_t a = vld3q_u32(m);
+    for (unsigned r = 0; r < 3u; ++r) vst1q_f32(to[r], vreinterpretq_f32_u32(vshlq_n_u32(a.val[r], 8)));
+#else
+    kz_rows3(to, m);
+#endif
+}
+/* What a group's view is made of, on its way while an earlier one is looked at: another core wrote it. */
+static inline void kz_cull_ahead(const KzOut *out, const KzGroup *g) {
+    const uint32_t *const r = out->pool + g->state, *const m = out->pool + g->matrices, *const b = out->pool + g->bone;
+    __builtin_prefetch(r + 0x1c); __builtin_prefetch(r + 0x42); __builtin_prefetch(r + 0x4c); __builtin_prefetch(r + 0xd4);
+    __builtin_prefetch(m); __builtin_prefetch(m + 8); __builtin_prefetch(m + 16); __builtin_prefetch(m + 24); __builtin_prefetch(m + 32); __builtin_prefetch(m + 39);
+    if (g->bones) { __builtin_prefetch(b); __builtin_prefetch(b + 8); }
+}
 static inline void kz4_rows(float (*to)[4], const float (*a)[4], unsigned n, const float (*b)[4]) { /* kz_rows */
     const KzFour b0 = kz4(b[0]), b1 = kz4(b[1]), b2 = kz4(b[2]);
     for (unsigned i = 0; i < n; ++i) {
@@ -483,7 +499,7 @@ static inline void kz_cull_part_of(const KzOut *out, uint32_t from, uint32_t to,
     static const float weigh[4] = { 0.0f, 1.0f / 128.0f, 1.0f / 32768.0f, 1.0f };
     KzCullView v;
     KzSides side[8];
-    uint32_t last_matrices = ~0u, last_screen[11] = { 0 }, last_vtype = ~0u, last_bone = ~0u;
+    uint32_t last_matrices = ~0u, last_screen[11] = { ~0u }, last_vtype = ~0u, last_bone = ~0u;
     float edge[4] = { 0 }, seen[6][4] = { { 0 } };
     uint32_t last_view[28] = { 0 };
     int again = 0;
@@ -520,6 +536,7 @@ static inline void kz_cull_part_of(const KzOut *out, uint32_t from, uint32_t to,
         if (meshes) {
             /* The view, where it is new. */
             const uint32_t *const m = out->pool + g->matrices;
+            if (i + 2u < to) kz_cull_ahead(out, g + 2);
             const uint32_t screen[11] = { r[0x42], r[0x43], r[0x44], r[0x45], r[0x46], r[0x47], (uint32_t)clips, r[0x4c], r[0x4d], r[0xd4], r[0xd5] };
             if (g->vtype != last_vtype) {
                 kz_format(g->vtype, &v.f);
@@ -542,16 +559,18 @@ static inline void kz_cull_part_of(const KzOut *out, uint32_t from, uint32_t to,
                         all[4][k] = p2 + p3;
                         all[5][k] = p3 * KZ_FAR - p2;
                     }
-                    kz_rows3(view, m + 12);
+                    kz4_rows3(view, m + 12);
                     kz4_rows(seen, (const float (*)[4])all, 6u, (const float (*)[4])view);
                     memcpy(last_view, m + 12, sizeof last_view);
                 }
-                kz_rows3(world, m);
+                kz4_rows3(world, m);
                 kz4_rows(v.row, (const float (*)[4])seen, 6u, (const float (*)[4])world);
-                const float left = (float)(r[0x4c] & 0xffffu) / 16.0f, top = (float)(r[0x4d] & 0xffffu) / 16.0f; /* and a pixel to spare */
-                edge[0] = left + (float)(r[0xd4] & 1023u) - 1.0f; edge[2] = left + (float)(r[0xd5] & 1023u) + 2.0f;
-                edge[1] = top + (float)(r[0xd4] >> 10 & 1023u) - 1.0f; edge[3] = top + (float)(r[0xd5] >> 10 & 1023u) + 2.0f;
-                memcpy(last_screen, screen, sizeof screen);
+                if (kz_other(screen, last_screen, 11u)) {
+                    const float left = (float)(r[0x4c] & 0xffffu) / 16.0f, top = (float)(r[0x4d] & 0xffffu) / 16.0f; /* and a pixel to spare */
+                    edge[0] = left + (float)(r[0xd4] & 1023u) - 1.0f; edge[2] = left + (float)(r[0xd5] & 1023u) + 2.0f;
+                    edge[1] = top + (float)(r[0xd4] >> 10 & 1023u) - 1.0f; edge[3] = top + (float)(r[0xd5] >> 10 & 1023u) + 2.0f;
+                    memcpy(last_screen, screen, sizeof screen);
+                }
                 last_matrices = g->matrices; last_bone = ~0u;
             }
             const uint32_t place = v.bones ? g->bone : 0u;
@@ -559,7 +578,7 @@ static inline void kz_cull_part_of(const KzOut *out, uint32_t from, uint32_t to,
                 if (!v.bones) kz_sides((const float (*)[4])v.row, clips, edge, &side[0]);
                 for (uint32_t b = 0; b < v.bones; ++b) {
                     float row[6][4];
-                    kz_rows3(v.bone[b], out->pool + g->bone + 12u * b);
+                    kz4_rows3(v.bone[b], out->pool + g->bone + 12u * b);
                     kz4_rows(row, (const float (*)[4])v.row, 6u, (const float (*)[4])v.bone[b]);
                     kz_sides((const float (*)[4])row, clips, edge, &side[b]);
                 }
