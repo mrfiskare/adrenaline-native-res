@@ -616,6 +616,10 @@ static int fill(const KzTarget *to, uint32_t color, uint32_t alpha, int stencil,
     *used = (uint32_t)(u - to->uniforms);
     return sceGxmDraw(to->ctx, SCE_GXM_PRIMITIVE_TRIANGLES, SCE_GXM_INDEX_FORMAT_U16, index, 6);
 }
+/* What a list that doesn't clear the screen draws over. A scene loads what its surface holds by itself. */
+static int start(const KzTarget *to, const uint32_t *there, uint32_t *used) {
+    return to->before == there && there ? 0 : fill(to, to->fill_color, 255u, -1, to->before, NULL, used);
+}
 /* Copies a rectangle 1:1 from another canvas (preserving RGBA) into the currently bound canvas. */
 static int canvas_copy(const KzTarget *to, const uint8_t *src_pixels, uint32_t src_x, const KzPass *dst, uint32_t *used) {
     static const float at[6][5] = { { 0, 0, 0, 0, 0 }, { 512, 0, 512, 0, 0 }, { 0, 272, 0, 272, 0 }, { 0, 272, 0, 272, 0 }, { 512, 0, 512, 0, 0 }, { 512, 272, 512, 272, 0 } };
@@ -1054,7 +1058,7 @@ int kz_render_scene(const KzTarget *to, const KzMemory *mem, const KzOut *out, c
     float held_draw[20][4]; /* the same, where it is quick to read */
     uint32_t held_vectors = 0;
     int vectors_bound = 0;
-    if (begun && to->fill && (rc = fill(to, to->fill_color, 255u, -1, NULL, NULL, &used)) != 0) goto end;
+    if (begun && to->fill && (rc = start(to, pixels[target], &used)) != 0) goto end;
 #define KZ_FAIL(code) do { rc = (code); goto end; } while (0)
     Held held = { .can = { 1 }, .passes = 0 }, other_held, *now_held = &held;
     int side_cleared = 0, from_alpha = 0;
@@ -1167,7 +1171,7 @@ int kz_render_scene(const KzTarget *to, const KzMemory *mem, const KzOut *out, c
                 c->deep += (uint32_t)load; ++c->mains;
                 if ((rc = sceGxmBeginScene(ctx, 0, to->rt, NULL, NULL, NULL, surface[target], &deep)) != 0) return rc;
                 sceGxmSetViewport(ctx, place[0], place[0], place[1], -place[1], 0.5f, 0.5f);
-                if (!begun && to->fill && (rc = fill(to, to->fill_color, 255u, -1, NULL, NULL, &used)) != 0) goto end;
+                if (!begun && to->fill && (rc = start(to, pixels[target], &used)) != 0) goto end;
                 begun = 1;
                 now_held = &held;
             }
@@ -1494,7 +1498,7 @@ end:;
         if (scene != ~0u && (rc = end_scene(to, c, scene)) != 0) return rc;
         if ((rc = sceGxmBeginScene(ctx, 0, to->rt, NULL, NULL, NULL, surface[target], &deep)) != 0) return rc;
         sceGxmSetViewport(ctx, KZ_W / 2.0f, KZ_W / 2.0f, KZ_H / 2.0f, -(KZ_H / 2.0f), 0.5f, 0.5f);
-        rc = fill(to, to->fill_color, 255u, -1, NULL, NULL, &used);
+        rc = start(to, pixels[target], &used);
     }
     kz_render_at[1] = 4;
     if (c->scenes < KZ_SCENES) { c->scene_is[c->scenes] = 0; c->gave[c->scenes] = (uint32_t)sceKernelGetProcessTimeWide(); }

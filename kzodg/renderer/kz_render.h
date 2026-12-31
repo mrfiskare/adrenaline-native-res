@@ -53,6 +53,7 @@ typedef struct {
     int check;                              /* 0: kept textures are trusted, 1: read a sixteenth, 2: read all */
     int timed;
     int fill; uint32_t fill_color;           /* starts from this color, for a list that relies on what the buffer held */
+    const uint32_t *before;                  /* or from this picture, the one the buffer held: `pixels`, `other_pixels` or another; NULL: unknown */
     const SceGxmNotification *vertex_note, *fragment_note;
     const KzCanvases *canvases;             /* or NULL, for groups without a plan */
     volatile uint32_t *scene_note; uint32_t *scene_value; /* or NULL: counted up when the GPU ends a scene that isn't the last */

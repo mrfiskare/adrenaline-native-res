@@ -161,7 +161,7 @@ static int issue(Slot *s, unsigned color, int check, int timed, KzCounts *c) {
     const KzMemory m = { S.ram.ptr, S.h.memory, S.vram, S.writes, S.h.writes, S.blobs, S.h.blobs, 0, NULL, 0 };
     ++S.pictures;
     const SceGxmNotification v = { .address = S.nv, .value = S.pictures }, f = { .address = S.nf, .value = S.pictures };
-    const KzTarget t = { g_gpu.ctx, S.rt, &S.surface[color], &S.surface[2], S.color[color].ptr, S.color[2].ptr, &S.ds, s->uniforms.ptr, UNIFORMS, check, timed, S.fill, 0, &v, &f, NULL, NULL, NULL };
+    const KzTarget t = { g_gpu.ctx, S.rt, &S.surface[color], &S.surface[2], S.color[color].ptr, S.color[2].ptr, &S.ds, s->uniforms.ptr, UNIFORMS, check, timed, S.fill, 0, NULL, &v, &f, NULL, NULL, NULL };
     return kz_render_scene(&t, &m, &s->out, &s->stats, c);
 }
 
@@ -176,7 +176,7 @@ static int draw_costs(const char *tag) {
         for (unsigned k = 0; k < 5u; ++k) {
             ++S.pictures;
             const SceGxmNotification v = { .address = S.nv, .value = S.pictures }, f = { .address = S.nf, .value = S.pictures };
-            const KzTarget t = { g_gpu.ctx, S.rt, &S.surface[1], NULL, S.color[1].ptr, S.color[0].ptr, &S.ds, S.slot[0].uniforms.ptr, UNIFORMS, 0, 0, 0, 0, &v, &f, NULL, NULL, NULL };
+            const KzTarget t = { g_gpu.ctx, S.rt, &S.surface[1], NULL, S.color[1].ptr, S.color[0].ptr, &S.ds, S.slot[0].uniforms.ptr, UNIFORMS, 0, 0, 0, 0, NULL, &v, &f, NULL, NULL, NULL };
             const int rc = kz_render_draw_cost(&t, way[w].kind, n, &us[k]);
             gpu_done(S.pictures, way[w].name);
             if (rc) { probe_log("M1_DRAW_COST tag=%s what=%s rc=%08x\n", tag, way[w].name, (unsigned)rc); us[0] = ~0u; break; }
@@ -416,7 +416,7 @@ static int run(const char *tag, const char *path, uint32_t picture, int once) {
     group(s);
     if (s->stats.overflow) { rc = -6; goto done; }
     S.fill = 1;
-    for (uint32_t i = 0; i < s->stats.groups; ++i) if ((s->pool[s->groups[i].state + 0xd3u] & 0x101u) == 0x101u) S.fill = 0;
+    for (uint32_t i = 0; i < s->stats.groups; ++i) if (kz_clears_all(s->pool + s->groups[i].state)) S.fill = 0;
     probe_log("M1_CULL tag=%s groups=%u known=%u scanned=%u triangles=%u left_out=%u near=%u\n", tag, (unsigned)s->cull.groups, (unsigned)s->cull.known, (unsigned)s->cull.scanned, (unsigned)s->cull.looked, (unsigned)s->cull.left_out, (unsigned)s->cull.near);
     probe_log("M1_GROUPS tag=%s prims=%u groups=%u indices=%u sprites=%u other=%u bad=%u transfers=%u writes=%u corner_bytes=%u pool_words=%u\n", tag, (unsigned)s->stats.prims,
         (unsigned)s->stats.groups, (unsigned)s->stats.indices, (unsigned)s->stats.sprites, (unsigned)s->stats.other, (unsigned)s->stats.bad_index, (unsigned)s->stats.transfers,

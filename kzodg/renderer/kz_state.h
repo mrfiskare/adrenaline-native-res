@@ -79,6 +79,10 @@ static inline uint8_t kz_factor(uint32_t f, int destination) {
     return f < 10u ? source[f] : KZ_F_ONE;
 }
 
+/* A clear of the colors that may reach the whole screen: nothing from before the list is left. */
+static inline int kz_clears_all(const uint32_t *r) {
+    return (r[0xd3] & 0x101u) == 0x101u && !(r[0xd4] & 0xfffffu) && (r[0xd5] & 1023u) >= 479u && (r[0xd5] >> 10 & 1023u) >= 271u;
+}
 /* A factor out of the alpha that is stored: GXM can't take it from the stencil, so
  * the group is drawn once for each value, 0..1, and there it is a constant. */
 static inline int kz_held_factor(uint32_t *f, uint32_t *fix, float held) {

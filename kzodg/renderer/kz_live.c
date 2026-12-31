@@ -17,6 +17,7 @@ typedef struct {
     KzOut out; KzStats stats; KzCull cull;
     uint32_t number, at, issued;      /* the last picture drawn with it */
     uint8_t ours, fill;
+    uint32_t target; /* the PSP's buffer it is for */
     KzPlan plan;
 } Slot;
 #define FRESH 0x100u              /* in a mailbox: nobody has taken it yet */
@@ -47,6 +48,7 @@ static struct {
     SceGxmRenderTarget *rt; SceGxmColorSurface surface[3]; SceGxmDepthStencilSurface ds; KzCanvases canvases;
     uint8_t *color[3], *depth, *canvas, *texels, *stage, *gather;
     uint32_t texel_bytes;
+    uint32_t holds[2]; /* whose picture color[0] and [1] have, ~0: nobody's */
     uint32_t pictures, shown, opened, others, crowded; /* crowded: pictures in a row whose textures had no room; others: frames in a row that were not for us */
     KzLiveNumbers n;
 } S;
@@ -121,6 +123,7 @@ void kz_live_reset(void) {
     S.queued = S.calleds = S.saveds = S.next_saved = 0; S.flat.base = S.flat.vaddr = S.flat.iaddr = 0;
     memset(S.keep, 0, offsetof(KzKeep, room));
     next_flat();
+    S.holds[0] = S.holds[1] = ~0u; /* another game's */
 }
 void kz_live_state(const uint32_t *words) {
     kz_ge_from(&S.ge, &S.flat, words);
@@ -351,13 +354,13 @@ static int grouping(SceSize bytes, void *data) {
         memcpy(s->corner, S.corners, s->stats.corner_bytes);
         KZ_PHASE(KZ_AT_GROUP, 5);
         s->out.index = s->index; s->out.corner = s->corner;
-        s->number = f->number; s->at = f->at;
+        s->number = f->number; s->at = f->at; s->target = f->target;
         uint32_t drawn = 0, last = ~0u;
         s->fill = 1;
         for (uint32_t i = 0; i < s->stats.groups; ++i) if (s->groups[i].count && !(s->groups[i].aux && !s->plan.pass[s->groups[i].aux - 1u].main)) {
             ++drawn;
             if (i + 6u < s->stats.groups) __builtin_prefetch(s->pool + s->groups[i + 6u].state + 0xd3u);
-            if (s->groups[i].state != last && (s->pool[s->groups[i].state + 0xd3u] & 0x101u) == 0x101u) s->fill = 0;
+            if (s->groups[i].state != last && kz_clears_all(s->pool + s->groups[i].state)) s->fill = 0;
             last = s->groups[i].state;
         }
         s->ours = drawn && !s->stats.overflow && !f->bad;
@@ -410,6 +413,7 @@ static int timing(SceSize bytes, void *data) {
 _Static_assert(!(TEXELS & 255) && !((CANVAS * KZ_CANVASES + CANVAS_DEPTH) & 255), "the depth after the textures");
 int kz_live_open(const KzLiveMemory *m) {
     memset(&S, 0, sizeof S);
+    S.holds[0] = S.holds[1] = ~0u;
     S.m = *m;
     uint8_t *p = m->surfaces;
     for (uint32_t i = 0; i < 3u; ++i, p += COLOR) S.color[i] = p;
@@ -511,7 +515,11 @@ int kz_live_draw(SceGxmContext *ctx, const void **pixels, uint32_t *number) {
     ++S.pictures;
     const SceGxmNotification v = { &S.m.notify[0], S.pictures }, f = { &S.m.notify[1], S.pictures };
     const uint32_t to = S.shown ^ 1u;
-    const KzTarget t = { ctx, S.rt, &S.surface[to], &S.surface[2], (const uint32_t *)(const void *)S.color[to], (const uint32_t *)(const void *)S.color[2], &S.ds, S.uniforms + (S.pictures & 1u) * UNIFORMS, UNIFORMS, 1, 0, s->fill, 0, &v, &f, &S.canvases, &S.m.notify[2], &S.scene_value };
+    /* A list that doesn't clear draws over what its buffer held: our picture for the same buffer. */
+    const uint32_t held = S.holds[to] == s->target ? to : S.holds[S.shown] == s->target ? S.shown : 2u;
+    const uint32_t *const before = held < 2u ? (const uint32_t *)(const void *)S.color[held] : NULL;
+    S.holds[to] = ~0u;
+    const KzTarget t = { ctx, S.rt, &S.surface[to], &S.surface[2], (const uint32_t *)(const void *)S.color[to], (const uint32_t *)(const void *)S.color[2], &S.ds, S.uniforms + (S.pictures & 1u) * UNIFORMS, UNIFORMS, 1, 0, s->fill, 0, before, &v, &f, &S.canvases, &S.m.notify[2], &S.scene_value };
     KzCounts c;
     const uint32_t a = now();
     s->issued = S.pictures;
@@ -543,7 +551,7 @@ int kz_live_draw(SceGxmContext *ctx, const void **pixels, uint32_t *number) {
     S.others = 0;
     if (!S.peek) { S.gave_at = now(); S.gave_picture = S.pictures; sceKernelSignalSema(S.gave, 1); }
     ++S.n.drawn; S.crowded = 0;
-    S.shown = to;
+    S.shown = to; S.holds[to] = s->target;
     *pixels = S.color[to];
     return 1;
 }
@@ -569,7 +577,7 @@ int kz_live_again(SceGxmContext *ctx, uint32_t issue[24], uint32_t us[24], uint8
     ++S.pictures;
     const SceGxmNotification v = { &S.m.notify[0], S.pictures }, f = { &S.m.notify[1], S.pictures };
     const uint32_t to = S.shown ^ 1u, from = S.scene_value;
-    const KzTarget t = { ctx, S.rt, &S.surface[to], &S.surface[2], (const uint32_t *)(const void *)S.color[to], (const uint32_t *)(const void *)S.color[2], &S.ds, S.uniforms + (S.pictures & 1u) * UNIFORMS, UNIFORMS, 0, 0, s->fill, 0, &v, &f, &S.canvases, &S.m.notify[2], &S.scene_value };
+    const KzTarget t = { ctx, S.rt, &S.surface[to], &S.surface[2], (const uint32_t *)(const void *)S.color[to], (const uint32_t *)(const void *)S.color[2], &S.ds, S.uniforms + (S.pictures & 1u) * UNIFORMS, UNIFORMS, 0, 0, s->fill, 0, NULL, &v, &f, &S.canvases, &S.m.notify[2], &S.scene_value };
     KzCounts c;
     static SceUID thread = -1;
     if (thread < 0) {

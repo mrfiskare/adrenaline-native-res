@@ -191,7 +191,7 @@ int main(void) {
         Slot *s = &S.slot[0];
         group(s);
         S.fill = 1;
-        for (uint32_t i = 0; i < s->stats.groups; ++i) if ((s->pool[s->groups[i].state + 0xd3u] & 0x101u) == 0x101u) S.fill = 0;
+        for (uint32_t i = 0; i < s->stats.groups; ++i) if (kz_clears_all(s->pool + s->groups[i].state)) S.fill = 0;
         rc = issue(s, 0, 2, 0, &c);
         if (!rc) {
             gpu_done(S.pictures, "replay");
