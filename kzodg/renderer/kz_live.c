@@ -9,7 +9,7 @@
 
 enum { CANVAS = KZ_CANVAS_W * KZ_CANVAS_H * 4, CANVAS_DEPTH = KZ_CANVAS_W * 288 * 4, GROUPS = 4096, POOL = 400 * 1024, GATHER = 1024 * 1024 + 4096, INDICES = 448 * 1024, CORNERS = 512 * 1024, UNIFORMS = 768 * 1024, TRANSFERS = 2048,
        LIST = 160 * 1024 /* words */, TEXELS = 10 * 1024 * 1024 - KZ_CANVASES * CANVAS - CANVAS_DEPTH - 256 * 1024 /* the plans */ - 1792 * 1024 /* larger pools and uniforms */, COLOR = KZ_PITCH * KZ_H * 4, STAGE = 1536 * 1024,
-       LISTS = 3, SLOTS = 4, KEPT = 512 * 1024, WATCH = 4096 /* of it */, PAUSE = 100 * 1000 /* us */, AFTER = 4 /* pictures */, CONTEXTS = 8, QUEUE = 32, CALLED = 16, BEHIND = 2 /* pictures the GPU may still have to do */, MOST = 400000, BATCH = 48 /* groups */ };
+       LISTS = 3, SLOTS = 4, KEPT = 512 * 1024, WATCH = 4096 /* of it */, PAUSE = 100 * 1000 /* us */, AFTER = 6 /* pictures */, CONTEXTS = 8, QUEUE = 32, CALLED = 16, BEHIND = 2 /* pictures the GPU may still have to do */, MOST = 400000, BATCH = 48 /* groups */ };
 
 typedef struct { uint32_t *words; uint8_t *kept; uint32_t count, target, number, bad, us, at, gap, began; } Flat; /* `kept` goes on with the frame into its slot, whose old one comes back */
 typedef struct {
@@ -542,7 +542,7 @@ int kz_live_draw(SceGxmContext *ctx, const void **pixels, uint32_t *number) {
     S.spare[0] = S.spare[1]; S.spare[1] = got;
     Slot *s = &S.slot[got];
     *number = s->number;
-    if (!s->ours) return ++S.others < 4u ? 0 : 2; /* a frame may be drawn elsewhere first; a movie has none for long */
+    if (!s->ours) { if (s->stats.overflow) lose(2, s->target, s->number); return ++S.others < 4u ? 0 : 2; } /* a frame may be drawn elsewhere first; a movie has none for long */
     const KzMemory m = { S.m.ram, S.m.ram_bytes, S.m.vram, NULL, 0, NULL, 0, 1, S.gather, GATHER };
     ++S.pictures;
     const SceGxmNotification v = { &S.m.notify[0], S.pictures }, f = { &S.m.notify[1], S.pictures };
@@ -585,7 +585,7 @@ int kz_live_draw(SceGxmContext *ctx, const void **pixels, uint32_t *number) {
         ++S.n.failed; S.n.last_error = (uint32_t)rc; lose(2, s->target, s->number);
         return -2;
     }
-    if (!c.draws) return ++S.others < 4u ? 0 : 2; /* nothing of it could be drawn: no picture of ours */
+    if (!c.draws) { lose(2, s->target, s->number); return ++S.others < 4u ? 0 : 2; } /* nothing of it could be drawn: no picture of ours */
     S.others = 0;
     if (!S.peek) { S.gave_at = now(); S.gave_picture = S.pictures; sceKernelSignalSema(S.gave, 1); }
     S.crowded = 0;
