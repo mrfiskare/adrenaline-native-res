@@ -108,9 +108,10 @@ static inline void kz_dxt_block(uint32_t format, const uint8_t *s, uint32_t out[
 
 /* A DXT texture as GXM reads one itself: the same blocks with their parts the other way round, in
  * the GPU's order. Quarter the memory or less, and no color to work out; but GXM spreads the colors
- * up to 255 where the GE stops at 248. `s` holds `bytes`, what lies past them is zero. 0: it can't
- * be had this way: only GE's DXT3 and DXT5 have blocks of two colors, their middle and black. */
-static inline int kz_tex_blocks(const KzTexLevel *t, const uint8_t *s, uint32_t bytes, uint8_t *to) {
+ * up to 255 where the GE stops at 248. `s` holds `bytes`, what lies past them is zero. Only the GE's
+ * DXT3 and DXT5 have blocks of two colors, their middle and black: those get what is nearest. */
+static inline uint32_t kz_565_sum(uint32_t c) { return (c >> 11 & 31u) * 2u + (c >> 5 & 63u) * 2u + (c & 31u); } /* about how bright, 0 to 219 */
+static inline void kz_tex_blocks(const KzTexLevel *t, const uint8_t *s, uint32_t bytes, uint8_t *to) {
     const uint32_t w = (uint32_t)t->w / 4u, h = (uint32_t)t->h / 4u, least = w < h ? w : h, area = least * least;
     const uint32_t size = t->format == KZ_T_DXT1 ? 8u : 16u, across = (t->buffer_width + 3u) / 4u;
     for (uint32_t i = 0, more = 0, part = 0; i < w * h; ++i, to += size) {
@@ -122,16 +123,25 @@ static inline int kz_tex_blocks(const KzTexLevel *t, const uint8_t *s, uint32_t 
         uint32_t lines = b[0], colors = b[1];
         if (size == 8u) { out[0] = colors; out[1] = lines; memcpy(to, out, 8); continue; }
         if ((colors & 0xffffu) <= colors >> 16) {
-            if (lines & lines >> 1 & 0x55555555u) return 0;
-            colors = colors >> 16 | colors << 16; /* the middle becomes a third */
-            lines ^= ~(lines >> 1) & 0x55555555u;
+            const uint32_t c0 = colors & 0xffffu, c1 = colors >> 16;
+            if (lines & lines >> 1 & 0x55555555u) { /* black is one end, the brighter color the other */
+                const uint32_t b0 = kz_565_sum(c0), b1 = kz_565_sum(c1), most = b0 > b1 ? b0 : b1, is[3] = { b0, b1, (b0 + b1) / 2u };
+                uint32_t to_line[4] = { 0, 0, 0, 1 }, was = lines;
+                /* 6 * is / most, rounded to 6, 4, 2 or 0: the end, two thirds, one third, black */
+                for (uint32_t k = 0; k < 3u; ++k) to_line[k] = 6u * is[k] >= 5u * most ? 0u : 6u * is[k] >= 3u * most ? 2u : 6u * is[k] >= most ? 3u : 1u;
+                colors = b0 > b1 ? c0 : c1;
+                lines = 0;
+                for (uint32_t k = 0; k < 32u; k += 2u, was >>= 2) lines |= to_line[was & 3u] << k;
+            } else {
+                colors = c1 | c0 << 16; /* the middle becomes a third */
+                lines ^= ~(lines >> 1) & 0x55555555u;
+            }
         }
         if (t->format == KZ_T_DXT3) { out[0] = b[2]; out[1] = b[3]; }
         else { out[0] = b[3] >> 16 | b[2] << 16; out[1] = b[2] >> 16 | b[3] << 16; }
         out[2] = colors; out[3] = lines;
         memcpy(to, out, 16);
     }
-    return 1;
 }
 
 /* Writes the level's rows, `dst_pitch` bytes apart. 0, or negative. */

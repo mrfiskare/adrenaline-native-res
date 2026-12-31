@@ -257,6 +257,8 @@ static int texture_made(Events *e, const uint32_t *r, int check, SceGxmTexture *
     };
     static const SceGxmTextureFormat packed[3] = { SCE_GXM_TEXTURE_FORMAT_UBC1_ABGR, SCE_GXM_TEXTURE_FORMAT_UBC2_ABGR, SCE_GXM_TEXTURE_FORMAT_UBC3_ABGR };
     KzCounts *c = e->counts;
+    const int drawn = check & 4; /* by the PSP, for this picture: always new */
+    check &= 3;
     ++c->looked_up;
     e->gathered = 0;
     const uint32_t gathered = c->gathered;
@@ -292,7 +294,7 @@ static int texture_made(Events *e, const uint32_t *r, int check, SceGxmTexture *
     }
     if (!t) return -2;
     /* Once a scene, and those in video memory also when the list has changed it. */
-    const int again = !t->used || (check && t->looked != R.scene) || (origin[0] < KZ_RAM_BASE && t->change != R.change);
+    const int again = !t->used || (check && t->looked != R.scene) || (origin[0] < KZ_RAM_BASE && t->change != R.change) || (drawn && t->looked != R.scene);
     if (again) {
         uint64_t hash = 0;
         const int fresh = !t->used;
@@ -301,9 +303,10 @@ static int texture_made(Events *e, const uint32_t *r, int check, SceGxmTexture *
             size[i] = kz_tex_source_bytes(&level[i]);
             if (size[i] > have[i]) size[i] = have[i];
             if (kept + size[i] > STAGE) return -8;
-            hash = look(from[i], size[i], check ? check : 1, hash, fresh ? R.stage + kept : NULL, c);
+            if (!drawn || fresh) hash = look(from[i], size[i], check ? check : 1, hash, fresh ? R.stage + kept : NULL, c);
             kept += (size[i] + 63u) & ~63u;
         }
+        if (drawn) hash = 1ull << 63 | R.scene;
         uint32_t v = 0;
         while (v < VERSIONS && !(t->v[v].data && t->v[v].hash == hash)) ++v;
         if (v < VERSIONS) t->now = (uint8_t)v;
@@ -312,8 +315,7 @@ static int texture_made(Events *e, const uint32_t *r, int check, SceGxmTexture *
             const int plain = !fresh && as_it_is(e, &level[0], n, from[0]); /* a film's picture, say: new for every frame */
             if (!fresh && !plain) for (uint32_t i = 0, at = 0; i < n; at += (size[i] + 63u) & ~63u, ++i) kz_fetch(R.stage + at, from[i], size[i]);
             /* A DXT one that changes, say a film behind a menu, isn't unpacked: 512x512 take 40 ms. */
-            int blocks = AS_BLOCKS && n == 1u && format >= 8u && level[0].w >= 8u && level[0].h >= 8u;
-        again:;
+            const int blocks = AS_BLOCKS && n == 1u && format >= 8u && level[0].w >= 8u && level[0].h >= 8u;
             uint32_t bytes = 0, w = level[0].w, h = level[0].h;
             for (uint32_t i = 0; i < n; ++i) { bytes += ((w + 7u) & ~7u) * h * wide; w = w > 1u ? w / 2u : 1u; h = h > 1u ? h / 2u : 1u; }
             if (blocks) bytes = (uint32_t)level[0].w * level[0].h / (format == 8u ? 2u : 1u);
@@ -325,9 +327,8 @@ static int texture_made(Events *e, const uint32_t *r, int check, SceGxmTexture *
             t->v[v].data = NULL;
             /* What the game has changed before it may change again: that stays in rows, which are made faster. */
             const int turned = fresh && !KZ_TRYING(KZ_TRY_ROWS) && e->mem->gather && level[0].w >= 8u && level[0].h >= 8u && ((level[0].w + 7u) & ~7u) * level[0].h * wide <= e->mem->gather_bytes;
-            if (blocks) {
-                if (!kz_tex_blocks(&level[0], stage, size[0], d)) { blocks = 0; goto again; }
-            } else if (plain) copy_rows(&level[0], from[0], size[0], wide, d);
+            if (blocks) kz_tex_blocks(&level[0], stage, size[0], d);
+            else if (plain) copy_rows(&level[0], from[0], size[0], wide, d);
             else for (uint32_t i = 0; i < n; ++i) {
                 const KzTexLevel *l = &level[i];
                 const uint32_t pitch = ((l->w + 7u) & ~7u) * wide, out_bytes = pitch * l->h;
@@ -1104,6 +1105,7 @@ int kz_render_scene(const KzTarget *to, const KzMemory *mem, const KzOut *out, c
     uint32_t held_stencil[2] = { ~0u, ~0u }, held_depth = ~0u, held_cull = ~0u;
     float held_uniform[KZ_UNIFORMS][4], held_range[2] = { 0.5f, 0.5f };
     int uniforms_there = 0, lights_there = 0, was_own = 0;
+    const KzPass *was_from = NULL;
     const uint8_t *held_base = NULL;
     int flat = 0; /* no corner of the group lies behind the eye, or only those of some triangles, which are drawn by themselves */
     const uint8_t *vectors = NULL; /* what the vertex program has now */
@@ -1252,6 +1254,7 @@ int kz_render_scene(const KzTarget *to, const KzMemory *mem, const KzOut *out, c
         uint32_t column = 0, row = 0;
         const KzPass *const from = plan && (g->asks & KZ_ASKS_VRAM) ? kz_plan_canvas_at(plan, g->aux - 1u, r, &column, &row) : NULL;
         const uint32_t own = !from && (side ? kz_plan_main(plan, g->aux - 1u, r) : cuts != 0u) && (g->asks & KZ_ASKS_VRAM) ? kz_own_picture(r, NULL) : 0u;
+        if (from != was_from) { was_from = from; todo |= KZ_TEXTURE; } /* the same place, drawn on in between */
         if (side && (own > 2u || (own == 1u && !alpha_there && asks_stored(r)))) { ++c->skipped; continue; }
         if (cuts && !side && !again && new_scene(r, own, &dirty, made)) {
             ++made;
@@ -1423,7 +1426,7 @@ int kz_render_scene(const KzTarget *to, const KzMemory *mem, const KzOut *out, c
             const uint64_t a = to->timed ? sceKernelGetProcessTimeWide() : 0;
             SceGxmTexture t;
             kz_render_at[1] = 2;
-            const int bad = p.own == 3u && own ? depth_texture(&deep, &t) : from ? canvas_texture(to->canvases->pixels[from->canvas], column, row, r, from_alpha, packed_5551 && from->psm == 1u, scale, &t) : own ? picture_texture(pixels[side ? target : target ^ 1], p.own == 2u ? 0u : r[0xc6], side && alpha_there, &t) : texture(&e, r, to->check, &t);
+            const int bad = p.own == 3u && own ? depth_texture(&deep, &t) : from ? canvas_texture(to->canvases->pixels[from->canvas], column, row, r, from_alpha, packed_5551 && from->psm == 1u, scale, &t) : own ? picture_texture(pixels[side ? target : target ^ 1], p.own == 2u ? 0u : r[0xc6], side && alpha_there, &t) : texture(&e, r, to->check | (plan && (g->asks & KZ_ASKS_VRAM) && kz_plan_stayed(plan, g->aux - 1u, r) ? 4 : 0), &t);
             if (p.own >= 2u && (own || from)) {
                 SceGxmTexture colors;
                 uint32_t *data = NULL;

@@ -64,7 +64,7 @@ int main(int n, char **a) {
     KzOut o = { transfers, 4096, groups, 16384, index_, ROOM, pool, 1u << 22, corner, sizeof corner, NULL, kept, kept_bytes, &plan, &clears };
     KzStats s; KzCull c = { 0 };
     const KzVertices memory = { ram, kept, 0x08000000u, ram_bytes, KZ_OWN_BASE, kept_bytes };
-    kz_plan(&plan, &uploads, list, words, target, &memory);
+    kz_plan(&plan, &uploads, list, words, target, &memory, NULL);
     kz_group(list, words, ram, ram_bytes, 0x08000000u, target, 1, &work, &o, &s);
     for (uint32_t i = 0; i < s.groups; ++i) was[i] = groups[i].count;
     memcpy(all, index_, sizeof all);

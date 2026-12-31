@@ -131,6 +131,9 @@ static int live(const char *tag, uint32_t picture) {
     const KzLiveMemory m = { S.ram.ptr, S.h.memory, S.vram, surfaces.ptr, slots.ptr, cached, sceGxmGetNotificationRegion() + 20, NULL, fast.ptr };
     if ((rc = kz_live_open(&m)) != 0) return rc;
     if ((rc = kz_live_draw_open(g_gpu.patch)) != 0) return rc;
+    uint32_t all[64];
+    memset(all, 255, sizeof all); /* video memory is as after the frame */
+    kz_live_ready(all);
     const uint32_t end = KZ_RAM_BASE + S.h.words * 4u;
     const void *pixels = NULL;
     uint32_t number = 0, shown = 0;

@@ -2,7 +2,8 @@
 /* Pictures a game draws beside its main one and then uses as textures (shadows, glows):
  * which of them the main picture needs, and where we keep them. The PSP draws them into
  * video memory it uses several times a frame, so what is there at the frame's end is no
- * use: we draw them ourselves, in the list's order, at the PSP's size. */
+ * use: we draw them ourselves, in the list's order, at the PSP's size. Only what nothing was
+ * drawn over is taken from there (kz_plan_stays). */
 #ifndef KZODG_PASS_H
 #define KZODG_PASS_H
 
@@ -23,10 +24,12 @@ static inline int kz_other(const void *a, const void *b, uint32_t n) {
     return 0;
 }
 
-enum { KZ_PASSES = 64, KZ_READS = 12, KZ_CANVASES = 3, KZ_CANVAS_W = 512, KZ_CANVAS_H = 272, KZ_UPLOADS = 1024, KZ_FROM_MAIN = 0xfe, KZ_FROM_NONE = 0xff };
+enum { KZ_PASSES = 64, KZ_READS = 12, KZ_CANVASES = 3, KZ_CANVAS_W = 512, KZ_CANVAS_H = 272, KZ_UPLOADS = 1024, KZ_STAYS_BYTES = 576 * 1024, KZ_FROM_MAIN = 0xfe, KZ_FROM_NONE = 0xff };
 enum { KZ_DEEP_TEST = 1, KZ_DEEP_STORE = 2, KZ_DEEP_LOAD = 4 };
 
-typedef struct { uint32_t at, address, width, format, across; uint8_t from, looks; } KzRead; /* from: a pass, or KZ_FROM_*; looks: an indexed one that may be a channel of a picture of these formats */
+typedef struct { uint32_t at, address, width, format, across; uint8_t from, looks, stays; uint32_t end; } KzRead;
+/* from: a pass, or KZ_FROM_*; looks: an indexed one that may be a channel of a picture of these formats;
+ * stays: what a pass drew there is in video memory until the PSP is done, up to `end`: 1 to be asked for, 2 taken from there */
 typedef struct {
     uint32_t begin, end;        /* its draws, in words of the list */
     uint32_t target, stride, psm;
@@ -403,7 +406,7 @@ static inline int kz_plan_scan(KzPlan *p, KzUploads *u, const uint32_t *list, ui
                 }
                 bl = kz_beside_look(now->psm, tf == 5u ? tw / 2u : tw, r, look);
             }
-            const KzRead cand = { i, ta, tw, tf, 1u << (r[0xb8] & 15u), KZ_FROM_NONE, (uint8_t)looks };
+            const KzRead cand = { i, ta, tw, tf, 1u << (r[0xb8] & 15u), KZ_FROM_NONE, (uint8_t)looks, 0, 0 };
             if (kz_plan_column(now, &cand) >= 0) {
                 if (tf == now->psm) reads = 7u;
                 else if (bl == 1) reads = (look[0] > 0.0f ? 1u : 0u) | (look[1] > 0.0f ? 2u : 0u) | (look[2] > 0.0f ? 4u : 0u);
@@ -441,7 +444,7 @@ static inline int kz_plan_scan(KzPlan *p, KzUploads *u, const uint32_t *list, ui
                 }
                 while (k < now->reads && !(now->read[k].address == ta && now->read[k].width == tw && now->read[k].format == tf)) ++k;
                 if (k < KZ_READS) {
-                    if (k == now->reads) { now->read[k] = (KzRead){ i, ta, tw, tf, across, KZ_FROM_NONE, (uint8_t)looks }; ++now->reads; }
+                    if (k == now->reads) { now->read[k] = (KzRead){ i, ta, tw, tf, across, KZ_FROM_NONE, (uint8_t)looks, 0, 0 }; ++now->reads; }
                     else {
                         now->read[k].looks |= (uint8_t)looks;
                         if (across > now->read[k].across) now->read[k].across = across;
@@ -461,7 +464,23 @@ static inline int kz_plan_scan(KzPlan *p, KzUploads *u, const uint32_t *list, ui
     return 0;
 }
 
-static inline void kz_plan(KzPlan *p, KzUploads *u, const uint32_t *list, uint32_t words, uint32_t target, const KzVertices *mem) { /* mem: or NULL */
+/* Does what pass `i` reads there still lie in video memory once the PSP is done with the list? Then
+ * the PSP's side can copy it from there, drawn by the PSP itself: nothing we draw could be as right.
+ * It goes up to `end`. */
+static inline int kz_plan_stays(const KzPlan *p, const KzUploads *u, uint32_t i, const KzRead *d, uint32_t *end) {
+    const KzPass *const w = &p->pass[d->from];
+    const uint32_t to = w->target + w->stride * kz_pass_wide(w->psm) * (w->h < KZ_CANVAS_H ? w->h : (uint32_t)KZ_CANVAS_H);
+    if (to <= d->address || to - d->address > KZ_STAYS_BYTES) return 0;
+    for (uint32_t k = i + 1u; k < p->passes; ++k) {
+        const KzPass *const o = &p->pass[k];
+        if (o->target < to && w->target < o->target + o->stride * kz_pass_wide(o->psm) * o->h) return 0;
+    }
+    for (uint32_t k = 0; k < u->uploads; ++k) if (u->upload[k].at >= d->at && u->upload[k].from < to && w->target < u->upload[k].to) return 0;
+    *end = to;
+    return 1;
+}
+/* `ready`: a bit for each KiB of video memory that is copied whole once the PSP has drawn a list; NULL: none is. */
+static inline void kz_plan(KzPlan *p, KzUploads *u, const uint32_t *list, uint32_t words, uint32_t target, const KzVertices *mem, const uint32_t *ready) { /* mem: or NULL */
     uint8_t all_ap[KZ_PASSES];
     if (kz_plan_scan(p, u, list, words, target, 1, all_ap) && kz_plan_scan(p, u, list, words, target, 0, all_ap)) { p->passes = 0; return; }
     if (!p->passes) return;
@@ -517,6 +536,14 @@ static inline void kz_plan(KzPlan *p, KzUploads *u, const uint32_t *list, uint32
         mains += q->main;
     }
     if (!mains) { p->passes = 0; return; }
+    for (uint32_t i = 0; i < p->passes; ++i) for (uint32_t k = 0; p->pass[i].main && k < p->pass[i].reads; ++k) {
+        KzRead *const d = &p->pass[i].read[k];
+        if (!ready || d->from >= KZ_PASSES || !kz_plan_stays(p, u, i, d, &d->end)) continue;
+        int all = 1;
+        for (uint32_t at = d->address >> 10; at <= (d->end - 1u) >> 10 && all; ++at) all = at < 2048u && (ready[at >> 5] >> (at & 31u) & 1u);
+        d->stays = all ? 2u : 1u;
+        if (all) d->from = KZ_FROM_NONE;
+    }
     /* What the main picture needs, and what that needs. */
     for (uint32_t i = p->passes; i--; ) {
         KzPass *q = &p->pass[i];
@@ -604,6 +631,14 @@ static inline const KzPass *kz_plan_canvas_at(const KzPlan *p, uint32_t i, const
 }
 static inline const KzPass *kz_plan_canvas(const KzPlan *p, uint32_t i, const uint32_t *r, uint32_t *column) {
     return kz_plan_canvas_at(p, i, r, column, NULL);
+}
+/* Is that texture of pass `i` the PSP's own finished picture? */
+static inline int kz_plan_stayed(const KzPlan *p, uint32_t i, const uint32_t *r) {
+    const KzPass *q = &p->pass[i];
+    if ((r[0xa8] & 0x0f0000u) != 0x040000u) return 0;
+    for (uint32_t k = 0; k < q->reads; ++k)
+        if (q->read[k].stays == 2u && q->read[k].address == (r[0xa0] & 0x1ffff0u) && q->read[k].width == (r[0xa8] & 0x7ffu) && q->read[k].format == (r[0xc3] & 15u)) return 1;
+    return 0;
 }
 /* Does pass `i` read the main picture there? */
 static inline int kz_plan_main(const KzPlan *p, uint32_t i, const uint32_t *r) {

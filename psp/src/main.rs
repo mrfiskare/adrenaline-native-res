@@ -770,6 +770,8 @@ fn init_ring() {
     set!(free_writes, 0);
     set!(stable_only, 0);
     set!(placed, [0; nativeres_core::psp_copy::STABILITY_WORDS]);
+    set!(drawn_generation, 0);
+    set!(drawn_copied, 0);
     copy::publish_stability();
     copy::publish_spans();
 
