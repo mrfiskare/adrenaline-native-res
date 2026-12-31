@@ -491,6 +491,10 @@ void kz_live_look(void) {
     for (uint32_t t = 0; t < KZ_THREADS; ++t) if (kz_phase_now[t] < KZ_PHASE_KINDS) ++phase_seen[t][kz_phase_now[t]];
 }
 void kz_live_looked(uint32_t to[KZ_THREADS][KZ_PHASE_KINDS]) { memcpy(to, phase_seen, sizeof phase_seen); memset(phase_seen, 0, sizeof phase_seen); }
+#else
+void kz_live_phase(uint32_t n) { (void)n; }
+void kz_live_look(void) {}
+void kz_live_looked(uint32_t to[KZ_THREADS][KZ_PHASE_KINDS]) { memset(to, 0, sizeof(uint32_t[KZ_THREADS][KZ_PHASE_KINDS])); }
 #endif
 
 int kz_live_draw(SceGxmContext *ctx, const void **pixels, uint32_t *number) {
@@ -511,7 +515,11 @@ int kz_live_draw(SceGxmContext *ctx, const void **pixels, uint32_t *number) {
     KzCounts c;
     const uint32_t a = now();
     s->issued = S.pictures;
+#ifdef KZ_UNMEASURED
+    const int peek = 0; /* only for the numbers' file, which the fast build doesn't write */
+#else
     const int peek = !S.peek && a - S.peek_last > 4000000u;
+#endif
     if (peek) { S.gave_at = a; S.gave_picture = S.pictures; S.peek_from = S.scene_value; S.peek = 1; sceKernelSignalSema(S.gave, 1); }
     /* Two of these are enough: the GPU was done with the picture before the last above. */
     int rc = kz_render_scene(&t, &m, &s->out, &s->stats, &c);

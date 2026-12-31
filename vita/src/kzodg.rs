@@ -564,10 +564,27 @@ unsafe fn dump_times() -> [u32; 4] {
     times
 }
 
+/// Adrenaline asks for 166 MHz at its start; a game's start may take it back.
+unsafe fn keep_xbar(mhz: i32) {
+    if mhz < 166 {
+        sys::scePowerSetGpuXbarClockFrequency(166);
+    }
+}
+
 /// Every few seconds a line of numbers, written to the card by this thread
 /// alone: nobody who draws or follows lists waits for the card. The first
 /// lines come every 5 seconds, later ones every 30.
+///
+/// The fast build (feature `kzodg-fast`) writes no numbers and no frames, and
+/// looks at nobody: only log.txt's new lines and the crossbar's clock are left.
 unsafe extern "C" fn report_thread(_args: u32, _argp: *mut c_void) -> i32 {
+    while cfg!(feature = "kzodg-fast") {
+        sys::sceKernelDelayThread(5_000_000);
+        if OPEN.load(Ordering::Acquire) {
+            keep_xbar(sys::scePowerGetGpuXbarClockFrequency());
+        }
+        user_log::save();
+    }
     let mut before = Numbers::default();
     let mut shown = 0;
     let mut lines = 0u32;
@@ -639,10 +656,7 @@ unsafe extern "C" fn report_thread(_args: u32, _argp: *mut c_void) -> i32 {
                     core::str::from_utf8(&bytes[..length]).unwrap_or(""), n.alphas,
                     sys::scePowerGetArmClockFrequency(), sys::scePowerGetGpuClockFrequency(), sys::scePowerGetBusClockFrequency(), xbar
                 ));
-                // Adrenaline asks for it at its start; a game's start may take it back.
-                if xbar < 166 {
-                    sys::scePowerSetGpuXbarClockFrequency(166);
-                }
+                keep_xbar(xbar);
                 lines += 1;
             }
             before = n;
