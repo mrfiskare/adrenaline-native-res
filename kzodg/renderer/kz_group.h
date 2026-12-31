@@ -125,13 +125,6 @@ static inline uint32_t kz_part(uint32_t op) {
     return part;
 }
 
-static inline void kz_matrix(uint32_t *m, uint32_t *at, uint32_t n, uint32_t val, uint32_t bit, uint32_t *dirty) {
-    if (*at < n) {
-        if (m[*at] != val) { m[*at] = val; *dirty |= bit; }
-        ++*at;
-    }
-}
-
 /* Where the parts of a vertex are, 0xffff for one it lacks. */
 typedef struct { uint16_t weight, texcoord, color, normal, position; uint8_t unit[4]; } KzFormat; /* unit: bytes of a number: weight, texcoord, normal, position */
 
@@ -225,6 +218,37 @@ static inline void kz_mix(uint32_t vt, uint32_t size, const uint32_t *weights, c
 }
 
 #include "kz_curve.h"
+
+/* The numbers of a matrix come in a row, twelve at a time mostly, and are a third of many lists.
+ * `i`: the first of them; gives the last one that was taken. */
+static inline uint32_t kz_matrix_row(const uint32_t *list, uint32_t i, uint32_t words, uint32_t *m, uint32_t *at, uint32_t n, uint32_t bit, uint32_t *dirty) {
+    const uint32_t op = list[i] >> 24;
+    uint32_t k = *at, differs = 0;
+#ifdef __ARM_NEON
+    const uint32x4_t wanted = vdupq_n_u32(op << 24), number = vdupq_n_u32(0xffffffu);
+    while (k + 12u <= n && i + 12u <= words) {
+        __builtin_prefetch(list + i + KZ_LIST_AHEAD); __builtin_prefetch(list + i + KZ_LIST_AHEAD + 8u);
+        const uint32x4_t a = veorq_u32(vld1q_u32(list + i), wanted), b = veorq_u32(vld1q_u32(list + i + 4u), wanted), c = veorq_u32(vld1q_u32(list + i + 8u), wanted);
+        const uint32x4_t others = vbicq_u32(vorrq_u32(vorrq_u32(a, b), c), number);
+        const uint32x4_t change = vorrq_u32(vorrq_u32(veorq_u32(a, vld1q_u32(m + k)), veorq_u32(b, vld1q_u32(m + k + 4u))), veorq_u32(c, vld1q_u32(m + k + 8u)));
+        const uint32x2_t o = vorr_u32(vget_low_u32(others), vget_high_u32(others)), d = vorr_u32(vget_low_u32(change), vget_high_u32(change));
+        const uint64_t both = vget_lane_u64(vreinterpret_u64_u32(vpmax_u32(o, d)), 0); /* fetched once: that takes its time */
+        if ((uint32_t)both) break; /* fewer than twelve */
+        if (both >> 32) { differs = 1; vst1q_u32(m + k, a); vst1q_u32(m + k + 4u, b); vst1q_u32(m + k + 8u, c); }
+        k += 12u; i += 12u;
+    }
+    if (i == words || list[i] >> 24 != op) { *at = k; if (differs) *dirty |= bit; return i - 1u; }
+#endif
+    do {
+        if (!(i & 7u)) __builtin_prefetch(list + i + KZ_LIST_AHEAD);
+        const uint32_t val = list[i] & 0xffffffu;
+        if (k < n) { differs |= m[k] != val; m[k++] = val; }
+        ++i;
+    } while (i < words && list[i] >> 24 == op);
+    *at = k;
+    if (differs) *dirty |= bit;
+    return i - 1u;
+}
 
 /* A picture's states come again and again: half of them, in some games four of five. Each is
  * written once, a KiB that three cores read; the later groups point to it. */
@@ -361,11 +385,11 @@ static inline void kz_group(const uint32_t *list, uint32_t words, const uint8_t 
             case 0x3cu: st->view_idx = val & 15u; continue;
             case 0x3eu: st->proj_idx = val & 31u; continue;
             case 0x40u: st->tgen_idx = val & 15u; continue;
-            case 0x2bu: kz_matrix(st->bone, &st->bone_idx, 96u, val, KZ_BONE, &matrix_dirty); continue;
-            case 0x3bu: kz_matrix(st->world, &st->world_idx, 12u, val, KZ_WORLD, &matrix_dirty); continue;
-            case 0x3du: kz_matrix(st->view, &st->view_idx, 12u, val, KZ_VIEW, &matrix_dirty); continue;
-            case 0x3fu: kz_matrix(st->proj, &st->proj_idx, 16u, val, KZ_PROJ, &matrix_dirty); continue;
-            case 0x41u: kz_matrix(st->tgen, &st->tgen_idx, 12u, val, KZ_TGEN, &matrix_dirty); continue;
+            case 0x2bu: i = kz_matrix_row(list, i, words, st->bone, &st->bone_idx, 96u, KZ_BONE, &matrix_dirty); continue;
+            case 0x3bu: i = kz_matrix_row(list, i, words, st->world, &st->world_idx, 12u, KZ_WORLD, &matrix_dirty); continue;
+            case 0x3du: i = kz_matrix_row(list, i, words, st->view, &st->view_idx, 12u, KZ_VIEW, &matrix_dirty); continue;
+            case 0x3fu: i = kz_matrix_row(list, i, words, st->proj, &st->proj_idx, 16u, KZ_PROJ, &matrix_dirty); continue;
+            case 0x41u: i = kz_matrix_row(list, i, words, st->tgen, &st->tgen_idx, 12u, KZ_TGEN, &matrix_dirty); continue;
             case 0xeau: { /* it may change what later draws read */
                 const uint32_t *r = st->regs, bytes = val & 1u ? 4u : 2u;
                 if (stats->transfers == out->transfer_cap) { stats->overflow = 1; return; }
