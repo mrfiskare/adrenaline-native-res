@@ -58,6 +58,8 @@ typedef struct {
     float lit_by[2];                     /* the rest it was made of, but the world matrix */
     float depth[2];                      /* GXM's viewport: depth = depth[0] + depth[1] * z / w */
     float draw[20][4], light[37][4];
+    /* From the viewport and the projection to GXM's: the same for most draws of a picture. */
+    struct { uint32_t of[31]; float screen[4][4], range[2], depth[2], end; } eye;
 } KzVertex;
 
 static inline float kz_f24(uint32_t val) { uint32_t u = val << 8; float f; memcpy(&f, &u, 4); return f; }
@@ -405,10 +407,25 @@ static inline void kz_pixel(const uint32_t *r, uint32_t kind, KzPixel *p) { kz_p
 
 /* Rows of `a` times `b`; both as rows, `n` rows of a. The last row of a 3 row b is 0 0 0 1. */
 static inline void kz_rows(float (*to)[4], const float (*a)[4], unsigned n, const float (*b)[4]) {
+#ifdef __ARM_NEON /* in the same order: every bit comes out as below */
+    const float32x4_t b0 = vld1q_f32(b[0]), b1 = vld1q_f32(b[1]), b2 = vld1q_f32(b[2]), zero = vdupq_n_f32(0.0f);
+    const uint32x4_t last = vsetq_lane_u32(~0u, vdupq_n_u32(0u), 3);
+    for (unsigned i = 0; i < n; ++i) {
+        const float32x4_t by = vld1q_f32(a[i]);
+        const float32x4_t sum = vmlaq_lane_f32(vmlaq_lane_f32(vmulq_lane_f32(b0, vget_low_f32(by), 0), b1, vget_low_f32(by), 1), b2, vget_high_f32(by), 0);
+        vst1q_f32(to[i], vaddq_f32(sum, vbslq_f32(last, by, zero)));
+    }
+    return;
+#endif
     for (unsigned i = 0; i < n; ++i) for (unsigned c = 0; c < 4u; ++c)
         to[i][c] = a[i][0] * b[0][c] + a[i][1] * b[1][c] + a[i][2] * b[2][c] + (c == 3u ? a[i][3] : 0.0f);
 }
 static inline void kz_rows3(float (*to)[4], const uint32_t *m) {
+#ifdef __ARM_NEON
+    const uint32x4x3_t rows = vld3q_u32(m);
+    for (unsigned r = 0; r < 3u; ++r) vst1q_f32(to[r], vreinterpretq_f32_u32(vshlq_n_u32(rows.val[r], 8)));
+    return;
+#endif
     for (unsigned r = 0; r < 3u; ++r) for (unsigned c = 0; c < 4u; ++c) to[r][c] = kz_f24(m[3u * c + r]);
 }
 
@@ -537,28 +554,37 @@ static inline void kz_vertex(const uint32_t *r, const uint32_t *m, const KzPixel
             d[2][2] *= 0.5f; d[2][3] = -0.5f; d[12][3] = 0.5f; v->depth[1] *= 2.0f;
         }
     } else {
-        float proj[4][4], screen[4][4], pv[4][4];
+        float pv[4][4];
         const uint32_t *pm = m + 24;
-        for (unsigned a = 0; a < 4u; ++a) for (unsigned c = 0; c < 4u; ++c) proj[a][c] = kz_f24(pm[4u * c + a]);
-        /* The viewport goes into the matrix: GXM's own stays the whole picture. */
-        const float sx = kz_f24(r[0x42]) / hx, sy = -kz_f24(r[0x43]) / hy;
-        float sz = kz_f24(r[0x44]) / 65535.0f;
-        const float cx = (kz_f24(r[0x45]) - (float)(r[0x4c] & 0xffffu) / 16.0f) / hx - 1.0f;
-        const float cy = 1.0f - (kz_f24(r[0x46]) - (float)(r[0x4d] & 0xffffu) / 16.0f) / hy;
-        float cz = kz_f24(r[0x47]) / 65535.0f;
-        float range[2];
-        /* All there is between the near and the far plane lies beyond one end of the depths
-         * (skies): with clipping on, the PSP holds all of it at that end. */
-        if ((r[0x1c] & 1u) && fabsf(cz) >= fabsf(sz)) {
-            if (cz - fabsf(sz) >= 1.0f) { cz = 1.0f; sz = 0.0f; } else if (cz + fabsf(sz) <= 0.0f) cz = sz = 0.0f;
+        uint32_t of[31];
+        memcpy(of, pm, 64); memcpy(of + 16, r + 0x42, 24); memcpy(of + 22, &hx, 4); memcpy(of + 23, &hy, 4);
+        of[24] = r[0x4c]; of[25] = r[0x4d]; of[26] = r[0x1c]; of[27] = r[0xd6]; of[28] = r[0xd7]; of[29] = v->turned; of[30] = 1u;
+        if (kz_other(of, v->eye.of, 31u)) {
+            float proj[4][4];
+            for (unsigned a = 0; a < 4u; ++a) for (unsigned c = 0; c < 4u; ++c) proj[a][c] = kz_f24(pm[4u * c + a]);
+            /* The viewport goes into the matrix: GXM's own stays the whole picture. */
+            const float sx = kz_f24(r[0x42]) / hx, sy = -kz_f24(r[0x43]) / hy;
+            float sz = kz_f24(r[0x44]) / 65535.0f;
+            const float cx = (kz_f24(r[0x45]) - (float)(r[0x4c] & 0xffffu) / 16.0f) / hx - 1.0f;
+            const float cy = 1.0f - (kz_f24(r[0x46]) - (float)(r[0x4d] & 0xffffu) / 16.0f) / hy;
+            float cz = kz_f24(r[0x47]) / 65535.0f;
+            /* All there is between the near and the far plane lies beyond one end of the depths
+             * (skies): with clipping on, the PSP holds all of it at that end. */
+            if ((r[0x1c] & 1u) && fabsf(cz) >= fabsf(sz)) {
+                if (cz - fabsf(sz) >= 1.0f) { cz = 1.0f; sz = 0.0f; } else if (cz + fabsf(sz) <= 0.0f) cz = sz = 0.0f;
+            }
+            kz_depth(r, sz, cz, proj[3][0] == 0.0f && proj[3][1] == 0.0f && proj[3][2] == 0.0f, v, v->eye.range);
+            for (unsigned c = 0; c < 4u; ++c) {
+                v->eye.screen[0][c] = sx * proj[0][c] + cx * proj[3][c];
+                v->eye.screen[1][c] = sy * proj[1][c] + cy * proj[3][c];
+                v->eye.screen[2][c] = (sz * proj[2][c] + (cz - v->eye.range[0]) * proj[3][c]) / v->eye.range[1];
+                v->eye.screen[3][c] = proj[3][c];
+            }
+            memcpy(v->eye.depth, v->depth, sizeof v->depth); v->eye.end = d[12][3];
+            memcpy(v->eye.of, of, sizeof of);
         }
-        kz_depth(r, sz, cz, proj[3][0] == 0.0f && proj[3][1] == 0.0f && proj[3][2] == 0.0f, v, range);
-        for (unsigned c = 0; c < 4u; ++c) {
-            screen[0][c] = sx * proj[0][c] + cx * proj[3][c];
-            screen[1][c] = sy * proj[1][c] + cy * proj[3][c];
-            screen[2][c] = (sz * proj[2][c] + (cz - range[0]) * proj[3][c]) / range[1];
-            screen[3][c] = proj[3][c];
-        }
+        const float (*const screen)[4] = (const float (*)[4])v->eye.screen;
+        v->depth[0] = v->eye.depth[0]; v->depth[1] = v->eye.depth[1]; d[12][3] = v->eye.end;
         /* The PSP compares 16 bit depths: a surface drawn once more, through another
          * matrix, is the same there. Ours would differ by its last bits, so what comes
          * later is ahead by up to half of one of the PSP's steps. In sixteenths: less than
@@ -566,12 +592,12 @@ static inline void kz_vertex(const uint32_t *r, const uint32_t *m, const KzPixel
          * exactly the same without it. "Equal" writes no depth of its own and is given the
          * whole half step (kz_late): its triangles may be the other kind near the eye (KzGroup.near). */
         const uint32_t func = kz_depth_func(r, p, vt);
-        const float ahead = floorf(v->late * 16.0f) / 16.0f;
-        const float lead = func != 5u && func != 7u ? 0.0f : (func == 5u ? -1.0f : 1.0f) * ahead / 131070.0f;
-        for (unsigned c = 0; c < 4u; ++c) screen[2][c] += lead / range[1] * proj[3][c];
+        const float ahead = (float)(uint32_t)(v->late * 16.0f) / 16.0f; /* late: 0..1 */
+        const float lead = func != 5u && func != 7u ? 0.0f : (func == 5u ? -1.0f : 1.0f) * ahead / 131070.0f, step = lead / v->eye.range[1];
         kz_rows3(world, m); kz_rows3(view, m + 12);
         kz_rows(vw, (const float (*)[4])view, 3u, (const float (*)[4])world);
-        for (unsigned a = 0; a < 4u; ++a) for (unsigned c = 0; c < 4u; ++c) pv[a][c] = screen[a][c];
+        memcpy(pv, screen, sizeof pv);
+        for (unsigned c = 0; c < 4u; ++c) pv[2][c] += step * screen[3][c];
         kz_rows(d, (const float (*)[4])pv, 4u, (const float (*)[4])vw);
     }
     d[4][3] = 1.0f;

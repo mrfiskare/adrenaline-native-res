@@ -32,7 +32,7 @@ static struct {
     SceGxmShaderPatcherId vid[96], fid[KZ_PROGRAMS];
     Fragment fragments[FRAGMENTS];
     Vertex vertices[VERTICES];
-    unsigned nvertices;
+    unsigned nvertices; uint8_t last_vertex[64]; /* by what was asked for */
     int slot[KZ_PROGRAMS][KZ_UNIFORMS];
     Texture textures[TEXTURES];
     Palette palettes[PALETTES];
@@ -322,13 +322,13 @@ static int texture_made(Events *e, const uint32_t *r, int check, SceGxmTexture *
 }
 
 static int texture(Events *e, const uint32_t *r, int check, SceGxmTexture *to) {
-    uint32_t key[MEMO_WORDS] = { 0 }, h = 0, own = 0, n = 0;
+    uint32_t key[MEMO_WORDS], h = 0, own = 0, n = 0; /* its first words say how many there are */
     const uint32_t levels = r[0xc6] & 4u ? (r[0xc2] >> 16 & 7u) + 1u : 1u;
     for (uint32_t i = 0; i < 7u; ++i) key[n++] = r[0xc2 + i];
     if ((r[0xc3] & 15u) >= 4u && (r[0xc3] & 15u) <= 7u) {
         key[n] = r[KZ_CLUT_LOW]; key[n + 1u] = r[KZ_CLUT_HIGH];
         own |= (r[KZ_CLUT_HIGH] >> 16 & 15u) < 8u;
-    }
+    } else key[n] = key[n + 1u] = 0;
     n += 2u;
     for (uint32_t i = 0; i < levels; ++i) {
         key[n++] = r[0xa0 + i]; key[n++] = r[0xa8 + i]; key[n++] = r[0xb8 + i];
@@ -336,7 +336,7 @@ static int texture(Events *e, const uint32_t *r, int check, SceGxmTexture *to) {
     }
     for (uint32_t i = 0; i < n; ++i) h = (h ^ key[i]) * 0x9e3779b1u ^ h >> 15;
     Memo *m = &R.memo[(h ^ h >> 16) & (MEMO - 1u)];
-    if (m->scene == R.scene && (!own || (m->change == R.change && m->transfer == e->transfer)) && !kz_other(m->key, key, sizeof key / 4u)) {
+    if (m->scene == R.scene && (!own || (m->change == R.change && m->transfer == e->transfer)) && !kz_other(m->key, key, n)) {
         *to = m->made;
         ++e->counts->remembered;
         return 0;
@@ -346,7 +346,7 @@ static int texture(Events *e, const uint32_t *r, int check, SceGxmTexture *to) {
     if (KZ_TRYING(KZ_TRY_SMALL)) return sceGxmTextureInitLinear(to, R.texels, SCE_GXM_TEXTURE_FORMAT_U8U8U8U8_ABGR, 8, 8, 0);
     if (KZ_TRYING(KZ_TRY_POINT)) { sceGxmTextureSetMinFilter(to, SCE_GXM_TEXTURE_FILTER_POINT); sceGxmTextureSetMagFilter(to, SCE_GXM_TEXTURE_FILTER_POINT); }
     e->counts->missing |= kz_texture_missing(r);
-    memcpy(m->key, key, sizeof key);
+    memcpy(m->key, key, n * 4u);
     m->scene = R.scene; m->change = R.change; m->transfer = e->transfer; m->made = *to;
     return 0;
 }
@@ -405,8 +405,10 @@ static SceGxmFragmentProgram *fragment(const KzPixel *p, int *uniforms, int *rc)
 
 static const Vertex *vertex(uint32_t vtype, uint32_t step, const KzVertex *kv, int *rc) {
     const uint32_t vt = vtype & 0x81c7ffu, variant = kv->lights * 12u + (kv->bones == 1u ? 0u : kv->bones == 4u ? 4u : 8u) + kv->narrow * 2u + kv->texgen + kv->clip * 48u;
+    uint8_t *const last = &R.last_vertex[((vt ^ step << 5 ^ variant << 13) * 0x9e3779b1u) >> 26];
+    if (*last < R.nvertices && R.vertices[*last].vtype == vt && R.vertices[*last].step == step && R.vertices[*last].variant == variant) return &R.vertices[*last];
     for (unsigned i = 0; i < R.nvertices; ++i)
-        if (R.vertices[i].vtype == vt && R.vertices[i].step == step && R.vertices[i].variant == variant) return &R.vertices[i];
+        if (R.vertices[i].vtype == vt && R.vertices[i].step == step && R.vertices[i].variant == variant) { *last = (uint8_t)i; return &R.vertices[i]; }
     if (R.nvertices == VERTICES) { *rc = -21; return NULL; }
     const SceGxmProgram *program = (const SceGxmProgram *)kz_vertex_bins[variant];
     if (!R.vid[variant] && (*rc = sceGxmShaderPatcherRegisterProgram(R.patcher, program, &R.vid[variant])) != 0) return NULL;
@@ -920,6 +922,12 @@ int kz_render_scene(const KzTarget *to, const KzMemory *mem, const KzOut *out, c
         const KzGroup *g = &out->groups[i];
         const uint32_t again = pass;
         kz_render_at[0] = i; kz_render_at[1] = 1;
+        if (i + 4u < stats->groups) { /* what another core wrote is far away */
+            __builtin_prefetch(g + 5);
+            if (g[3].state != g[2].state) for (uint32_t k = 0xa0; k < KZ_POOL_STATE; k += 8u) __builtin_prefetch(out->pool + g[3].state + k);
+            if (g[2].state != g[1].state) for (uint32_t k = 0x10; k < 0x60u; k += 8u) __builtin_prefetch(out->pool + g[2].state + k);
+            if (g[2].matrices != g[1].matrices) for (uint32_t k = 0; k < 40u; k += 8u) __builtin_prefetch(out->pool + g[2].matrices + k);
+        }
         pass = 0;
         if (again) todo |= KZ_PIXEL;
         todo |= g->changed; /* what no draw has taken up yet, also from groups left out */
