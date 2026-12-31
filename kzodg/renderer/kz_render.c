@@ -998,7 +998,7 @@ int kz_render_scene(const KzTarget *to, const KzMemory *mem, const KzOut *out, c
                 break;
             }
         }
-        sceGxmDepthStencilSurfaceSetBackgroundDepth(&deep, 0.5f * d + (turned ? 0.5f : 0.0f));
+        sceGxmDepthStencilSurfaceSetBackgroundDepth(&deep, 0.5f * d + kz_depth_place(turned));
         break;
     }
     /* One that is left for others and gone on with needs its depth and stencil again. */
@@ -1141,7 +1141,7 @@ int kz_render_scene(const KzTarget *to, const KzMemory *mem, const KzOut *out, c
                 canvas_depth = to->canvases->depth;
                 const uint32_t valid_w = (plan->wide[target_c] + 31u) & ~31u, valid_h = (plan->high[target_c] + 31u) & ~31u; /* whole tiles */
                 const SceGxmValidRegion valid = { (valid_w < KZ_CANVAS_W ? valid_w : KZ_CANVAS_W) - 1u, (valid_h < KZ_CANVAS_H ? valid_h : KZ_CANVAS_H) - 1u };
-                sceGxmDepthStencilSurfaceSetBackgroundDepth(&canvas_depth, 0.5f * d + (turned ? 0.5f : 0.0f));
+                sceGxmDepthStencilSurfaceSetBackgroundDepth(&canvas_depth, 0.5f * d + kz_depth_place(turned));
                 if (sceGxmBeginScene(ctx, 0, to->canvases->rt, &valid, NULL, NULL, &to->canvases->surface[target_c], &canvas_depth) != 0
                     && (rc = sceGxmBeginScene(ctx, 0, to->canvases->rt, NULL, NULL, NULL, &to->canvases->surface[target_c], &canvas_depth)) != 0) return rc;
                 sceGxmSetViewport(ctx, place[0], place[0], place[1], -place[1], 0.5f, 0.5f);
@@ -1283,7 +1283,7 @@ int kz_render_scene(const KzTarget *to, const KzMemory *mem, const KzOut *out, c
                 p.fix = 1; p.op = KZ_OP_ADD; p.src = KZ_F_DST_COLOR; p.dst = KZ_F_ONE;
                 p.depth_write = p.s_write = 0;
             }
-            if (p.own == 3u) { p.uniform[7][3] = turned ? -p.uniform[7][0] : 0.0f; p.uniform[7][0] *= 2.0f; } /* as kz_depth() places it */
+            if (p.own == 3u) { p.uniform[7][0] *= 2.0f; p.uniform[7][3] = -p.uniform[7][0] * kz_depth_place(turned); } /* as kz_depth() places it */
             if (p.lod && p.uniform[4][1] != 0.0f) p.uniform[4][1] = flat ? -1.0f : 1.0f; /* it gets 1 / w */
             c->missing |= p.missing;
             if (side) p.alpha = p.clear_stencil ? 2u : 1u;

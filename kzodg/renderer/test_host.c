@@ -101,7 +101,7 @@ static void places(void) { /* model to screen, against the GE's steps one by one
         for (int i = 0; i < 4; ++i) g[i] = v.draw[i][0] * at[0] + v.draw[i][1] * at[1] + v.draw[i][2] * at[2] + v.draw[i][3];
         if (fabsf(c[3]) < 0.05f) continue;
         const float x = 240 * c[0] / c[3] + 2048 - 1808, y = -136 * c[1] / c[3] + 2048 - 1912, z = -32767 * c[2] / c[3] + 32767;
-        const float gx = 240 + 240 * g[0] / g[3], gy = 136 - 136 * g[1] / g[3], gz = (v.depth[0] + v.depth[1] * g[2] / g[3] - (round & 1 ? 0.5f : 0.0f)) * 131070;
+        const float gx = 240 + 240 * g[0] / g[3], gy = 136 - 136 * g[1] / g[3], gz = (v.depth[0] + v.depth[1] * g[2] / g[3] - kz_depth_place(round & 1)) * 131070;
         const float near = 0.02f + 0.0002f * (fabsf(x) + fabsf(y));
         if (fabsf(x - gx) > near || fabsf(y - gy) > near || fabsf(z - gz) > 1.0f + 0.001f * fabsf(z)) { printf("%f %f %f, %f %f %f\n", x, y, z, gx, gy, gz); assert(0); }
         const float fog = (e[2] + 5) * 0.125f, gf = v.draw[4][0] * at[0] + v.draw[4][1] * at[1] + v.draw[4][2] * at[2] + v.draw[4][3];

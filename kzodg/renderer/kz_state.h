@@ -441,6 +441,9 @@ static inline void kz_rows3(float (*to)[4], const uint32_t *m) {
  * held at the end after all, by the vertex.
  * scale, center: depth 0..1 = center + scale * z / w; range: the same for the clip space
  * made here, in the PSP's depths. */
+/* All depths are two steps of the PSP's further from the near plane than said above: room for a
+ * range that is a step wider and for the lead (kz_vertex). The viewport must not go past 0 or 1. */
+static inline float kz_depth_place(int turned) { return turned ? 0.5f - 1.0f / 65535.0f : 1.0f / 65535.0f; }
 #define KZ_FAR_OFF 1e10f /* a z / w that nothing reaches */
 static inline void kz_depth(const uint32_t *r, float scale, float center, int flat, KzVertex *v, float *range) {
     const uint32_t min = r[0xd6] & 0xffffu, max = r[0xd7] & 0xffffu, keeps = r[0x1c] & 1u;
@@ -450,12 +453,14 @@ static inline void kz_depth(const uint32_t *r, float scale, float center, int fl
     if (keeps && max == 65535u) hi = 1.99f;
     if (keeps && scale > 0.0f && near > lo) lo = near;
     if (keeps && scale < 0.0f && near < hi) hi = near;
-    if (hi - lo < 1.0f / 65535.0f) { const float half = 0.5f / 65535.0f; lo -= half; hi += half; }
+    /* A step more at both ends: what lies flat on the near plane (many a HUD) would be cut by a
+     * rounding error, or by its lead over what came before it (kz_vertex). */
+    lo -= 1.0f / 65535.0f; hi += 1.0f / 65535.0f;
     /* The near plane is GXM's -1; the end that is kept lies on the other side. */
     const int turned = scale < 0.0f;
     range[0] = (lo + hi) * 0.5f;
     range[1] = (hi - lo) * (turned ? -0.5f : 0.5f);
-    v->depth[0] = 0.5f * range[0] + (v->turned ? 0.5f : 0.0f); v->depth[1] = 0.5f * range[1];
+    v->depth[0] = 0.5f * range[0] + kz_depth_place(v->turned); v->depth[1] = 0.5f * range[1];
     if (keeps && (turned ? !min : max == 65535u)) v->draw[12][3] = flat ? ((turned ? 0.0f : 1.0f) - range[0]) / range[1] : 1.0f - 1e-6f;
 }
 
@@ -536,7 +541,7 @@ static inline void kz_vertex(const uint32_t *r, const uint32_t *m, const KzPixel
     v->lights = 0;
     v->clip = p->clip || (!through && (v->cut || kz_depth_cuts(r)));
     v->draw_vectors = v->texgen ? 20u : v->clip ? 19u : 14u;
-    v->depth[0] = v->turned ? 0.75f : 0.25f; v->depth[1] = 0.25f;
+    v->depth[0] = 0.25f + kz_depth_place(v->turned); v->depth[1] = 0.25f;
     d[12][3] = KZ_FAR_OFF; d[11][3] = -KZ_FAR_OFF; /* no end of the depth range within reach */
     v->same_light = 0;
 
@@ -554,7 +559,6 @@ static inline void kz_vertex(const uint32_t *r, const uint32_t *m, const KzPixel
             d[2][2] *= 0.5f; d[2][3] = -0.5f; d[12][3] = 0.5f; v->depth[1] *= 2.0f;
         }
     } else {
-        float pv[4][4];
         const uint32_t *pm = m + 24;
         uint32_t of[31];
         memcpy(of, pm, 64); memcpy(of + 16, r + 0x42, 24); memcpy(of + 22, &hx, 4); memcpy(of + 23, &hy, 4);
@@ -585,21 +589,20 @@ static inline void kz_vertex(const uint32_t *r, const uint32_t *m, const KzPixel
         }
         const float (*const screen)[4] = (const float (*)[4])v->eye.screen;
         v->depth[0] = v->eye.depth[0]; v->depth[1] = v->eye.depth[1]; d[12][3] = v->eye.end;
-        /* The PSP compares 16 bit depths: a surface drawn once more, through another
-         * matrix, is the same there. Ours would differ by its last bits, so what comes
-         * later is ahead by up to half of one of the PSP's steps. In sixteenths: less than
-         * a depth buffer's bits would only be rounding, and set neighbours apart that are
-         * exactly the same without it. "Equal" writes no depth of its own and is given the
-         * whole half step (kz_late): its triangles may be the other kind near the eye (KzGroup.near). */
-        const uint32_t func = kz_depth_func(r, p, vt);
-        const float ahead = (float)(uint32_t)(v->late * 16.0f) / 16.0f; /* late: 0..1 */
-        const float lead = func != 5u && func != 7u ? 0.0f : (func == 5u ? -1.0f : 1.0f) * ahead / 131070.0f, step = lead / v->eye.range[1];
         kz_rows3(world, m); kz_rows3(view, m + 12);
         kz_rows(vw, (const float (*)[4])view, 3u, (const float (*)[4])world);
-        memcpy(pv, screen, sizeof pv);
-        for (unsigned c = 0; c < 4u; ++c) pv[2][c] += step * screen[3][c];
-        kz_rows(d, (const float (*)[4])pv, 4u, (const float (*)[4])vw);
+        kz_rows(d, screen, 4u, (const float (*)[4])vw);
     }
+    /* The PSP compares 16 bit depths: a surface drawn once more, through another
+     * matrix, is the same there. Ours would differ by its last bits, so what comes
+     * later is ahead by up to half of one of the PSP's steps. In 32nds: less than
+     * a depth buffer's bits would only be rounding, and set neighbours apart that are
+     * exactly the same without it. "Equal" writes no depth of its own and is given the
+     * whole half step (kz_late): its triangles may be the other kind near the eye (KzGroup.near). */
+    const uint32_t func = kz_depth_func(r, p, vt);
+    const float ahead = (float)(uint32_t)(v->late * 32.0f) / 32.0f; /* late: 0..1 */
+    const float lead = func != 5u && func != 7u ? 0.0f : (func == 5u ? -1.0f : 1.0f) * ahead / 131070.0f;
+    v->depth[0] += 0.5f * lead; /* not in the matrix: that would round every corner another way, by more than this */
     d[4][3] = 1.0f;
     if (!through && (r[0x1f] & 1u)) {
         const float end = kz_f24(r[0xcd]), slope = kz_f24(r[0xce]);
