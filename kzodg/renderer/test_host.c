@@ -790,8 +790,136 @@ static void side_stencil(void) {
     assert(p.passes == 3u && !p.pass[1].store_alpha);
 }
 
+static void side_format_mismatch(void) {
+    assert(sizeof(KzPass) == 328u);
+    float look[4];
+    uint32_t r[256] = { 0 };
+    /* Shifted mask green channel (Ford Racing: psm=0, fmt=6, sh=3, mask=0xfc). */
+    r[0xc3] = 6u; r[0xc5] = 3u << 2 | 0xfcu << 8; r[0xa8] = 256u;
+    assert(kz_channel(0u, r, look) == 1 && look[0] == 0.0f && fabsf(look[1] - 252.0f / 256.0f) < 1e-6f && look[2] == 0.0f && fabsf(look[3] - 0.5f / 256.0f) < 1e-6f);
+    assert(kz_beside_look(0u, 256u, r, look) == 1);
+    /* Top-channel mask (psm=0, fmt=6, sh=11, mask=0xff -> blue 11..16). */
+    r[0xc5] = 11u << 2 | 0xffu << 8;
+    assert(kz_channel(0u, r, look) == 1 && look[2] > 0.0f);
+    /* Cross-channel spill (psm=0, fmt=6, sh=5, mask=0xff -> green+blue) must stay rejected. */
+    r[0xc5] = 5u << 2 | 0xffu << 8;
+    assert(kz_channel(0u, r, look) == 0 && kz_beside_look(0u, 256u, r, look) == 0);
+    /* Upper byte via fmt=6, width==stride, sh=8, mask=0xff (Kurohyou 2). */
+    r[0xc5] = 8u << 2 | 0xffu << 8; r[0xa8] = 512u;
+    assert(kz_beside_look(0u, 512u, r, look) == 2);
+    /* Alpha channel via kz_beside_look (Split/Second psm=2 sh=12 mask=0xf; psm=3 sh=24 mask=0xff). */
+    r[0xc3] = 6u; r[0xc5] = 12u << 2 | 0x0fu << 8; r[0xa8] = 64u;
+    assert(kz_channel(2u, r, look) == 0 && kz_beside_look(2u, 64u, r, look) == 3 && fabsf(look[0] - 255.0f / 4096.0f) < 1e-6f && look[1] == 0.0f && look[2] == 0.0f);
+    r[0xc3] = 7u; r[0xc5] = 24u << 2 | 0xffu << 8; r[0xa8] = 64u;
+    assert(kz_channel(3u, r, look) == 0 && kz_beside_look(3u, 64u, r, look) == 3 && fabsf(look[0] - 255.0f / 256.0f) < 1e-6f);
+    /* alpha_pack promotion: psm=2 side pass followed by psm=0 cm=0x0fffff on same target/stride. */
+    static KzPlan p; static KzUploads u;
+    uint32_t l[64], n = 0;
+    l[n++] = 0x9c000000u | 0x044000u; l[n++] = 0x9d040200u; l[n++] = 0xd2000001u; l[n++] = 0xd5043ddfu; l[n++] = 0xe8000000u; l[n++] = 0x04060002u;
+    l[n++] = 0x9c000000u | 0x1bc000u; l[n++] = 0x9d040040u; l[n++] = 0xd2000002u; l[n++] = 0xd500fc3fu; l[n++] = 0xe8000000u; l[n++] = 0x04060002u;
+    l[n++] = 0xd2000000u; l[n++] = 0xe80fffffu; l[n++] = 0x04060002u;
+    l[n++] = 0x9c000000u | 0x044000u; l[n++] = 0x9d040200u; l[n++] = 0xd2000001u; l[n++] = 0xd5043ddfu; l[n++] = 0xe8000000u;
+    l[n++] = 0x1e000001u; l[n++] = 0xa01bc000u; l[n++] = 0xa8040040u; l[n++] = 0xc3000002u; l[n++] = 0xb8000606u; l[n++] = 0x04060002u;
+    kz_plan(&p, &u, l, n, 0x044000u, NULL);
+    assert(p.passes == 4u && p.pass[2].kind == 1u && p.pass[2].psm == 2u && p.pass[2].wanted && p.pass[2].canvas == p.pass[1].canvas);
+    assert(p.pass[2].copy_from < KZ_CANVASES && p.pass[2].copy_from != p.pass[2].canvas && p.pass[3].read[0].from == 2u);
+    /* Negative: psm=0 with full RGB write (cm=0) must NOT be promoted. */
+    l[13] = 0xe8000000u;
+    kz_plan(&p, &u, l, n, 0x044000u, NULL);
+    assert(p.passes == 4u && p.pass[2].kind == 0u && p.pass[2].psm == 0u);
+}
+
+static void side_self_read(void) {
+    static KzPlan p; static KzUploads u;
+    uint32_t l[96], n;
+    /* Resistance Retribution: side pass writes 0xd4000 (psm=1, st=128) then reads it as fmt=5 tw=256. */
+    n = 0;
+    l[n++] = 0x9c000000u | 0x000000u; l[n++] = 0x9d040200u; l[n++] = 0xd2000001u; l[n++] = 0xd5043ddfu; l[n++] = 0x04060002u;
+    l[n++] = 0x9c000000u | 0x0d4000u; l[n++] = 0x9d040080u; l[n++] = 0xd2000001u; l[n++] = 0xd5043ddfu; l[n++] = 0x04060002u;
+    l[n++] = 0x1e000001u; l[n++] = 0xa00d4000u; l[n++] = 0xa8040100u; l[n++] = 0xc3000005u; l[n++] = 0xc500ff03u; l[n++] = 0xb8000808u; l[n++] = 0x04060002u;
+    l[n++] = 0x9c000000u | 0x000000u; l[n++] = 0x9d040200u; l[n++] = 0xd2000001u; l[n++] = 0xa00d4000u; l[n++] = 0xa8040080u; l[n++] = 0xc3000001u; l[n++] = 0x04060002u;
+    kz_plan(&p, &u, l, n, 0x000000u, NULL);
+    assert(p.passes == 4u && p.pass[2].kind == 2u && p.pass[2].copy_from == 1u && p.pass[2].read[0].from == 1u && p.pass[2].canvas != p.pass[1].canvas);
+    /* Ford Racing: side pass writes 0x88000 (psm=3, st=256), then reads G (sh=8) x2 and R (sh=0) x2 with cm=00ffff.
+     * Must split exactly once (not 4 times). */
+    n = 0;
+    l[n++] = 0x9c000000u | 0x044000u; l[n++] = 0x9d040200u; l[n++] = 0xd2000000u; l[n++] = 0xd5043ddfu; l[n++] = 0x04060002u;
+    l[n++] = 0x9c000000u | 0x088000u; l[n++] = 0x9d040100u; l[n++] = 0xd2000003u; l[n++] = 0xd5021cefu; l[n++] = 0xe8000000u; l[n++] = 0x04060002u;
+    l[n++] = 0x1e000001u; l[n++] = 0xa0088000u; l[n++] = 0xa8040100u; l[n++] = 0xc3000007u; l[n++] = 0xb8000808u; l[n++] = 0xe800ffffu;
+    l[n++] = 0xc500ff23u; l[n++] = 0x04060002u; l[n++] = 0x04060002u;
+    l[n++] = 0xc500ff03u; l[n++] = 0x04060002u; l[n++] = 0x04060002u;
+    l[n++] = 0x9c000000u | 0x044000u; l[n++] = 0x9d040200u; l[n++] = 0xd2000000u; l[n++] = 0xa0088000u; l[n++] = 0xa8040100u; l[n++] = 0xc3000003u; l[n++] = 0xe8000000u; l[n++] = 0x04060002u;
+    kz_plan(&p, &u, l, n, 0x044000u, NULL);
+    assert(p.passes == 4u && p.pass[2].kind == 2u && p.pass[2].copy_from == 1u && p.pass[2].read[0].from == 1u && p.pass[3].main);
+    /* God of War negative test: p1 writes 0x162600, p2 writes 0x162400 with all draws reading 0x162600 -> 0 splits. */
+    n = 0;
+    l[n++] = 0x9c000000u | 0x08c000u; l[n++] = 0x9d040200u; l[n++] = 0xd2000003u; l[n++] = 0xd5043ddfu; l[n++] = 0x04060002u;
+    l[n++] = 0x9c000000u | 0x162600u; l[n++] = 0x9d040200u; l[n++] = 0xd2000003u; l[n++] = 0x04060002u;
+    l[n++] = 0x9c000000u | 0x162400u; l[n++] = 0x1e000001u; l[n++] = 0xa0162600u; l[n++] = 0xa8040200u; l[n++] = 0xc3000003u; l[n++] = 0xb8000909u;
+    l[n++] = 0x21000001u; l[n++] = 0xdf0000aau; l[n++] = 0xe0555555u; l[n++] = 0xe1555555u;
+    l[n++] = 0x04060002u; l[n++] = 0x04060002u; l[n++] = 0x04060002u;
+    l[n++] = 0x9c000000u | 0x08c000u; l[n++] = 0xa0162400u; l[n++] = 0x04060002u;
+    kz_plan(&p, &u, l, n, 0x08c000u, NULL);
+    assert(p.passes == 4u && p.pass[2].kind == 0u && p.pass[2].read[0].from == 1u);
+    /* Stencil-pass guard: side pass with stencil op reading itself must NOT split. */
+    n = 0;
+    l[n++] = 0x9c000000u | 0x088000u; l[n++] = 0x9d040200u; l[n++] = 0xd2000003u; l[n++] = 0xd5043ddfu; l[n++] = 0x04060002u;
+    l[n++] = 0x9c000000u | 0x110000u; l[n++] = 0x9d040100u; l[n++] = 0xd2000003u;
+    l[n++] = 0x24000001u; l[n++] = 0xdd020000u; l[n++] = 0xe9000000u; l[n++] = 0x04060002u;
+    l[n++] = 0x1e000001u; l[n++] = 0xa0110000u; l[n++] = 0xa8040100u; l[n++] = 0xc3000003u; l[n++] = 0xb8000808u; l[n++] = 0x04060002u;
+    l[n++] = 0x9c000000u | 0x088000u; l[n++] = 0x9d040200u; l[n++] = 0x24000000u; l[n++] = 0xa0110000u; l[n++] = 0xa8040100u; l[n++] = 0x04060002u;
+    kz_plan(&p, &u, l, n, 0x088000u, NULL);
+    assert(p.passes == 3u && p.pass[1].stencil && p.pass[1].kind == 0u);
+    /* Feedback-blend split: two consecutive self-reads with 0 < fixB < 1 split into two kind=2 passes. */
+    n = 0;
+    l[n++] = 0x9c000000u | 0x000000u; l[n++] = 0x9d040200u; l[n++] = 0xd2000003u; l[n++] = 0xd5043ddfu; l[n++] = 0x04060002u;
+    l[n++] = 0x9c000000u | 0x088000u; l[n++] = 0x9d040100u; l[n++] = 0xd2000003u; l[n++] = 0x04060002u;
+    l[n++] = 0x1e000001u; l[n++] = 0xa0088000u; l[n++] = 0xa8040100u; l[n++] = 0xc3000003u; l[n++] = 0xb8000808u;
+    l[n++] = 0x21000001u; l[n++] = 0xdf0000aau; l[n++] = 0xe04b4b4bu; l[n++] = 0xe14b4b4bu; l[n++] = 0x04060002u; l[n++] = 0x04060002u;
+    l[n++] = 0x9c000000u | 0x000000u; l[n++] = 0x9d040200u; l[n++] = 0x21000000u; l[n++] = 0xa0088000u; l[n++] = 0xa8040100u; l[n++] = 0x04060002u;
+    kz_plan(&p, &u, l, n, 0x000000u, NULL);
+    assert(p.passes == 5u && p.pass[2].kind == 2u && p.pass[3].kind == 2u && p.pass[2].copy_from == 1u && p.pass[3].copy_from == 2u);
+}
+
+static void side_lower_row(void) {
+    static KzPlan p; static KzUploads u;
+    uint32_t l[96], n = 0, col = 0, row = 0, r[256] = { 0 };
+    /* Main pass 0x000000, side pass 1 at 0x154000 (psm=3, stride=256, 256x272), side pass 2 at 0x100000 (psm=2, stride=128, 128x64). */
+    l[n++] = 0x9c000000u | 0x000000u; l[n++] = 0x9d040200u; l[n++] = 0xd2000003u; l[n++] = 0xd5043ddfu; l[n++] = 0x04060002u;
+    l[n++] = 0x9c000000u | 0x154000u; l[n++] = 0x9d040100u; l[n++] = 0xd2000003u; l[n++] = 0xd5043cffu; l[n++] = 0x04060002u;
+    l[n++] = 0x9c000000u | 0x100000u; l[n++] = 0x9d040080u; l[n++] = 0xd2000002u; l[n++] = 0xd500fc7fu; l[n++] = 0x04060002u;
+    /* Main pass 3 reads: (row=128,col=0), (row=32,col=32), (row=272==KZ_CANVAS_H, rejected), (row=64==j->h, rejected). */
+    l[n++] = 0x9c000000u | 0x000000u; l[n++] = 0x9d040200u; l[n++] = 0xd2000003u;
+    l[n++] = 0x1e000001u; l[n++] = 0xa8040100u; l[n++] = 0xc3000003u; l[n++] = 0xb8000808u;
+    l[n++] = 0xa0174000u; l[n++] = 0x04060002u;
+    l[n++] = 0xa015c080u; l[n++] = 0x04060002u;
+    l[n++] = 0xa0198000u; l[n++] = 0x04060002u;
+    l[n++] = 0xa8040080u; l[n++] = 0xc3000002u; l[n++] = 0xa0104000u; l[n++] = 0x04060002u;
+    kz_plan(&p, &u, l, n, 0x000000u, NULL);
+    assert(p.passes == 4u && p.pass[1].h == 272u && p.pass[2].h == 64u);
+    r[0x1e] = 1u; r[0xa8] = 0x040100u; r[0xc3] = 3u;
+    r[0xa0] = 0x174000u;
+    assert(kz_plan_canvas_at(&p, 3u, r, &col, &row) == &p.pass[1] && col == 0u && row == 128u);
+    r[0xa0] = 0x15c080u;
+    assert(kz_plan_canvas_at(&p, 3u, r, &col, &row) == &p.pass[1] && col == 32u && row == 32u);
+    r[0xa0] = 0x198000u;
+    assert(kz_plan_canvas_at(&p, 3u, r, &col, &row) == NULL);
+    r[0xa8] = 0x040080u; r[0xc3] = 2u; r[0xa0] = 0x104000u;
+    assert(kz_plan_canvas_at(&p, 3u, r, &col, &row) == NULL);
+    /* WipEout row-0 preference: p1 at 0x110000 (h=272), p2 at 0x132000 (h=272), p3 at 0x110000 reading 0x132000
+     * must NOT self-split and must resolve read[0].from == 2 (row 0 of p2, not lower row of p1). */
+    n = 0;
+    l[n++] = 0x9c000000u | 0x088000u; l[n++] = 0x9d040200u; l[n++] = 0xd2000003u; l[n++] = 0xd5043ddfu; l[n++] = 0x04060002u;
+    l[n++] = 0x9c000000u | 0x110000u; l[n++] = 0x9d040100u; l[n++] = 0xd2000003u; l[n++] = 0xd5043ddfu; l[n++] = 0x04060002u;
+    l[n++] = 0x9c000000u | 0x132000u; l[n++] = 0x9d040100u; l[n++] = 0xd2000003u; l[n++] = 0x1e000001u; l[n++] = 0xa0110000u; l[n++] = 0xa8040100u; l[n++] = 0xc3000003u; l[n++] = 0xb8000808u; l[n++] = 0x04060002u;
+    l[n++] = 0x9c000000u | 0x110000u; l[n++] = 0x1e000000u; l[n++] = 0x04060002u; l[n++] = 0x1e000001u; l[n++] = 0xa0132000u; l[n++] = 0x04060002u;
+    l[n++] = 0x9c000000u | 0x088000u; l[n++] = 0x9d040200u; l[n++] = 0xa0110000u; l[n++] = 0xa8040100u; l[n++] = 0x04060002u;
+    kz_plan(&p, &u, l, n, 0x088000u, NULL);
+    assert(p.passes == 5u && p.pass[3].kind == 0u && p.pass[3].read[0].from == 2u);
+}
+
 int main(int n, char **a) {
-    textures(); fast(); sprites(); blends(); places(); parts(); steps(); curves(); lists(); keeps(); keeps_long(); passes(); copies(); side_stencil(); turns();
+    textures(); fast(); sprites(); blends(); places(); parts(); steps(); curves(); lists(); keeps(); keeps_long(); passes(); copies(); side_stencil(); side_format_mismatch(); side_self_read(); side_lower_row(); turns();
     for (int i = 1; i < n; ++i) recording(a[i]);
     puts("kzodg renderer host tests pass");
     return 0;

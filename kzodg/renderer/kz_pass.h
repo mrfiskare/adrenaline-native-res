@@ -32,6 +32,7 @@ typedef struct {
     uint8_t deep;               /* some of them test depth or stencil */
     uint8_t main, wanted, canvas, keeps, early; /* keeps: the canvas holds something already; early: drawn before the main picture */
     uint8_t stencil, store_alpha; /* side pass writes stencil with alpha bits unmasked; a wanted reader expects alpha */
+    uint8_t copy_from, kind; /* kind: 0 normal, 1 alpha_pack (psm=0 cm=0x0fffff over psm=2); copy_from: scratch canvas (kind==1), 0xff none */
 } KzPass;
 typedef struct {
     KzPass pass[KZ_PASSES]; uint32_t passes;
@@ -49,13 +50,27 @@ static inline int kz_channel(uint32_t psm, const uint32_t *r, float *look) {
     const uint32_t format = r[0xc3] & 15u;
     if (format != (psm == 3u ? 7u : 6u)) return 0;
     static const uint8_t from[4][4] = { { 0, 5, 11, 16 }, { 0, 5, 10, 15 }, { 0, 4, 8, 12 }, { 0, 8, 16, 24 } };
-    const uint32_t shift = r[0xc5] >> 2 & 31u, mask = r[0xc5] >> 8 & 255u;
+    const uint32_t shift = r[0xc5] >> 2 & 31u, mask = r[0xc5] >> 8 & 255u, top = psm == 3u ? 32u : 16u;
+    if (!mask) return 0;
+    uint32_t tz = 0;
+    while (!(mask >> tz & 1u)) ++tz;
+    const uint32_t m = mask >> tz, lo = shift + tz;
+    if ((m + 1u) & m) return 0;
     for (uint32_t k = 0; k < 3u; ++k) {
-        const uint32_t end = from[psm][k + 1u], bits = end - from[psm][k];
-        if (shift < from[psm][k] || shift >= end) continue;
-        if (((mask + 1u) & mask) || mask + 1u < 1u << (end - shift) || (shift + 8u > end && mask >> (end - shift) && psm != 3u)) return 0;
-        const float over = (float)(1u << (8u - bits + shift - from[psm][k])) * 256.0f;
-        if (look) { look[0] = look[1] = look[2] = 0.0f; look[k] = 255.0f / over; look[3] = 0.5f / over; }
+        const uint32_t start = from[psm][k], end = from[psm][k + 1u], bits = end - start;
+        if (lo < start || lo >= end) continue;
+        const uint32_t take = end - lo;
+        if (m + 1u < 1u << take || (lo + 8u - tz > end && (m >> take) && end < top)) return 0;
+        if (look) {
+            look[0] = look[1] = look[2] = 0.0f;
+            if (!tz) {
+                const float over = (float)(1u << (8u - bits + lo - start)) * 256.0f;
+                look[k] = 255.0f / over; look[3] = 0.5f / over;
+            } else {
+                look[k] = (float)(((1u << bits) - 1u) << tz) / ((float)(1u << (lo - start)) * 256.0f);
+                look[3] = 0.5f / 256.0f;
+            }
+        }
         return 1;
     }
     return 0;
@@ -66,13 +81,34 @@ static inline void kz_upper_byte(uint32_t psm, float *look) {
     if (look) { look[0] = 0.0f; look[1] = top * 3.98f / 256.0f; look[2] = top * 127.5f / 256.0f; look[3] = 0.0f; }
 }
 /* The same for a picture beside the main one, of `stride` and format `psm`, that is read as an
- * indexed texture `width` wide: 1 a channel, 2 the upper bytes, 0 neither. */
+ * indexed texture `width` wide: 1 a channel, 2 the upper bytes, 3 the alpha channel, 0 neither. */
 static inline int kz_beside_look(uint32_t psm, uint32_t stride, const uint32_t *r, float *look) {
-    const uint32_t width = r[0xa8] & 0x7ffu;
+    const uint32_t width = r[0xa8] & 0x7ffu, format = r[0xc3] & 15u, shift = r[0xc5] >> 2 & 31u, mask = r[0xc5] >> 8 & 255u;
     if (width == stride && kz_channel(psm, r, look)) return 1;
-    if (psm > 1u || (r[0xc3] & 15u) != 5u || width != 2u * stride || (r[0xc5] >> 2 & 31u) || (r[0xc5] >> 8 & 255u) != 255u) return 0;
-    kz_upper_byte(psm, look);
-    return 2;
+    if (psm >= 1u && width == stride && format == (psm == 3u ? 7u : 6u) && mask) {
+        uint32_t tz = 0;
+        while (!(mask >> tz & 1u)) ++tz;
+        const uint32_t m = mask >> tz, lo = shift + tz;
+        const uint32_t start = psm == 3u ? 24u : psm == 2u ? 12u : 15u, end = psm == 3u ? 32u : 16u, bits = end - start;
+        if (!((m + 1u) & m) && lo >= start && lo < end && m + 1u >= (1u << (end - lo))) {
+            if (look) {
+                look[1] = look[2] = 0.0f;
+                if (!tz) {
+                    const float over = (float)(1u << (8u - bits + lo - start)) * 256.0f;
+                    look[0] = 255.0f / over; look[3] = 0.5f / over;
+                } else {
+                    look[0] = (float)(((1u << bits) - 1u) << tz) / ((float)(1u << (lo - start)) * 256.0f);
+                    look[3] = 0.5f / 256.0f;
+                }
+            }
+            return 3;
+        }
+    }
+    if (psm <= 1u && ((format == 5u && width == 2u * stride && !shift && mask == 255u) || (format == 6u && width == stride && shift == 8u && mask == 255u))) {
+        kz_upper_byte(psm, look);
+        return 2;
+    }
+    return 0;
 }
 
 /* Was video memory from `a` on, `bytes` long, written by a transfer between two places of the list? */
@@ -84,11 +120,21 @@ static inline int kz_plan_covered(const KzUploads *p, uint32_t a, uint32_t bytes
     }
     return 0;
 }
-/* The column of pass `j` where texture `r` begins; -1: it isn't one of its picture. */
+/* The column of pass `j` where texture `r` begins on row 0; -1: it isn't on row 0 of its picture. */
 static inline int kz_plan_column(const KzPass *j, const KzRead *r) {
     const uint32_t wide = kz_pass_wide(j->psm), off = r->address - j->target;
     if (r->address < j->target || (r->format == j->psm ? r->width != j->stride : !(r->looks >> j->psm & 1u) || r->width != j->stride << (r->format == 5u)) || off >= j->stride * wide) return -1;
     return off / wide < KZ_CANVAS_W ? (int)(off / wide) : -1;
+}
+/* The column (and optional row) of pass `j` where texture `r` begins; -1: it isn't in its picture. */
+static inline int kz_plan_at(const KzPass *j, const KzRead *r, uint32_t *row) {
+    const uint32_t wide = kz_pass_wide(j->psm), pitch = j->stride * wide;
+    if (!pitch || r->address < j->target || (r->format == j->psm ? r->width != j->stride : !(r->looks >> j->psm & 1u) || r->width != j->stride << (r->format == 5u))) return -1;
+    const uint32_t off = r->address - j->target, y = off / pitch, col = (off % pitch) / wide;
+    const uint32_t max_h = j->h < KZ_CANVAS_H ? j->h : KZ_CANVAS_H;
+    if (y >= (max_h ? max_h : 1u) || col >= KZ_CANVAS_W) return -1;
+    if (row) *row = y;
+    return (int)col;
 }
 
 /* Do two passes draw into the same texture? */
@@ -107,6 +153,7 @@ static inline void kz_plan_place(KzPlan *p, const KzUploads *u) {
         const uint32_t i = turn[t];
         KzPass *q = &p->pass[i];
         if (q->main || !q->wanted) continue;
+        if (q->kind == 2u && q->copy_from < p->passes && p->pass[q->copy_from].canvas == KZ_CANVASES) { ++p->more; q->wanted = 0; continue; }
         const uint32_t wide = kz_pass_wide(q->psm);
         uint32_t use = KZ_CANVASES;
         for (uint32_t c = 0; c < KZ_CANVASES; ++c) {
@@ -120,6 +167,20 @@ static inline void kz_plan_place(KzPlan *p, const KzUploads *u) {
             if (use == KZ_CANVASES || p->pass[canvas[c].last].target == q->target || at[canvas[c].last] > at[canvas[use].last]) { use = c; q->x = (uint16_t)off; q->keeps = 1; }
         }
         /* A free one, if there is any that nobody draws on again either. */
+        if (q->kind == 1u) {
+            if (!q->keeps) { ++p->more; q->wanted = 0; continue; }
+            uint32_t c_tmp = KZ_CANVASES;
+            for (uint32_t any = 0; any < 2u && c_tmp == KZ_CANVASES; ++any)
+                for (uint32_t c = 0; c < KZ_CANVASES && c_tmp == KZ_CANVASES; ++c) {
+                    if (c == use || canvas[c].until >= (int32_t)t || (!any && canvas[c].drawn >= (int32_t)t)) continue;
+                    int reads = 0;
+                    for (uint32_t k = 0; k < q->reads; ++k) reads |= q->read[k].from < KZ_PASSES && p->pass[q->read[k].from].canvas == c;
+                    if (!reads) c_tmp = c;
+                }
+            if (c_tmp == KZ_CANVASES) { ++p->more; q->wanted = 0; continue; }
+            q->copy_from = (uint8_t)c_tmp;
+            canvas[c_tmp].base = ~0u; canvas[c_tmp].until = canvas[c_tmp].drawn = -1;
+        }
         for (uint32_t any = 0; any < 2u && use == KZ_CANVASES; ++any)
             for (uint32_t c = 0; c < KZ_CANVASES && use == KZ_CANVASES; ++c) if (canvas[c].until < (int32_t)t && (any || canvas[c].drawn < (int32_t)t)) use = c;
         if (use == KZ_CANVASES) { ++p->more; q->wanted = 0; continue; }
@@ -227,7 +288,7 @@ static inline void kz_plan_copied(KzPlan *p, const KzUploads *u, const uint32_t 
     p->copy = to->begin; p->copy_end = i;
 }
 
-static inline void kz_plan(KzPlan *p, KzUploads *u, const uint32_t *list, uint32_t words, uint32_t target, const KzVertices *mem) { /* mem: or NULL */
+static inline int kz_plan_scan(KzPlan *p, KzUploads *u, const uint32_t *list, uint32_t words, uint32_t target, int split_self, uint8_t all_ap[KZ_PASSES]) {
     /* Only these commands affect this scan. The separate grouping interpreter
      * still receives every word, and i is still the original word offset. */
     enum { TRACK = 1, TARGET = 2, TEXTURE = 4, DRAW = 8, UPLOAD = 16 };
@@ -236,15 +297,18 @@ static inline void kz_plan(KzPlan *p, KzUploads *u, const uint32_t *list, uint32
         [0x9c] = TARGET, [0x9d] = TARGET, [0xd2] = TARGET,
         [0x1e] = TEXTURE, [0xd3] = TEXTURE, [0xa0] = TEXTURE,
         [0xa8] = TEXTURE, [0xc3] = TEXTURE, [0xb8] = TEXTURE, [0xc5] = TEXTURE,
-        [0xb4] = TRACK, [0xb5] = TRACK, [0xee] = TRACK, [0xec] = TRACK,
-        [0xd5] = TRACK, [0x24] = TRACK, [0x23] = TRACK, [0xde] = TRACK, [0xc2] = TRACK, [0xdd] = TRACK, [0xe9] = TRACK,
+        [0xc0] = TRACK, [0xb4] = TRACK, [0xb5] = TRACK, [0xee] = TRACK, [0xec] = TRACK,
+        [0x21] = TRACK, [0xdf] = TRACK, [0xe0] = TRACK, [0xe1] = TRACK, [0xd4] = TRACK,
+        [0xd5] = TRACK, [0x24] = TRACK, [0x23] = TRACK, [0xde] = TRACK, [0xc2] = TRACK, [0xdd] = TRACK, [0xe8] = TRACK, [0xe9] = TRACK,
     };
     uint32_t r[256];
     memset(r, 0, sizeof r);
     memset(p, 0, sizeof *p); u->uploads = 0;
+    memset(all_ap, 0, KZ_PASSES);
     target &= 0x1fffffu;
     KzPass *now = NULL;
-    int new_target = 1, new_texture = 1;
+    int new_target = 1, new_texture = 1, changed = 1, feedback_blend = 0;
+    uint32_t dirty = 0, last_a = ~0u, last_w = 0, last_f = 0, last_c5 = 0, last_bl = 0, last_sc1 = 0, last_sc2 = 0;
     for (uint32_t i = 0; i < words; ++i) {
         if (!(i & 7u)) __builtin_prefetch(list + i + KZ_LIST_AHEAD);
         const uint32_t op = list[i] >> 24, val = list[i] & 0xffffffu;
@@ -254,26 +318,67 @@ static inline void kz_plan(KzPlan *p, KzUploads *u, const uint32_t *list, uint32
             if (use == UPLOAD) {
                 const uint32_t bytes = val & 1u ? 4u : 2u, pitch = (r[0xb5] & 0x7ffu) * bytes, row = ((r[0xee] & 1023u) + 1u) * bytes, rows = (r[0xee] >> 10 & 1023u) + 1u;
                 if ((r[0xb5] & 0x0f0000u) != 0x040000u) continue;
-                if (u->uploads == KZ_UPLOADS) { p->passes = 0; return; }
+                if (u->uploads == KZ_UPLOADS) { p->passes = 0; return 0; }
                 const uint32_t to = ((r[0xb4] & 0x1ffff0u) + (r[0xec] >> 10 & 1023u) * pitch + (r[0xec] & 1023u) * bytes) & 0x1fffffu;
                 u->upload[u->uploads].at = i; u->upload[u->uploads].from = to; u->upload[u->uploads++].to = to + pitch * (rows - 1u) + row;
                 continue;
             }
             if (r[op] == val) continue;
-            r[op] = val;
+            r[op] = val; changed = 1;
             new_target |= use == TARGET;
             new_texture |= use == TEXTURE;
             continue;
         }
+        if (!changed && !(feedback_blend && !now->main)) { now->end = i + 1u; continue; } /* as the draw before */
+        changed = 0;
         if (new_target) {
             const uint32_t to = r[0x9c] & 0x1ffff0u, stride = r[0x9d] & 0x7fcu, psm = r[0xd2] & 3u;
             new_target = 0;
             if (!now || now->target != to || (to != target && (now->stride != stride || now->psm != psm))) {
-                if (p->passes == KZ_PASSES) { p->passes = 0; return; }
+                if (p->passes == KZ_PASSES) return 1;
                 now = &p->pass[p->passes++];
                 now->begin = i; now->target = to; now->stride = stride; now->psm = psm; now->main = to == target;
-                now->canvas = KZ_CANVASES;
+                now->canvas = KZ_CANVASES; now->copy_from = 0xffu; now->kind = 0;
+                all_ap[p->passes - 1u] = (uint8_t)(!now->main && psm == 0u);
+                dirty = 0; last_a = ~0u;
                 new_texture = 1;
+            }
+        }
+        const int vram_tex = (r[0x1e] & 1u) && !(r[0xd3] & 1u) && (r[0xa8] & 0x0f0000u) == 0x040000u && !(r[0xc2] & 1u);
+        const uint32_t ta = vram_tex ? (r[0xa0] & 0x1ffff0u) : ~0u, tw = r[0xa8] & 0x7ffu, tf = r[0xc3] & 15u, tc5 = tf >= 4u ? r[0xc5] : 0u;
+        const uint32_t bl_state = (r[0x21] & 1u) ? (1u | (r[0xdf] << 1)) : 0u;
+        feedback_blend = (r[0x21] & 1u) && (r[0xdf] & 255u) == 0xaau
+            && (r[0xe1] & 0xffffffu) != 0u && (r[0xe1] & 0xffffffu) != 0xffffffu
+            && (r[0xe0] & 255u) + (r[0xe1] & 255u) < 240u;
+        const int same_read = !feedback_blend && ta == last_a && tw == last_w && tf == last_f && tc5 == last_c5
+            && bl_state == last_bl && r[0xd4] == last_sc1 && r[0xd5] == last_sc2;
+        if (split_self && now && !now->main && !now->stencil && dirty && vram_tex && ta == now->target && !same_read) {
+            uint32_t looks = 0, reads = 0;
+            float look[4] = { 0 };
+            int bl = 0;
+            if (tf >= 5u && tf < 8u && !(r[0xc0] & 3u)) {
+                for (uint32_t psm = 0; psm < 4u; ++psm) {
+                    const int b = kz_beside_look(psm, tf == 5u ? tw / 2u : tw, r, NULL);
+                    if (b) looks |= 1u << psm;
+                    if (b == 3) looks |= 1u << (4u + psm);
+                }
+                bl = kz_beside_look(now->psm, tf == 5u ? tw / 2u : tw, r, look);
+            }
+            const KzRead cand = { i, ta, tw, tf, 1u << (r[0xb8] & 15u), KZ_FROM_NONE, (uint8_t)looks };
+            if (kz_plan_column(now, &cand) >= 0) {
+                if (tf == now->psm) reads = 7u;
+                else if (bl == 1) reads = (look[0] > 0.0f ? 1u : 0u) | (look[1] > 0.0f ? 2u : 0u) | (look[2] > 0.0f ? 4u : 0u);
+                else if (bl == 2) reads = 7u;
+                else if (bl == 3) reads = 8u;
+                if ((dirty & reads) != 0u) {
+                    if (p->passes == KZ_PASSES) return 1;
+                    const uint32_t prev = p->passes - 1u;
+                    KzPass *next = &p->pass[p->passes++];
+                    next->begin = i; next->target = now->target; next->stride = now->stride; next->psm = now->psm;
+                    next->main = 0; next->canvas = KZ_CANVASES; next->copy_from = (uint8_t)prev; next->kind = 2u;
+                    all_ap[p->passes - 1u] = (uint8_t)(next->psm == 0u);
+                    now = next; dirty = 0; new_texture = 1;
+                }
             }
         }
         {
@@ -282,25 +387,67 @@ static inline void kz_plan(KzPlan *p, KzUploads *u, const uint32_t *list, uint32
             if (h > now->h) now->h = (uint16_t)h;
             if (!(r[0xd3] & 1u) && ((r[0x24] & 1u) || ((r[0x23] & 1u) && (r[0xde] & 7u) != 1u))) now->deep = 1;
             if (!now->main && now->psm && !(r[0xd3] & 1u) && (r[0x24] & 1u) && (r[0xdd] & 0x070707u) && (r[0xe9] & 255u) != 255u) now->stencil = 1;
+            if ((r[0xd3] & 1u) || (r[0xe8] & 0xffffffu) != 0x0fffffu) all_ap[p->passes - 1u] = 0;
         }
         now->end = i + 1u; /* what comes between two passes is before the second */
         if (new_texture) {
             new_texture = 0;
-            if (!(r[0x1e] & 1u) || (r[0xd3] & 1u) || (r[0xa8] & 0x0f0000u) != 0x040000u || (r[0xc2] & 1u)) continue;
-            const uint32_t a = r[0xa0] & 0x1ffff0u, width = r[0xa8] & 0x7ffu, format = r[0xc3] & 15u, across = 1u << (r[0xb8] & 15u);
-            uint32_t k = 0, looks = 0;
-            if (format >= 5u && format < 8u && !(r[0xc0] & 3u)) for (uint32_t psm = 0; psm < 4u; ++psm) looks |= (uint32_t)(kz_beside_look(psm, format == 5u ? width / 2u : width, r, NULL) != 0) << psm;
-            while (k < now->reads && !(now->read[k].address == a && now->read[k].width == width && now->read[k].format == format)) ++k;
-            if (k == KZ_READS) continue;
-            if (k == now->reads) { now->read[k] = (KzRead){ i, a, width, format, across, KZ_FROM_NONE, (uint8_t)looks }; ++now->reads; }
-            else {
-                now->read[k].looks |= (uint8_t)looks;
-                if (across > now->read[k].across) now->read[k].across = across;
+            if (vram_tex) {
+                uint32_t k = 0, looks = 0;
+                const uint32_t across = 1u << (r[0xb8] & 15u);
+                if (tf >= 5u && tf < 8u && !(r[0xc0] & 3u)) for (uint32_t psm = 0; psm < 4u; ++psm) {
+                    const int b = kz_beside_look(psm, tf == 5u ? tw / 2u : tw, r, NULL);
+                    if (b) looks |= 1u << psm;
+                    if (b == 3) looks |= 1u << (4u + psm);
+                }
+                while (k < now->reads && !(now->read[k].address == ta && now->read[k].width == tw && now->read[k].format == tf)) ++k;
+                if (k < KZ_READS) {
+                    if (k == now->reads) { now->read[k] = (KzRead){ i, ta, tw, tf, across, KZ_FROM_NONE, (uint8_t)looks }; ++now->reads; }
+                    else {
+                        now->read[k].looks |= (uint8_t)looks;
+                        if (across > now->read[k].across) now->read[k].across = across;
+                    }
+                }
             }
         }
+        last_a = ta; last_w = tw; last_f = tf; last_c5 = tc5;
+        last_bl = bl_state; last_sc1 = r[0xd4]; last_sc2 = r[0xd5];
+        {
+            uint32_t writes = (r[0xd3] & 1u) ? ((r[0xd3] & 0x100u) ? 7u : 0u)
+                : (((~r[0xe8] & 255u) ? 1u : 0u) | ((~r[0xe8] >> 8 & 255u) ? 2u : 0u) | ((~r[0xe8] >> 16 & 255u) ? 4u : 0u));
+            if (now->psm && ((r[0xd3] & 1u) ? (r[0xd3] & 0x200u) : ((r[0x24] & 1u) && (r[0xe9] & 255u) != 255u))) writes |= 8u;
+            dirty |= writes;
+        }
     }
-    if (!now) return;
+    return 0;
+}
+
+static inline void kz_plan(KzPlan *p, KzUploads *u, const uint32_t *list, uint32_t words, uint32_t target, const KzVertices *mem) { /* mem: or NULL */
+    uint8_t all_ap[KZ_PASSES];
+    if (kz_plan_scan(p, u, list, words, target, 1, all_ap) && kz_plan_scan(p, u, list, words, target, 0, all_ap)) { p->passes = 0; return; }
+    if (!p->passes) return;
+    for (uint32_t i = 1; i < p->passes; ++i) if (p->pass[i].kind == 2u) {
+        if (p->pass[i - 1u].w > p->pass[i].w) p->pass[i].w = p->pass[i - 1u].w;
+        if (p->pass[i - 1u].h > p->pass[i].h) p->pass[i].h = p->pass[i - 1u].h;
+    }
     if (mem) kz_plan_copied(p, u, list, words, mem);
+    /* A psm=0 pass that writes only the top blue bits (cm=0x0fffff) over an RGBA4444 (psm=2)
+     * target packs the PSP's 4-bit alpha into bits 12..15. */
+    for (uint32_t i = 0; i < p->passes; ++i) {
+        KzPass *q = &p->pass[i];
+        if (q->main || q->psm != 0u || q->kind || !all_ap[i]) continue;
+        for (uint32_t j = i; j--; ) {
+            const KzPass *w = &p->pass[j];
+            const uint32_t w_end = w->target + w->stride * kz_pass_wide(w->psm) * (w->main ? 272u : w->h);
+            const uint32_t q_end = q->target + q->stride * kz_pass_wide(q->psm) * q->h;
+            if (q->target >= w_end || w->target >= q_end) continue;
+            if (!w->main && w->target == q->target && w->stride == q->stride && w->psm == 2u
+                && !kz_plan_covered(u, q->target, 64u, w->end, q->begin)) {
+                q->psm = 2u; q->kind = 1u;
+            }
+            break;
+        }
+    }
     /* Who made each texture: the newest that drew there, if no transfer came after it. */
     uint32_t mains = 0;
     for (uint32_t i = 0; i < p->passes; ++i) {
@@ -319,6 +466,14 @@ static inline void kz_plan(KzPlan *p, KzUploads *u, const uint32_t *list, uint32
                 if (!kz_plan_covered(u, d->address, line, w->end, d->at)) d->from = (uint8_t)j;
                 break;
             }
+            if (d->from == KZ_FROM_NONE) {
+                for (uint32_t j = i; j--; ) {
+                    const KzPass *w = &p->pass[j];
+                    if (w->main || kz_plan_at(w, d, NULL) < 0) continue;
+                    if (!kz_plan_covered(u, d->address, line, w->end, d->at)) d->from = (uint8_t)j;
+                    break;
+                }
+            }
         }
         mains += q->main;
     }
@@ -335,7 +490,7 @@ static inline void kz_plan(KzPlan *p, KzUploads *u, const uint32_t *list, uint32
                 const uint32_t wide = kz_pass_wide(w->psm), low = q->read[k].address < w->target ? q->read[k].address : w->target;
                 if (!o->main && o->psm == w->psm && o->stride == w->stride && o->target >= low && o->target < q->read[k].address + q->read[k].across * wide) {
                     o->wanted = 1;
-                    if (q->read[k].format && q->read[k].format < 4u && o->stencil) o->store_alpha = 1;
+                    if (((q->read[k].format && q->read[k].format < 4u) || (q->read[k].looks >> (4u + o->psm) & 1u)) && o->stencil) o->store_alpha = 1;
                 }
             }
         }
@@ -360,7 +515,7 @@ static inline void kz_plan(KzPlan *p, KzUploads *u, const uint32_t *list, uint32
         for (uint32_t i = 0; i < p->passes; ++i) was |= (uint64_t)p->pass[i].wanted << i;
         kz_plan_place(p, u);
         if (p->more) { /* they need their canvases for too long that way */
-            for (uint32_t i = 0; i < p->passes; ++i) { p->pass[i].wanted = was >> i & 1u; p->pass[i].early = p->pass[i].keeps = 0; p->pass[i].x = 0; p->pass[i].canvas = KZ_CANVASES; }
+            for (uint32_t i = 0; i < p->passes; ++i) { p->pass[i].wanted = was >> i & 1u; p->pass[i].early = p->pass[i].keeps = 0; p->pass[i].x = 0; p->pass[i].canvas = KZ_CANVASES; if (p->pass[i].kind == 1u) p->pass[i].copy_from = 0xffu; }
             p->more = 0;
             any_early = 0;
         }
@@ -371,23 +526,35 @@ static inline void kz_plan(KzPlan *p, KzUploads *u, const uint32_t *list, uint32
         uint32_t *w = &p->wide[q->canvas], *h = &p->high[q->canvas];
         if (q->x + q->w > *w) *w = q->x + q->w < KZ_CANVAS_W ? (uint32_t)q->x + q->w : KZ_CANVAS_W;
         if (q->h > *h) *h = q->h < KZ_CANVAS_H ? q->h : KZ_CANVAS_H;
+        if (q->kind == 1u && q->copy_from < KZ_CANVASES) {
+            uint32_t *sw = &p->wide[q->copy_from], *sh = &p->high[q->copy_from];
+            if (q->x + q->w > *sw) *sw = q->x + q->w < KZ_CANVAS_W ? (uint32_t)q->x + q->w : KZ_CANVAS_W;
+            if (q->h > *sh) *sh = q->h < KZ_CANVAS_H ? q->h : KZ_CANVAS_H;
+        }
     }
     for (uint32_t i = 0; i < p->passes; ++i) for (uint32_t k = 0; k < p->pass[i].reads; ++k) {
         KzRead *d = &p->pass[i].read[k];
         if (d->from < KZ_PASSES && p->pass[d->from].canvas == KZ_CANVASES) d->from = KZ_FROM_NONE;
     }
 }
-/* The canvas a texture of pass `i` comes from: its place there in `column`. NULL: from none. */
-static inline const KzPass *kz_plan_canvas(const KzPlan *p, uint32_t i, const uint32_t *r, uint32_t *column) {
+/* The canvas a texture of pass `i` comes from: its place there in `column` and `row`. NULL: from none. */
+static inline const KzPass *kz_plan_canvas_at(const KzPlan *p, uint32_t i, const uint32_t *r, uint32_t *column, uint32_t *row) {
     const KzPass *q = &p->pass[i];
     if (!(r[0x1e] & 1u) || (r[0xd3] & 1u) || (r[0xa8] & 0x0f0000u) != 0x040000u || (r[0xc2] & 1u)) return NULL;
     for (uint32_t k = 0; k < q->reads; ++k) {
         const KzRead *d = &q->read[k];
         if (d->from >= KZ_PASSES || d->address != (r[0xa0] & 0x1ffff0u) || d->width != (r[0xa8] & 0x7ffu) || d->format != (r[0xc3] & 15u)) continue;
-        *column = p->pass[d->from].x + (uint32_t)kz_plan_column(&p->pass[d->from], d);
+        uint32_t y = 0;
+        const int col = kz_plan_at(&p->pass[d->from], d, &y);
+        if (col < 0 || p->pass[d->from].x + (uint32_t)col >= KZ_CANVAS_W) continue;
+        if (column) *column = p->pass[d->from].x + (uint32_t)col;
+        if (row) *row = y;
         return &p->pass[d->from];
     }
     return NULL;
+}
+static inline const KzPass *kz_plan_canvas(const KzPlan *p, uint32_t i, const uint32_t *r, uint32_t *column) {
+    return kz_plan_canvas_at(p, i, r, column, NULL);
 }
 /* Does pass `i` read the main picture there? */
 static inline int kz_plan_main(const KzPlan *p, uint32_t i, const uint32_t *r) {
