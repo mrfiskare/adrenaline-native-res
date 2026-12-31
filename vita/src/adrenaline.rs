@@ -490,6 +490,14 @@ pub fn xmb() -> bool {
     unsafe { read_volatile(sys::psp_to_vita(ADRENALINE_ADDRESS + APP_TYPE_OFFSET as u32) as *const i32) == APP_TYPE_VSH }
 }
 
+/// The PSP side is up: its system software has said what it runs (the XMB, a
+/// PSP game, a PS1 game or an app).
+pub fn psp_started() -> bool {
+    // Safe: as `pops_mode`.
+    let app_type = unsafe { read_volatile(sys::psp_to_vita(ADRENALINE_ADDRESS + APP_TYPE_OFFSET as u32) as *const i32) };
+    matches!(app_type, 0x100 | 0x200 | 0x300 | 0x400)
+}
+
 /// A PSP game or app runs (not the XMB, not a PS1 game): what
 /// Adrenaline's menu pauses.
 pub fn psp_game() -> bool {

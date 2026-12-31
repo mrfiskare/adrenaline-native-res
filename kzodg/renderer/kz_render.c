@@ -1051,6 +1051,9 @@ int kz_render_scene(const KzTarget *to, const KzMemory *mem, const KzOut *out, c
     const uint8_t *held_base = NULL;
     int flat = 0; /* no corner of the group lies behind the eye, or only those of some triangles, which are drawn by themselves */
     const uint8_t *vectors = NULL; /* what the vertex program has now */
+    float held_draw[20][4]; /* the same, where it is quick to read */
+    uint32_t held_vectors = 0;
+    int vectors_bound = 0;
     if (begun && to->fill && (rc = fill(to, to->fill_color, 255u, -1, NULL, NULL, &used)) != 0) goto end;
 #define KZ_FAIL(code) do { rc = (code); goto end; } while (0)
     Held held = { .can = { 1 }, .passes = 0 }, other_held, *now_held = &held;
@@ -1171,7 +1174,7 @@ int kz_render_scene(const KzTarget *to, const KzMemory *mem, const KzOut *out, c
             held_range[0] = held_range[1] = 0.5f;
             todo = ~0u; held_bone = held_bones = held_depth = held_cull = ~0u;
             held_scissor[0] = held_scissor[1] = held_stencil[0] = held_stencil[1] = ~0u;
-            held_vp = NULL; held_fp = NULL; held_base = NULL; uniforms_there = lights_there = 0;
+            held_vp = NULL; held_fp = NULL; held_base = NULL; uniforms_there = lights_there = vectors_bound = 0;
         }
         const float *const mid = side ? all_half : half;
         uint32_t column = 0, row = 0;
@@ -1193,7 +1196,7 @@ int kz_render_scene(const KzTarget *to, const KzMemory *mem, const KzOut *out, c
             held_range[0] = held_range[1] = 0.5f;
             todo = ~0u; held_bone = held_bones = held_depth = held_cull = ~0u;
             held_scissor[0] = held_scissor[1] = held_stencil[0] = held_stencil[1] = ~0u;
-            held_vp = NULL; held_fp = NULL; held_base = NULL; uniforms_there = lights_there = 0;
+            held_vp = NULL; held_fp = NULL; held_base = NULL; uniforms_there = lights_there = vectors_bound = 0;
         }
         const uint32_t transfers = e.transfer, writes = e.write;
         if (to->timed && ((e.write < mem->write_count && mem->writes[e.write].at / 4u <= g->at) || (e.transfer < stats->transfers && out->transfers[e.transfer].at < g->at))) {
@@ -1386,10 +1389,19 @@ int kz_render_scene(const KzTarget *to, const KzMemory *mem, const KzOut *out, c
                 memcpy(held_range, v.depth, sizeof held_range);
             }
             if (used + v.draw_vectors * 16u + v.light_vectors * 16u > to->uniform_bytes) KZ_FAIL(-24);
-            memcpy(to->uniforms + used, v.draw, v.draw_vectors * 16u);
-            vectors = to->uniforms + used;
-            sceGxmSetVertexUniformBuffer(ctx, 0, vectors);
-            used += v.draw_vectors * 16u;
+            /* Often only the depth's place or a state without a part in it has changed: that memory is slow to write. */
+            if (!vectors || v.draw_vectors > held_vectors || kz_other(held_draw, v.draw, v.draw_vectors * 4u)) {
+                memcpy(held_draw, v.draw, v.draw_vectors * 16u);
+                held_vectors = v.draw_vectors;
+                memcpy(to->uniforms + used, v.draw, v.draw_vectors * 16u);
+                vectors = to->uniforms + used;
+                sceGxmSetVertexUniformBuffer(ctx, 0, vectors);
+                vectors_bound = 1;
+                used += v.draw_vectors * 16u;
+            } else if (!vectors_bound) {
+                sceGxmSetVertexUniformBuffer(ctx, 0, vectors);
+                vectors_bound = 1;
+            }
             if (v.lights && !(v.same_light && lights_there)) {
                 memcpy(to->uniforms + used, v.light, v.light_vectors * 16u);
                 sceGxmSetVertexUniformBuffer(ctx, 2, to->uniforms + used);
@@ -1419,6 +1431,7 @@ int kz_render_scene(const KzTarget *to, const KzMemory *mem, const KzOut *out, c
                     d[4][0] = d[4][1] = d[4][2] = 0.0f; d[4][3] = 1.0f;
                 }
                 sceGxmSetVertexUniformBuffer(ctx, 0, d);
+                vectors_bound = 0;
                 used += all;
                 screen = 2;
             }
@@ -1460,7 +1473,10 @@ int kz_render_scene(const KzTarget *to, const KzMemory *mem, const KzOut *out, c
                 const uint32_t start = begin, end = !k ? g->near : k == parts - 1u ? g->count : k == parts - 2u ? g->near_end : 3u * out->clears->run[g->clear + (k - 1u) / 2u][(k - 1u) & 1u];
                 begin = end;
                 if (start == end) continue;
-                if (k) sceGxmSetVertexUniformBuffer(ctx, 0, k & 1u ? (const void *)d : vectors);
+                if (k) {
+                    sceGxmSetVertexUniformBuffer(ctx, 0, k & 1u ? (const void *)d : vectors);
+                    vectors_bound = !(k & 1u);
+                }
                 if (k && far) {
                     p.uniform[4][1] = k & 1u ? 1.0f : -1.0f;
                     if ((rc = pixel_uniforms(ctx, &p, (const float (*)[4])p.uniform)) != 0) goto end;
