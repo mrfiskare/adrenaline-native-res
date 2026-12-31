@@ -27,6 +27,8 @@ typedef struct {
 typedef struct { uint64_t hash; uint32_t entries; uint32_t *data; } Palette;
 /* What these registers gave earlier in the same picture. */
 typedef struct { uint32_t key[MEMO_WORDS]; uint32_t scene, change, transfer; SceGxmTexture made; } Memo;
+typedef struct { uint32_t scene, state, kind; KzPixel p; } Looked;
+enum { LOOKED = 64 };
 
 static struct {
     SceGxmShaderPatcher *patcher;
@@ -38,6 +40,7 @@ static struct {
     Texture textures[TEXTURES];
     Palette palettes[PALETTES];
     Memo memo[MEMO];
+    Looked looked[LOOKED];
     uint8_t *stage; /* cached: a texture's bytes on their way */
     uint8_t *texels; uint32_t texel_bytes, texel_used;
     uint32_t *lut_a2b, *lut_b2a4; /* 1 KiB each from R.texels, for alpha_pack */
@@ -1269,7 +1272,13 @@ int kz_render_scene(const KzTarget *to, const KzMemory *mem, const KzOut *out, c
         if (new_pixel) {
             kz_render_at[1] = 7;
             ++c->states;
-            kz_pixel(r, g->kind, &p);
+            /* A state that is there once comes up again: what follows from it is known. */
+            Looked *const known = &R.looked[(g->state >> 2 ^ g->state >> 9 ^ g->kind) & (LOOKED - 1u)];
+            if (known->scene != R.scene || known->state != g->state || known->kind != g->kind) {
+                kz_pixel(r, g->kind, &known->p);
+                known->scene = R.scene; known->state = g->state; known->kind = g->kind;
+            }
+            p = known->p;
             if (KZ_TRYING(KZ_TRY_NO_FOG)) p.fog = 0;
             if (KZ_TRYING(KZ_TRY_NO_TEXTURE)) p.func = p.tcc = p.textured = p.lod = p.key = p.own = 0;
             if (KZ_TRYING(KZ_TRY_NOTHING) || (!side && KZ_TRYING(p.op ? KZ_TRY_NO_BLENDED : KZ_TRY_NO_OPAQUE) && !p.clear)) p.nothing = 1;

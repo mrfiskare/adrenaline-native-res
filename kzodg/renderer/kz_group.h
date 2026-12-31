@@ -226,12 +226,33 @@ static inline void kz_mix(uint32_t vt, uint32_t size, const uint32_t *weights, c
 
 #include "kz_curve.h"
 
+/* A picture's states come again and again: half of them, in some games four of five. Each is
+ * written once, a KiB that three cores read; the later groups point to it. */
+enum { KZ_STATES = 1024 };
+typedef struct { uint32_t hash, at; } KzStateAt;
+static inline uint32_t kz_state_word(uint32_t op, uint32_t val) { const uint32_t h = (val ^ op << 24) * 0x9e3779b1u; return (h ^ h >> 15) * 0x85ebca6bu; }
+static inline int kz_state_same(const uint32_t *a, const uint32_t *b) {
+#ifdef __ARM_NEON
+    for (uint32_t i = 0; i + 16u <= KZ_POOL_STATE; i += 16u) {
+        __builtin_prefetch(b + i + 48u);
+        const uint32x4_t d = vorrq_u32(vorrq_u32(veorq_u32(vld1q_u32(a + i), vld1q_u32(b + i)), veorq_u32(vld1q_u32(a + i + 4u), vld1q_u32(b + i + 4u))),
+            vorrq_u32(veorq_u32(vld1q_u32(a + i + 8u), vld1q_u32(b + i + 8u)), veorq_u32(vld1q_u32(a + i + 12u), vld1q_u32(b + i + 12u))));
+        const uint32x2_t e = vorr_u32(vget_low_u32(d), vget_high_u32(d));
+        if (vget_lane_u64(vreinterpret_u64_u32(e), 0)) return 0;
+    }
+    return !kz_other(a + (KZ_POOL_STATE & ~15u), b + (KZ_POOL_STATE & ~15u), KZ_POOL_STATE & 15u);
+#else
+    return !memcmp(a, b, KZ_POOL_STATE * 4u);
+#endif
+}
+
 typedef struct {
     KzodgCpuState st;
     KzMatrices held;            /* the open group's */
     uint32_t held_regs[256];
     uint8_t is_changed[256];
     uint8_t changed[KZ_MAX_CHANGED];
+    KzStateAt states[KZ_STATES]; /* hash: 0 where there is none */
     KzCurve curve;
     uint8_t index[16384 + 8] __attribute__((aligned(8))), vertices[65536 + 8] __attribute__((aligned(8))); /* the game's, for this CPU: see kz_near_copy() */
 } KzWork;
@@ -310,7 +331,7 @@ static inline void kz_group(const uint32_t *list, uint32_t words, const uint8_t 
 
     KzGroup *g = NULL;
     uint32_t corner = 0, n_changed = 0, many_changed = 0, matrix_dirty = 0, barrier = 0, pool = 0, indices = 0;
-    uint32_t last_kind = 0, cleared = 256u;
+    uint32_t last_kind = 0, cleared = 256u, state_hash = 0; /* of the registers a draw depends on, as they were for the open group */
     int in_target = 0;
     /* Set after a strip of the open group: the next one goes on with it unless something changed. */
     uint32_t quick = 0, quick_end = 0, quick_shift = 0, quick_times = 0;
@@ -528,12 +549,24 @@ static inline void kz_group(const uint32_t *list, uint32_t words, const uint8_t 
             n->kind = (uint16_t)kind; n->bones = (uint16_t)bones;
             n->changed = (uint16_t)(first ? 0xffffu : why_matrix | (why_state ? KZ_STATE : 0u) | part);
             if (first || why_state) {
-                n->state = pool;
-                memcpy(out->pool + pool, st->regs, KZ_POOL_STATE * 4u);
-                if (first || many_changed) memcpy(work->held_regs, st->regs, KZ_POOL_STATE * 4u);
-                else for (uint32_t k = 0; k < n_changed; ++k) work->held_regs[work->changed[k]] = st->regs[work->changed[k]];
-                out->pool[pool + 0x12u] = own_vt;
-                if (aux && !plan->pass[pass].main) { /* the main picture as its texture: asked for as the main picture's own draws do */
+                if (first || many_changed) {
+                    memcpy(work->held_regs, st->regs, KZ_POOL_STATE * 4u);
+                    state_hash = 0;
+                    for (uint32_t k = 0; k < KZ_POOL_STATE; ++k) if (affects[k]) state_hash += kz_state_word(k, st->regs[k]);
+                } else for (uint32_t k = 0; k < n_changed; ++k) {
+                    const uint32_t c = work->changed[k];
+                    state_hash += kz_state_word(c, st->regs[c]) - kz_state_word(c, work->held_regs[c]);
+                    work->held_regs[c] = st->regs[c];
+                }
+                const uint32_t apart = aux && !plan->pass[pass].main, hash = (state_hash + kz_state_word(0u, own_vt)) | 1u, given_vt = st->regs[0x12];
+                KzStateAt *const known = &work->states[hash >> 22];
+                st->regs[0x12] = own_vt;
+                const int again = !apart && known->hash == hash && kz_state_same(st->regs, out->pool + known->at);
+                n->state = again ? known->at : pool;
+                if (!again) memcpy(out->pool + pool, st->regs, KZ_POOL_STATE * 4u);
+                if (!again && !apart) { known->hash = hash; known->at = pool; }
+                st->regs[0x12] = given_vt;
+                if (apart) { /* the main picture as its texture: asked for as the main picture's own draws do */
                     const uint32_t a = st->regs[0xa0] & 0x1ffff0u;
                     const KzPass *m = NULL;
                     for (uint32_t k = 0; k < plan->pass[pass].reads; ++k) if (plan->pass[pass].read[k].from == KZ_FROM_MAIN && plan->pass[pass].read[k].address == a)
@@ -543,8 +576,7 @@ static inline void kz_group(const uint32_t *list, uint32_t words, const uint8_t 
                 const uint32_t *const q = st->regs, from = q[0xdf] & 15u, by = q[0xdf] >> 4 & 15u;
                 n->asks = ((q[0x1e] & 1u) && !(q[0xd3] & 1u) && (q[0xa8] & 0x0f0000u) == 0x040000u ? KZ_ASKS_VRAM : 0u)
                     | ((q[0x21] & 1u) && (from == 4u || from == 5u || from == 8u || from == 9u || by == 4u || by == 5u || by == 8u || by == 9u) ? KZ_ASKS_ALPHA : 0u);
-                pool += KZ_POOL_STATE;
-                stats->state_sets++;
+                if (!again) { pool += KZ_POOL_STATE; stats->state_sets++; }
             } else { n->state = g->state; n->asks = g->asks; }
             if (first || (why_matrix & ~(uint32_t)KZ_BONE)) {
                 n->matrices = pool;
