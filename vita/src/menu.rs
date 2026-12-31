@@ -32,7 +32,7 @@ use core::ffi::c_void;
 use core::ptr::{read_volatile, write_volatile};
 use core::sync::atomic::{AtomicBool, AtomicU8, AtomicUsize, Ordering::Relaxed};
 
-use nativeres_core::display_loop::SonyHandBack;
+use nativeres_core::display_loop::{force_filtered_picture, SonyHandBack};
 use nativeres_core::menu_layout::{self, Layout, Line};
 use nativeres_core::span;
 
@@ -417,7 +417,8 @@ fn drawn_filter(config: *const u8, filter: u8) -> u8 {
     let direct_sharp = filter == 5 && no_smooth;
     // Our options menu is drawn into the loop's scene: the loop must draw,
     // also with the renderer off.
-    let drawn_by_loop = renderer_on || crate::options_screen::is_open();
+    let game = !cfg!(feature = "kzodg") || adrenaline::psp_game();
+    let drawn_by_loop = force_filtered_picture(renderer_on, game, crate::options_screen::is_open());
     if drawn_by_loop && !pops && !native && (original || direct_sharp) {
         FILTER_BILINEAR
     } else {

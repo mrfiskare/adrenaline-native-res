@@ -538,6 +538,7 @@ int kz_live_draw(SceGxmContext *ctx, const void **pixels, uint32_t *number) {
     S.n.us_issue = now() - a; S.n.us_age = now() - s->at;
     S.n.no_vertices = c.no_vertices; S.n.no_texture = c.no_texture; S.n.no_corners = c.no_corners; S.n.gathered = c.gathered; memcpy(S.n.tex, c.tex, sizeof c.tex);
     S.n.draws = c.draws; S.n.skipped = c.skipped; S.n.missing |= c.missing; S.n.passes = c.passes; S.n.mains = c.mains; S.n.deep = c.deep; S.n.texels = kz_render_texel_bytes(); S.n.uniforms = c.uniform_bytes;
+    S.n.made = c.converted; S.n.made_bytes = c.converted_bytes; S.n.palettes = c.palettes; S.n.read_bytes = c.hashed_bytes; memcpy(S.n.most, c.most, sizeof c.most);
     if (peek) { S.peek_counts = c; sceKernelSignalSema(S.gave, 1); }
     /* As the display's own scenes expect it. */
     sceGxmSetFrontStencilFunc(ctx, SCE_GXM_STENCIL_FUNC_ALWAYS, SCE_GXM_STENCIL_OP_KEEP, SCE_GXM_STENCIL_OP_KEEP, SCE_GXM_STENCIL_OP_KEEP, 0xffu, 0xffu);

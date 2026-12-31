@@ -4,6 +4,7 @@
 #include "kz_shaders.h"
 #include "kz_texfast.h"
 #include <malloc.h>
+#include <psp2/kernel/dmac.h>
 #include <psp2/kernel/processmgr.h>
 #include <stdlib.h>
 
@@ -215,6 +216,32 @@ static int palette(Events *e, const uint32_t *r, uint32_t format, uint32_t sets,
 #define WIDE(format) 0u
 #endif
 
+/* Whether GXM reads the texture's rows as the PSP wrote them. */
+static int as_it_is(const Events *e, const KzTexLevel *l, uint32_t levels, const uint8_t *from) {
+    return levels == 1u && l->format <= 3u && !WIDE(l->format) && !l->swizzled && l->w >= 8u && l->buffer_width >= l->w
+        && ((from >= e->mem->ram && from < e->mem->ram + e->mem->ram_bytes)); /* what isn't cached: the copying needs no care then */
+}
+/* From uncached memory to uncached memory: the Vita's copier does a MiB in 3 ms, the CPU in 10 and more. */
+static void copy_rows(const KzTexLevel *l, const uint8_t *from, uint32_t bytes, uint32_t wide, uint8_t *to) {
+    const uint32_t row = (uint32_t)l->w * wide, step = (uint32_t)l->buffer_width * wide, all = row * l->h;
+    uint32_t done = 0;
+    if (row == step) {
+        done = bytes < all ? bytes : all;
+        uint32_t at = 0;
+        if (done >= 16384u) while (at < done) {
+            const uint32_t n = done - at < 262144u ? done - at : 262144u;
+            if (sceDmacMemcpy(to + at, from + at, n) < 0) break;
+            at += n;
+        }
+        if (at < done) kz_fetch(to + at, from + at, done - at);
+    } else for (uint32_t at = 0; done < all; done += row, at += step) {
+        const uint32_t there = at >= bytes ? 0u : bytes - at < row ? bytes - at : row;
+        if (there) kz_fetch(to + done, from + at, there);
+        if (there < row) { done += there; break; }
+    }
+    if (done < all) memset(to + done, 0, all - done);
+}
+
 static int texture_made(Events *e, const uint32_t *r, int check, SceGxmTexture *to) {
     static const SceGxmTextureFormat formats[5] = {
         SCE_GXM_TEXTURE_FORMAT_U5U6U5_BGR, SCE_GXM_TEXTURE_FORMAT_U1U5U5U5_ABGR, SCE_GXM_TEXTURE_FORMAT_U4U4U4U4_ABGR,
@@ -273,7 +300,8 @@ static int texture_made(Events *e, const uint32_t *r, int check, SceGxmTexture *
         if (v < VERSIONS) t->now = (uint8_t)v;
         else {
             const uint8_t *stage = R.stage;
-            if (!fresh) for (uint32_t i = 0, at = 0; i < n; at += (size[i] + 63u) & ~63u, ++i) kz_fetch(R.stage + at, from[i], size[i]);
+            const int plain = !fresh && as_it_is(e, &level[0], n, from[0]); /* a film's picture, say: new for every frame */
+            if (!fresh && !plain) for (uint32_t i = 0, at = 0; i < n; at += (size[i] + 63u) & ~63u, ++i) kz_fetch(R.stage + at, from[i], size[i]);
             uint32_t bytes = 0, w = level[0].w, h = level[0].h;
             for (uint32_t i = 0; i < n; ++i) { bytes += ((w + 7u) & ~7u) * h * wide; w = w > 1u ? w / 2u : 1u; h = h > 1u ? h / 2u : 1u; }
             /* The oldest goes. Its place is used again, unless the GPU may still read it. */
@@ -284,7 +312,8 @@ static int texture_made(Events *e, const uint32_t *r, int check, SceGxmTexture *
             t->v[v].data = NULL;
             /* What the game has changed before it may change again: that stays in rows, which are made faster. */
             const int turned = fresh && !KZ_TRYING(KZ_TRY_ROWS) && e->mem->gather && level[0].w >= 8u && level[0].h >= 8u && ((level[0].w + 7u) & ~7u) * level[0].h * wide <= e->mem->gather_bytes;
-            for (uint32_t i = 0; i < n; ++i) {
+            if (plain) copy_rows(&level[0], from[0], size[0], wide, d);
+            else for (uint32_t i = 0; i < n; ++i) {
                 const KzTexLevel *l = &level[i];
                 const uint32_t pitch = ((l->w + 7u) & ~7u) * wide, out_bytes = pitch * l->h;
                 if (kz_tex_fast(l->w, l->h, l->buffer_width, l->format, l->swizzled, l->shift, l->mask, stage, size[i], turned ? e->mem->gather : d, pitch >> WIDE(format))) return -4;
@@ -296,6 +325,7 @@ static int texture_made(Events *e, const uint32_t *r, int check, SceGxmTexture *
                 else d += out_bytes;
             }
             ++c->converted; c->converted_bytes += bytes;
+            if (bytes > c->most[3]) { c->most[0] = origin[0]; c->most[1] = r[0xb8] & 0xffffu; c->most[2] = (uint32_t)plain << 28 | (uint32_t)fresh << 24 | n << 20 | format << 16 | (r[0xc2] & 1u) << 15 | (r[0xa8] & 0x7ffu); c->most[3] = bytes; }
             memcpy(t->key, key, sizeof key);
             t->v[v] = (Version){ hash, data, bytes, R.scene, turned };
             t->now = (uint8_t)v; t->used = 1;

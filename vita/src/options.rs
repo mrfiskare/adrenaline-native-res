@@ -136,6 +136,7 @@ unsafe extern "C" fn options_thread(_args: u32, _argp: *mut core::ffi::c_void) -
     // Until the PSP side is up its start is left alone: it hung once, on 31
     // December, with nothing of ours at work but this thread and the hooks.
     let mut started = false;
+    let mut turns = 0;
     // The 2D graphics look last put into the core (none yet).
     let mut applied_look: Option<u8> = None;
     // Menu tries left before the user log says the entry wasn't found.
@@ -189,7 +190,15 @@ unsafe extern "C" fn options_thread(_args: u32, _argp: *mut core::ffi::c_void) -
         crate::user_log::save();
         crate::blocks::note_free_user_memory();
         let mhz = ARM_CLOCK.load(Relaxed);
-        started |= adrenaline::psp_started();
+        if !started && adrenaline::psp_started() {
+            started = true;
+            crate::user_log::line(format_args!("OK: the PSP side is up ({} pictures shown so far)", crate::display_hooks::loop_flips()));
+        } else if !started && turns < 600 {
+            turns += 1;
+            if turns == 600 {
+                crate::user_log::line(format_args!("WARNING: the PSP side isn't up after 30 s ({} pictures shown so far)", crate::display_hooks::loop_flips()));
+            }
+        }
         if started && sys::scePowerGetArmClockFrequency() != mhz {
             sys::scePowerSetArmClockFrequency(mhz);
         }

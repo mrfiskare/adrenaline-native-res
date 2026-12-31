@@ -93,6 +93,11 @@ struct Numbers {
     known: u32,
     near: u32,
     why: [u32; 10],
+    made: u32,
+    made_bytes: u32,
+    palettes: u32,
+    read_bytes: u32,
+    most: [u32; 4],
 }
 
 extern "C" {
@@ -476,7 +481,7 @@ const NUMBERS_FILE: &[u8] = b"ux0:data/nativeres/kzodg.txt\0";
 
 /// Appends a line to the numbers' file. Report thread only.
 unsafe fn append(text: core::fmt::Arguments) {
-    let mut bytes = [0u8; 640];
+    let mut bytes = [0u8; 896];
     let mut line = TextBuffer::new(&mut bytes);
     let _ = line.write_fmt(text);
     let _ = line.write_str("\n");
@@ -629,10 +634,11 @@ unsafe extern "C" fn report_thread(_args: u32, _argp: *mut c_void) -> i32 {
                     PAUSES.load(Ordering::Relaxed)
                 ));
                 append(format_args!(
-                    "  why no_vertices={} no_texture={} no_corners={} | kept={} sources={} lost={} full={} | saves={} restores={} unsaved={} | gathered={} forgot={} tex={:08x} size={:04x} format={:06x} bytes={} | passes={} texels={} mains={} deep={} us_gpu={} behind={} | plan={} scanned={} looked={} known={} near={} rewritten={} why={:?}",
+                    "  why no_vertices={} no_texture={} no_corners={} | kept={} sources={} lost={} full={} | saves={} restores={} unsaved={} | gathered={} forgot={} tex={:08x} size={:04x} format={:06x} bytes={} | passes={} texels={} mains={} deep={} us_gpu={} behind={} | plan={} scanned={} looked={} known={} near={} rewritten={} why={:?} | made={} bytes={} palettes={} read={} most={:08x} {:04x} {:08x} {}",
                     n.no_vertices, n.no_texture, n.no_corners, n.kept, n.sources, n.lost, n.full, n.saves, n.restores, n.unsaved,
                     n.gathered, n.forgot, n.tex[0], n.tex[1], n.tex[2], n.tex[3], n.passes, n.texels, n.mains, n.deep, n.us_gpu, n.behind,
-                    n.us_plan, n.scanned, n.looked, n.known, n.near, n.rewritten, n.why
+                    n.us_plan, n.scanned, n.looked, n.known, n.near, n.rewritten, n.why,
+                    n.made, n.made_bytes, n.palettes, n.read_bytes, n.most[0], n.most[1], n.most[2], n.most[3]
                 ));
                 let c = clocks(&n);
                 let ms = |i: usize| c[i].saturating_sub(clocks_before[i]) / 1000;

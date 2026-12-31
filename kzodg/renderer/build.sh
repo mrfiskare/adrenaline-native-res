@@ -36,7 +36,7 @@ for j in $JOBS; do wait "$j"; done
 # shellcheck disable=SC2086
 arm-vita-eabi-gcc $OBJECTS "$OUT/texconv.o" -Wl,-q -Wl,--defsym,__sce_headroom=0x2000 -o "$OUT/$NAME.elf" \
     -lSceGxm_stub -lSceDisplay_stub -lSceCtrl_stub -lSceLibKernel_stub -lSceSysmem_stub -lSceKernelThreadMgr_stub -lSceIofilemgr_stub \
-    -lScePower_stub -lSceProcessmgr_stub -lm
+    -lScePower_stub -lSceProcessmgr_stub -lSceKernelDmacMgr_stub -lm
 if arm-vita-eabi-nm "$OUT/$NAME.elf" | grep -E '_from_arm$|_veneer$'; then echo "jumps through the linker's own code, see above" >&2; exit 1; fi
 vita-elf-create "$OUT/$NAME.elf" "$OUT/$NAME.velf"
 vita-make-fself -c "$OUT/$NAME.velf" "$OUT/eboot.bin"

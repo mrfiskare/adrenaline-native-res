@@ -33,6 +33,7 @@ typedef struct {
     uint32_t rewritten;                 /* since the start: vertices or indices left in their place that were others by the end of the frame */
     uint32_t us_plan, scanned, looked, known, near; /* of the last one: planning, and kz_cull.h: meshes read anew, triangles looked at, groups their box was enough for */
     uint32_t why[10];                   /* bytes of `kept` by reason, and the GE's copies, kz_keep.h */
+    uint32_t made, made_bytes, palettes, read_bytes, most[4]; /* of the last one: textures made and what was read of others to see whether they are still the same; kz_render.h */
 } KzLiveNumbers;
 
 void kz_live_bytes(uint32_t *surfaces, uint32_t *slots, uint32_t *cached);

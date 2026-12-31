@@ -434,18 +434,32 @@ unsafe extern "C" fn end_scene_hooked(context: *mut Context, vertex: *const gxm:
 
 type DisplayQueueAddEntry = unsafe extern "C" fn(*mut gxm::SyncObject, *mut gxm::SyncObject, *const c_void) -> i32;
 
+extern "C" {
+    // Our module's import, not the AdrenalineUser import we patch below.
+    fn sceGxmDisplayQueueAddEntry(old: *mut gxm::SyncObject, new: *mut gxm::SyncObject, data: *const c_void) -> i32;
+}
+
+const FLIP_HOOK_REF_TIMEOUT_US: u64 = 20_000;
+
 /// vita2d queues the display buffer just drawn (its callback data's first
 /// word is the buffer). GXM belongs to ScePspemu, so the entry goes to
 /// Sony's display callback (ScePspemu 0x810734EC, 2026-11-14): it reads only
 /// that first word (sceDisplaySetFrameBuf with it, pitch 1024, 960x544,
 /// sync 1), so the stack bytes after vita2d's 4-byte data are harmless.
 unsafe extern "C" fn display_queue_add_entry_hooked(old: *mut gxm::SyncObject, new: *mut gxm::SyncObject, data: *const c_void) -> i32 {
+    // Keep the stock swap if the hook is callable but taiHEN hasn't returned
+    // its chain. Never fake a successful swap (the sync objects still matter).
+    let address = if cfg!(feature = "kzodg") {
+        DISPLAY_QUEUE_ADD_ENTRY.next_or(FLIP_HOOK_REF_TIMEOUT_US, sceGxmDisplayQueueAddEntry as *const c_void)
+    } else {
+        DISPLAY_QUEUE_ADD_ENTRY.next()
+    };
     let display = on_display_thread();
     if display && !data.is_null() {
         QUEUED_BUFFER.store(*(data as *const u32), Relaxed);
         SWAP_COUNT.fetch_add(1, Relaxed);
     }
-    let next: DisplayQueueAddEntry = core::mem::transmute(DISPLAY_QUEUE_ADD_ENTRY.next());
+    let next: DisplayQueueAddEntry = core::mem::transmute(address);
     let result = next(old, new, data);
     if display {
         ext::after_swap();
@@ -788,7 +802,14 @@ const PSP_WIDTH: u32 = 480;
 type SetFrameBuf = unsafe extern "C" fn(*const sys::SceDisplayFrameBuf, i32) -> i32;
 
 unsafe extern "C" fn set_frame_buf_hooked(frame: *const sys::SceDisplayFrameBuf, sync: i32) -> i32 {
-    let next: SetFrameBuf = core::mem::transmute(SET_FRAME_BUF.next());
+    // This callback hit the install window before (4da67eb). On timeout
+    // keep the real framebuffer submission via our own unhooked import.
+    let address = if cfg!(feature = "kzodg") {
+        SET_FRAME_BUF.next_or(FLIP_HOOK_REF_TIMEOUT_US, sys::sceDisplaySetFrameBuf as *const c_void)
+    } else {
+        SET_FRAME_BUF.next()
+    };
+    let next: SetFrameBuf = core::mem::transmute(address);
     let result = next(frame, sync);
     if result >= 0 && !frame.is_null() && (*frame).width != PSP_WIDTH {
         LOOP_FLIPS.fetch_add(1, Relaxed);
