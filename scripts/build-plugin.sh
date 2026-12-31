@@ -28,10 +28,25 @@ if [ "${GE_GXM:-0}" = 1 ]; then
   GE_OBJECT=target/ge-gxm/source/build/vita/nativeres-ge-frame.plugin.o
 fi
 
+KZODG_OBJECTS=
+KZODG_FEATURES=
+if [ "${KZODG:-0}" = 1 ]; then
+  [ -z "$GE_OBJECT" ] || { echo 'KZODG and GE_GXM exclude each other' >&2; exit 1; }
+  # KZODG_FAST=1: the version to play with, which measures and writes nothing but log.txt.
+  if [ "${KZODG_FAST:-0}" = 1 ]; then
+    KZODG_FEATURES=kzodg-fast
+    NATIVERES_VERSION=$NATIVERES_VERSION-fast
+  fi
+  sh kzodg/renderer/build-live.sh "$OUT/kzodg"
+  KZODG_OBJECTS="$OUT/kzodg/kz_live.o $OUT/kzodg/kz_render.o $OUT/kzodg/kz_texfast.o $OUT/kzodg/kz_mem.o $OUT/kzodg/texconv.o -lm"
+fi
+
 # core from source (the Vita is a tier-3 target); compiler_builtins brings
 # memcpy/memset/memcmp/strlen, since no C library is linked.
 cargo $NIGHTLY build --release -p nativeres-plugin --target $VITA_TARGET \
   ${GE_OBJECT:+--features ge-gxm} \
+  ${KZODG_OBJECTS:+--features kzodg} \
+  ${KZODG_FEATURES:+--features $KZODG_FEATURES} \
   ${GE_ORACLE:+--features ge-oracle} \
   ${BENCH_MEASURE:+--features bench-measure} \
   -Z build-std=core,compiler_builtins -Z build-std-features=compiler-builtins-mem
@@ -67,7 +82,7 @@ arm-vita-eabi-gcc -Wl,-q -nostartfiles -nostdlib \
   -Wl,--defsym,__sce_headroom=0x2000 \
   -o "$OUT/nativeres.elf" \
   target/$VITA_TARGET/release/libnativeres_plugin.a \
-  $GE_OBJECT \
+  $GE_OBJECT $KZODG_OBJECTS \
   -Wl,--start-group \
   -ltaihen_stub -lSceLibKernel_stub -lSceKernelThreadMgr_stub -lSceSysmem_stub \
   -lSceKernelModulemgr_stub -lSceProcessmgr_stub \

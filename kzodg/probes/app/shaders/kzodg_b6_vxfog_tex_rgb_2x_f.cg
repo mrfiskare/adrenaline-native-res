@@ -1,0 +1,11 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// M0.6 B6 (COST ONLY fog): 2x MODULATE + TCC_RGB + vertex fog add, no fog uniform.
+half4 main(
+    float3 uv : TEXCOORD0,
+    half4 color : TEXCOORD1,
+    half3 fogAdd : TEXCOORD4,
+    uniform sampler2D tex : TEXUNIT0) : COLOR
+{
+    half4 t = tex2Dproj<half4>(tex, uv);
+    return half4(saturate(t.rgb * color.rgb * 2.0h) + fogAdd, color.a);
+}

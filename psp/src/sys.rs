@@ -112,7 +112,8 @@ import_library!("SystemCtrlForKernel", 0x00090000, 2,
     sctrlHENFindFunction = 0x159AF5CC,
     sctrlHENPatchSyscall = 0xF988C1DC,
 );
-import_library!("LoadCoreForKernel", 0x00090000, 1,
+import_library!("LoadCoreForKernel", 0x00090000, 2,
+    sceKernelFindModuleByName = 0xCF8A41B1,
     sceKernelIcacheClearAll = 0xD8779AC6,
 );
 import_library!("UtilsForKernel", 0x00090000, 4,
@@ -221,6 +222,8 @@ extern "C" {
     /// Points the system call of the function at `address` to `function`.
     pub fn sctrlHENPatchSyscall(address: u32, function: *const c_void) -> i32;
 
+    /// The loaded module of that name (`SceModule`), or null.
+    pub fn sceKernelFindModuleByName(name: *const u8) -> *const c_void;
     pub fn sceKernelIcacheClearAll();
     pub fn sceKernelDcacheWritebackInvalidateAll();
     pub fn sceKernelDcacheWritebackRange(address: *const c_void, size: u32);

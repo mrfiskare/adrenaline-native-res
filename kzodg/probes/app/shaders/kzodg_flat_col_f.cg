@@ -1,0 +1,6 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// M0.5 Part B3/B4/B5: flat color fragment shader paired with pixel_v / mesh_*_v.
+// shacc: precise
+half4 main(half4 color : TEXCOORD1) : COLOR {
+    return color;
+}

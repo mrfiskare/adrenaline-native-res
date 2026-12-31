@@ -1,0 +1,13 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// M0.5 Part A: __nativecolor framebuffer read that increments RGB by +1/255
+// per layer so hidden-surface removal cannot drop layers and pixel checks
+// verify that all N layers executed.
+__nativecolor __regformat unsigned char4 main(
+    __regformat unsigned char4 target : FRAGCOLOR) : COLOR
+{
+    return unsigned char4(
+        (unsigned char)(target.r + 1),
+        (unsigned char)(target.g + 1),
+        (unsigned char)(target.b + 1),
+        target.a);
+}

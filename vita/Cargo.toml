@@ -19,5 +19,9 @@ miniz_oxide = { version = "0.9", default-features = false }
 
 [features]
 ge-gxm = []
+# KZODG (kzodg/renderer) where ge-gxm would be: shares its places in the display loop.
+kzodg = ["ge-gxm"]
+# Without its numbers (kzodg.txt), saved frames and the threads' phases.
+kzodg-fast = ["kzodg"]
 ge-oracle = ["ge-gxm"]
 bench-measure = []

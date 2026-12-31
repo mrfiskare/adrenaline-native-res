@@ -1,0 +1,16 @@
+**/build/
+*.gep
+*.ppdmp
+*.pixels
+*.log
+*.png
+*.bmp
+*.vpk
+*.suprx
+*.elf
+*.velf
+*.o
+*.a
+vita3k-*/
+profile/
+compiler-profile/

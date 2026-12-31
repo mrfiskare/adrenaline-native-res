@@ -1,0 +1,16 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// M0 Probe 5 (0E): instanced sprite vertex shader.
+// Stream 0 (INDEX_16BIT): aCorner in [0,1]^2.
+// Stream 1 (INSTANCE_16BIT): aRect = (x0, y0, w, h) in pixels, aColor = RGBA8.
+void main(
+    float2 aCorner,
+    float4 aRect,
+    float4 aColor,
+    uniform float4x4 wvp,
+    out float4 vPosition : POSITION,
+    out float4 vColor : COLOR)
+{
+    float2 pos = aRect.xy + aCorner * aRect.zw;
+    vPosition = mul(float4(pos, 0.0f, 1.0f), wvp);
+    vColor = aColor;
+}

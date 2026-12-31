@@ -1,0 +1,11 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// M0.6 B6: 2x MODULATE + TCC_RGBA, no fog, no precise.
+half4 main(
+    float3 uv : TEXCOORD0,
+    half4 color : TEXCOORD1,
+    uniform sampler2D tex : TEXUNIT0) : COLOR
+{
+    half4 c = tex2Dproj<half4>(tex, uv) * color;
+    c.rgb = saturate(c.rgb * 2.0h);
+    return c;
+}

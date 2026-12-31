@@ -1,0 +1,14 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// M0.5 Part B5 (REALISTIC): simple textured multiply shader with linear fog.
+// shacc: precise
+half4 main(
+    float3 uv : TEXCOORD0,
+    half4 color : TEXCOORD1,
+    float3 fog : TEXCOORD2,
+    uniform sampler2D tex : TEXUNIT0,
+    uniform float4 fogColor) : COLOR
+{
+    half4 c = tex2Dproj<half4>(tex, uv) * color;
+    c.rgb = lerp((half3)fogColor.rgb, c.rgb, (half)saturate(fog.x));
+    return c;
+}

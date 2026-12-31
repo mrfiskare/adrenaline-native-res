@@ -122,6 +122,21 @@ pub fn ours_to_draw(screen: AdrenalineScreen) -> bool {
     !(screen.pops_mode || screen.draw_native || screen.savestate_screen || screen.home_menu || screen.xmb)
 }
 
+/// A renderer that only runs in games must not opt the PSP boot or XMB into
+/// vita2d. The options overlay, if explicitly opened, still needs a scene.
+pub fn force_filtered_picture(renderer_on: bool, game: bool, options_open: bool) -> bool {
+    (renderer_on && game) || options_open
+}
+
+#[cfg(test)]
+#[test]
+fn stock_picture_until_game_or_options_overlay() {
+    assert!(!force_filtered_picture(true, false, false)); // boot / XMB
+    assert!(force_filtered_picture(true, true, false));
+    assert!(!force_filtered_picture(false, true, false));
+    assert!(force_filtered_picture(false, false, true));
+}
+
 /// Whether a frame taken from the frame handover (`triple_buffer`) belongs
 /// to a game the user quit. Forgetting our render targets in the XMB was
 /// not enough: the handover still held the quit game's last frame, and

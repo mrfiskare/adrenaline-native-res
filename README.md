@@ -3,30 +3,38 @@
 > ## About this fork
 >
 > **mrfiskare/adrenaline-native-res** is a fork of [Divi-0/adrenaline-native-res](https://github.com/Divi-0/adrenaline-native-res) (NativeRes).
-> It is the integration platform of a small PSP-to-Vita graphics ecosystem. Its goal is to make the
-> [ge-gxm](https://github.com/mrfiskare/ge-gxm) translation core the active secondary renderer, so PSP games are drawn at
-> 960×544 with GXM while Sony's GE, display lists and game-visible behaviour stay untouched.
+> It is the home of a small PSP-to-Vita graphics project: PSP games drawn by the Vita's own graphics chip at 960×544, inside
+> stock Adrenaline, while Sony's emulation keeps running untouched.
 >
-> **Fork status: live opt-in `ge-gxm` backend verified on Vita (promotion blocked on performance/oracle gates).** This fork has no
-> releases of its own. The installation steps, `releases` link and supported-games page below are
-> upstream's, so use [upstream's releases](https://github.com/Divi-0/adrenaline-native-res/releases). The fork was set up from upstream `main` at
-> `8140645`.
+> **Status, 31 December 2026: feature work is paused for a review of how to go on.** Three renderers live here:
+>
+> | Renderer | Build | State |
+> |---|---|---|
+> | **KZODG**, in [kzodg/](kzodg/) | `KZODG=1 sh scripts/build-plugin.sh` | The current one. Runs in four games on a Vita, mostly at the games' 30 pictures per second; many other games still have picture faults. See the [measured results](kzodg/reports/plugin-evidence.md) |
+> | [ge-gxm](https://github.com/mrfiskare/ge-gxm) | `GE_GXM=1 sh scripts/build-plugin.sh` | Paused since 29 December: more accurate, but about 5 to 13 pictures per second in the two games measured |
+> | NativeRes, upstream's | `sh scripts/build-plugin.sh` | Upstream's work. The rest of this file describes it |
+>
+> KZODG shares no renderer code with the other two. This public fork has no releases of its own. The installation steps, the
+> `releases` link and the supported-games page below are upstream's, so use
+> [upstream's releases](https://github.com/Divi-0/adrenaline-native-res/releases) for NativeRes. The fork was set up from
+> upstream `main` at `8140645`.
 >
 > | Ecosystem repository | Role | Status |
 > |---|---|---|
-> | [ge-gxm](https://github.com/mrfiskare/ge-gxm) | PSP GE → Vita GXM translation core (single authoritative renderer) | Pinned (`9d059b0`), 292/292 conformance on Vita3K 4691 & Vita |
-> | [ge-bench](https://github.com/mrfiskare/ge-bench) | Baselines, profiling and regression measurements | M0 & M1 full matrix measured on physical Vita |
-> | **adrenaline-native-res** (this fork) | Integration fork; the final product | Opt-in live `ge-gxm` backend (`GE_GXM=1`) |
-> | [ge-capture](https://github.com/mrfiskare/ge-capture) | Low-overhead, faithful live GE capture and transport | Built-in `core/src/ge_capture.rs` boundary (extensible) |
-> | [ge-cache](https://github.com/mrfiskare/ge-cache) | Graphics resource reuse and invalidation | Planned · next optimization target |
-> | [ge-fast](https://github.com/mrfiskare/ge-fast) | Measured performance patches for ge-gxm | Planned · next optimization target |
-> | [ge-present](https://github.com/mrfiskare/ge-present) | Nonblocking frame delivery and pacing | Double-buffered DMA readback staging in `targets.rs` |
-> | [ge-vita-companion](https://github.com/mrfiskare/ge-vita-companion) | Optional access to a physical Vita for hardware checks | Automated deploy/run/collect/restore active |
+> | [ge-gxm](https://github.com/mrfiskare/ge-gxm) | PSP GE → Vita GXM translation core | Paused since 29 December 2026: accurate, but too slow in heavy games |
+> | [ge-bench](https://github.com/mrfiskare/ge-bench) | Baselines, profiling and regression measurements | In use, on a real Vita with real games too |
+> | **adrenaline-native-res** (this fork) | Integration fork; holds the current renderer, KZODG | Feature work paused for a review, 31 December 2026 |
+> | [ge-capture](https://github.com/mrfiskare/ge-capture) | Low-overhead, faithful live GE capture and transport | Implemented in the fork for ge-gxm; documentation only; paused |
+> | [ge-cache](https://github.com/mrfiskare/ge-cache) | Graphics resource reuse and invalidation | First work merged into ge-gxm; documentation only; paused |
+> | [ge-fast](https://github.com/mrfiskare/ge-fast) | Measured performance patches for ge-gxm | Patches taken into ge-gxm; paused |
+> | [ge-present](https://github.com/mrfiskare/ge-present) | Nonblocking frame delivery and pacing | Implemented for the ge-gxm build; paused |
+> | [ge-vita-companion](https://github.com/mrfiskare/ge-vita-companion) | Optional access to a physical Vita for hardware checks | In use |
 >
-> - **Planned work:** [initial-one-shot.md](initial-one-shot.md) (integration prompt) ·
->   [docs/references.md](docs/references.md) (verified sources)
-> - **Building and testing:** [dependency updates, integration and milestone protocol](docs/ge-integration.md) ·
->   [measured milestone results](docs/ge-milestones.md).
+> - **KZODG:** [overview](kzodg/README.md) · [measured results](kzodg/reports/plugin-evidence.md) ·
+>   [work by other agents and what became of it](kzodg/reports/outside-work.md)
+> - **ge-gxm in the fork:** [integration and milestone protocol](docs/ge-integration.md) ·
+>   [milestone results](docs/ge-milestones.md) · [first integration plan](initial-one-shot.md) ·
+>   [sources](docs/references.md)
 > - **License:** GPL-3.0-or-later, as upstream. All upstream credits below remain in force.
 > - **AI disclosure:** AI assistance is used for project planning, documentation and development.
 >   AI-generated changes are subject to testing and review; no claim of hardware validation is made

@@ -1,0 +1,13 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// M0.7 B7: as kzodg_b7_fog_f, the alpha from the color alone (TCC RGB).
+// The vertex program has doubled color.rgb already (0..2) where the GE doubles.
+half4 main(
+    float3 uv : TEXCOORD0,
+    half4 color : TEXCOORD1,
+    half fog : TEXCOORD2,
+    half3 fogAdd : TEXCOORD4,
+    uniform sampler2D tex : TEXUNIT0) : COLOR
+{
+    half4 t = tex2Dproj<half4>(tex, uv);
+    return half4(saturate(t.rgb * color.rgb) * fog + fogAdd, color.a);
+}

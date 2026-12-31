@@ -121,7 +121,7 @@ fn load() {
     nativeres_core::texture::SLOPE_MIP.store(options.slope_mip, Relaxed);
     frame_loop::SMOOTH_TEXTURES.store(options.smooth as u8, Relaxed);
     crate::display_hooks::timings::set_game_fps_label(options.game_fps);
-    keep_arm_clock(options.arm_clock);
+    ARM_CLOCK.store(options.arm_clock, Relaxed); // set by the thread once the PSP side is up
 }
 
 /// Our settings thread: applies the file, puts "NativeRes Options" into
@@ -133,6 +133,10 @@ fn load() {
 unsafe extern "C" fn options_thread(_args: u32, _argp: *mut core::ffi::c_void) -> i32 {
     load();
     let mut menu_installed = false;
+    // Until the PSP side is up its start is left alone: it hung once, on 31
+    // December, with nothing of ours at work but this thread and the hooks.
+    let mut started = false;
+    let mut turns = 0;
     // The 2D graphics look last put into the core (none yet).
     let mut applied_look: Option<u8> = None;
     // Menu tries left before the user log says the entry wasn't found.
@@ -186,7 +190,16 @@ unsafe extern "C" fn options_thread(_args: u32, _argp: *mut core::ffi::c_void) -
         crate::user_log::save();
         crate::blocks::note_free_user_memory();
         let mhz = ARM_CLOCK.load(Relaxed);
-        if sys::scePowerGetArmClockFrequency() != mhz {
+        if !started && adrenaline::psp_started() {
+            started = true;
+            crate::user_log::line(format_args!("OK: the PSP side is up ({} pictures shown so far)", crate::display_hooks::loop_flips()));
+        } else if !started && turns < 600 {
+            turns += 1;
+            if turns == 600 {
+                crate::user_log::line(format_args!("WARNING: the PSP side isn't up after 30 s ({} pictures shown so far)", crate::display_hooks::loop_flips()));
+            }
+        }
+        if started && sys::scePowerGetArmClockFrequency() != mhz {
             sys::scePowerSetArmClockFrequency(mhz);
         }
         sys::sceKernelDelayThread(50 * 1000);

@@ -80,8 +80,29 @@ impl Hook {
         // another thread in that window found 0 and faulted (2026-11-20,
         // C2-12828-1 in SceGxmDisplayQueue on the first "fliplog start").
         // Such a call waits for it; afterwards this is one load as before.
+        self.next_inner(None)
+    }
+
+    /// Like `next`, but the caller has a safe direct import to use if taiHEN
+    /// never publishes the reference. Do not use for hooks whose chain is
+    /// needed for correctness (e.g. Adrenaline's RemoteMsfs replacement).
+    ///
+    /// # Safety
+    /// Only inside the hook. `direct` must be a callable, unhooked import
+    /// with the hooked function's signature.
+    pub unsafe fn next_or(&self, timeout_us: u64, direct: *const c_void) -> *const c_void {
+        self.next_inner(Some((timeout_us, direct)))
+    }
+
+    unsafe fn next_inner(&self, fallback: Option<(u64, *const c_void)>) -> *const c_void {
         let mut current = self.reference.load(Ordering::Acquire) as *const HookLink;
+        let start = if current.is_null() && fallback.is_some() { crate::sys::now_us() } else { 0 };
         while current.is_null() {
+            if let Some((timeout_us, direct)) = fallback {
+                if crate::sys::now_us().wrapping_sub(start) >= timeout_us {
+                    return direct;
+                }
+            }
             crate::sys::sceKernelDelayThread(50);
             current = self.reference.load(Ordering::Acquire) as *const HookLink;
         }

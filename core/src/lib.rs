@@ -98,6 +98,7 @@ pub mod sha256;
 pub mod snapshot;
 pub mod span;
 pub mod stats;
+pub mod syscalls;
 pub mod texel_grid;
 pub mod tie_levels;
 pub mod texgen_run;

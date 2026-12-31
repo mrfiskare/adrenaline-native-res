@@ -1,0 +1,10 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// M0.5 Part B4 (LOWER BOUND) and B5: simple textured multiply shader.
+// shacc: precise
+half4 main(
+    float3 uv : TEXCOORD0,
+    half4 color : TEXCOORD1,
+    uniform sampler2D tex : TEXUNIT0) : COLOR
+{
+    return tex2Dproj<half4>(tex, uv) * color;
+}
