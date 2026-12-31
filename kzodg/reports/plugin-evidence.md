@@ -19,7 +19,9 @@ one run per build and game, so differences of a few percent prove nothing.
 
 Processor time per picture in `55e879b`, four stages that overlap on three cores (follow the list / group / cull / issue):
 race 7.1 / 8.0 / 6.2 / 9.9 ms, God of War 15.1 / 11.7 / 8.3 / 10.4, Daxter's menu 23.9 / 21.2 / 21.4 / 15.0. GPU 14 to 29 ms.
-`955ba29` ran only in Medal of Honor before the pause: battle 30.0, walk 29.9.
+`955ba29`, the last build before the pause, ran in all four games, debug and fast file, without a crash or a new picture
+fault. Debug: God of War's first scene 30.9 and walk 23.4, Need for Speed 30.0, Daxter's menu 25.1 and level 29.3, Medal of
+Honor's battle 30.0. The fast file showed no measurable gain. Its short wrong pictures weren't looked for.
 
 ## Faults seen on the Vita, and what they were
 
