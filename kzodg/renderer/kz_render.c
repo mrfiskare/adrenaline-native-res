@@ -574,13 +574,15 @@ int kz_canvases_open(KzCanvases *c, uint8_t *color, uint8_t *depth) {
 }
 /* A picture beside the main one as a texture, with the PSP's stored alpha where its format has one. `scale`:
  * what the coordinates get, for the part of it that is there. `alpha_chan`: bind as RGBA so .r is A. */
-static int canvas_texture(const uint8_t *pixels, uint32_t column, uint32_t row, const uint32_t *r, int alpha_chan, float scale[3], SceGxmTexture *t) {
+static int canvas_texture(const uint8_t *pixels, uint32_t column, uint32_t row, const uint32_t *r, int alpha_chan, int packed, float scale[3], SceGxmTexture *t) {
     const uint32_t format = r[0xc3] & 15u, h = 1u << kz_texture_log(r[0xb8] >> 8), filter = format < 4u ? r[0xc6] : 0u;
     const uint32_t w = (1u << kz_texture_log(r[0xb8])) >> (format == 5u) /* two bytes to a pixel */;
     const uint32_t wide = w < KZ_CANVAS_W - column ? w : KZ_CANVAS_W - column, high = h < KZ_CANVAS_H - row ? h : KZ_CANVAS_H - row;
-    const SceGxmTextureFormat fmt = alpha_chan ? SCE_GXM_TEXTURE_FORMAT_U8U8U8U8_RGBA
+    const SceGxmTextureFormat fmt = packed ? (alpha_chan ? SCE_GXM_TEXTURE_FORMAT_U5U5U5U1_RGBA
+        : format && format < 4u ? SCE_GXM_TEXTURE_FORMAT_U1U5U5U5_ABGR : SCE_GXM_TEXTURE_FORMAT_X1U5U5U5_1BGR)
+        : alpha_chan ? SCE_GXM_TEXTURE_FORMAT_U8U8U8U8_RGBA
         : (format && format < 4u ? SCE_GXM_TEXTURE_FORMAT_U8U8U8U8_ABGR : SCE_GXM_TEXTURE_FORMAT_X8U8U8U8_1BGR);
-    const int rc = sceGxmTextureInitLinearStrided(t, pixels + (row * KZ_CANVAS_W + column) * 4u, fmt, wide, high, KZ_CANVAS_W * 4u);
+    const int rc = sceGxmTextureInitLinearStrided(t, pixels + row * KZ_CANVAS_W * 4u + column * (packed ? 2u : 4u), fmt, wide, high, KZ_CANVAS_W * 4u);
     if (rc) return rc;
     scale[2] = format == 5u ? -0.5f / (float)wide : 0.0f; /* of which it is the second */
     scale[0] = (float)w / (float)wide; scale[1] = (float)h / (float)high;
@@ -668,7 +670,7 @@ static int start(const KzTarget *to, const uint32_t *there, uint32_t *used) {
     return to->before == there && there ? 0 : fill(to, to->fill_color, 255u, -1, to->before, NULL, used);
 }
 /* Copies a rectangle 1:1 from another canvas (preserving RGBA) into the currently bound canvas. */
-static int canvas_copy(const KzTarget *to, const uint8_t *src_pixels, uint32_t src_x, const KzPass *dst, uint32_t *used) {
+static int canvas_copy(const KzTarget *to, const uint8_t *src_pixels, uint32_t src_x, const KzPass *dst, int packed, uint32_t *used) {
     static const float at[6][5] = { { 0, 0, 0, 0, 0 }, { 512, 0, 512, 0, 0 }, { 0, 272, 0, 272, 0 }, { 0, 272, 0, 272, 0 }, { 512, 0, 512, 0, 0 }, { 512, 272, 512, 272, 0 } };
     static uint32_t r[256], m[128];
     static KzPixel p;
@@ -687,7 +689,9 @@ static int canvas_copy(const KzTarget *to, const uint8_t *src_pixels, uint32_t s
     v.draw[6][0] = 1.0f / (float)KZ_CANVAS_W; v.draw[6][1] = 1.0f / (float)KZ_CANVAS_H;
     v.draw[6][2] = ((float)src_x - (float)dst->x) / (float)KZ_CANVAS_W; v.draw[6][3] = 0.0f;
     SceGxmTexture t;
-    if ((rc = sceGxmTextureInitLinear(&t, src_pixels, SCE_GXM_TEXTURE_FORMAT_U8U8U8U8_ABGR, KZ_CANVAS_W, KZ_CANVAS_H, 0)) != 0) return rc;
+    rc = packed ? sceGxmTextureInitLinearStrided(&t, src_pixels, SCE_GXM_TEXTURE_FORMAT_U1U5U5U5_ABGR, KZ_CANVAS_W, KZ_CANVAS_H, KZ_CANVAS_W * 4u)
+        : sceGxmTextureInitLinear(&t, src_pixels, SCE_GXM_TEXTURE_FORMAT_U8U8U8U8_ABGR, KZ_CANVAS_W, KZ_CANVAS_H, 0);
+    if (rc) return rc;
     sceGxmTextureSetMinFilter(&t, SCE_GXM_TEXTURE_FILTER_POINT);
     sceGxmTextureSetMagFilter(&t, SCE_GXM_TEXTURE_FILTER_POINT);
     sceGxmTextureSetUAddrMode(&t, SCE_GXM_TEXTURE_ADDR_CLAMP);
@@ -1054,6 +1058,7 @@ int kz_render_scene(const KzTarget *to, const KzMemory *mem, const KzOut *out, c
     }
     /* One that is left for others and gone on with needs its depth and stencil again. */
     const KzPlan *const plan = to->canvases && out->plan && out->plan->passes ? out->plan : NULL;
+    const int packed_5551 = plan && kz_plan_5551(plan);
     uint32_t last_deep = 0; /* the last group that needs the depth or stencil of an earlier scene */
     int whole = 0;          /* one of them needs the depth, not the stencil alone */
     int alpha_there = 0; /* the main picture's stored alpha is in its pixels, for those beside it */
@@ -1156,10 +1161,10 @@ int kz_render_scene(const KzTarget *to, const KzMemory *mem, const KzOut *out, c
             const KzPass *const before = scene && scene != ~0u ? &plan->pass[scene - 1u] : NULL;
             const int joined = side && before && canvas->keeps && before->canvas == canvas->canvas && !before->deep && !canvas->deep && !before->kind && !canvas->kind;
             if (scene != ~0u && !joined) {
-                if (before && before->store_alpha && before->psm && !before->kind) {
+                if (before && before->store_alpha && before->psm && before->kind != 1u) {
                     const uint32_t full = before->psm == 3u ? 255u : before->psm == 2u ? 15u : 1u;
                     sceGxmSetViewport(ctx, KZ_CANVAS_W / 2.0f, KZ_CANVAS_W / 2.0f, KZ_CANVAS_H / 2.0f, -(KZ_CANVAS_H / 2.0f), 0.5f, 0.5f);
-                    if ((rc = store_alpha(to, &other_held, full, before, before->keeps && !side_cleared, &used)) != 0) goto end;
+                    if ((rc = store_alpha(to, &other_held, full, before, !before->kind && before->keeps && !side_cleared, &used)) != 0) goto end;
                     for (uint32_t k = 0; k <= full; ++k) c->alphas += other_held.can[k];
                 }
                 if ((rc = end_scene(to, c, scene)) != 0) return rc;
@@ -1192,21 +1197,37 @@ int kz_render_scene(const KzTarget *to, const KzMemory *mem, const KzOut *out, c
                     break;
                 }
                 const uint32_t target_c = canvas->kind == 1u ? canvas->copy_from : canvas->canvas;
+                const int packed = packed_5551 && canvas->psm == 1u;
+                SceGxmColorSurface packed_surface;
+                const SceGxmColorSurface *color = &to->canvases->surface[target_c];
+                if (packed) {
+                    /* Keep the same byte pitch and allocation as RGBA8. */
+                    rc = sceGxmColorSurfaceInit(&packed_surface, SCE_GXM_COLOR_FORMAT_U1U5U5U5_ABGR, SCE_GXM_COLOR_SURFACE_LINEAR, SCE_GXM_COLOR_SURFACE_SCALE_NONE,
+                        SCE_GXM_OUTPUT_REGISTER_SIZE_32BIT, KZ_CANVAS_W, KZ_CANVAS_H, KZ_CANVAS_W * 2u, to->canvases->pixels[target_c]);
+                    if (rc) return rc;
+                    color = &packed_surface;
+                }
                 canvas_depth = to->canvases->depth;
                 const uint32_t valid_w = (plan->wide[target_c] + 31u) & ~31u, valid_h = (plan->high[target_c] + 31u) & ~31u; /* whole tiles */
                 const SceGxmValidRegion valid = { (valid_w < KZ_CANVAS_W ? valid_w : KZ_CANVAS_W) - 1u, (valid_h < KZ_CANVAS_H ? valid_h : KZ_CANVAS_H) - 1u };
+                const int store = !!(canvas->deep & KZ_DEEP_STORE);
+                const int load = (canvas->deep & KZ_DEEP_LOAD) && before == &plan->pass[canvas->copy_from];
+                if (load) sceGxmDepthStencilSurfaceSetForceLoadMode(&canvas_depth, SCE_GXM_DEPTH_STENCIL_FORCE_LOAD_ENABLED);
+                if (store) sceGxmDepthStencilSurfaceSetForceStoreMode(&canvas_depth, SCE_GXM_DEPTH_STENCIL_FORCE_STORE_ENABLED);
                 sceGxmDepthStencilSurfaceSetBackgroundDepth(&canvas_depth, 0.5f * d + kz_depth_place(turned));
-                if (sceGxmBeginScene(ctx, 0, to->canvases->rt, &valid, NULL, NULL, &to->canvases->surface[target_c], &canvas_depth) != 0
-                    && (rc = sceGxmBeginScene(ctx, 0, to->canvases->rt, NULL, NULL, NULL, &to->canvases->surface[target_c], &canvas_depth)) != 0) return rc;
+                /* Store the same tiles the continuation might load, even if it grows. */
+                if (sceGxmBeginScene(ctx, 0, to->canvases->rt, load || store ? NULL : &valid, NULL, NULL, color, &canvas_depth) != 0
+                    && (rc = sceGxmBeginScene(ctx, 0, to->canvases->rt, NULL, NULL, NULL, color, &canvas_depth)) != 0) return rc;
                 sceGxmSetViewport(ctx, place[0], place[0], place[1], -place[1], 0.5f, 0.5f);
                 if (canvas->kind == 1u) {
                     if ((rc = alpha_pack_luts()) != 0) goto end;
                     if ((rc = canvas_copy_look(to, to->canvases->pixels[canvas->canvas], canvas, 0, &used)) != 0) goto end;
                 } else if (canvas->kind == 2u && canvas->copy_from < plan->passes && plan->pass[canvas->copy_from].canvas < KZ_CANVASES) {
                     const KzPass *const src_p = &plan->pass[canvas->copy_from];
-                    if ((rc = canvas_copy(to, to->canvases->pixels[src_p->canvas], src_p->x, canvas, &used)) != 0) goto end;
+                    if ((rc = canvas_copy(to, to->canvases->pixels[src_p->canvas], src_p->x, canvas, packed, &used)) != 0) goto end;
                 } else if (!canvas->keeps && (rc = fill(to, 0, 0, -1, NULL, canvas, &used)) != 0) goto end;
-                memset(&other_held, 0, sizeof other_held); other_held.can[0] = 1; side_cleared = 0;
+                /* The same stencil values are still possible after a split's force-load. */
+                if (!load) { memset(&other_held, 0, sizeof other_held); other_held.can[0] = 1; side_cleared = 0; }
                 now_held = &other_held;
                 ++c->passes;
             } else {
@@ -1402,7 +1423,7 @@ int kz_render_scene(const KzTarget *to, const KzMemory *mem, const KzOut *out, c
             const uint64_t a = to->timed ? sceKernelGetProcessTimeWide() : 0;
             SceGxmTexture t;
             kz_render_at[1] = 2;
-            const int bad = p.own == 3u && own ? depth_texture(&deep, &t) : from ? canvas_texture(to->canvases->pixels[from->canvas], column, row, r, from_alpha, scale, &t) : own ? picture_texture(pixels[side ? target : target ^ 1], p.own == 2u ? 0u : r[0xc6], side && alpha_there, &t) : texture(&e, r, to->check, &t);
+            const int bad = p.own == 3u && own ? depth_texture(&deep, &t) : from ? canvas_texture(to->canvases->pixels[from->canvas], column, row, r, from_alpha, packed_5551 && from->psm == 1u, scale, &t) : own ? picture_texture(pixels[side ? target : target ^ 1], p.own == 2u ? 0u : r[0xc6], side && alpha_there, &t) : texture(&e, r, to->check, &t);
             if (p.own >= 2u && (own || from)) {
                 SceGxmTexture colors;
                 uint32_t *data = NULL;

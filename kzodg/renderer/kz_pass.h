@@ -24,6 +24,7 @@ static inline int kz_other(const void *a, const void *b, uint32_t n) {
 }
 
 enum { KZ_PASSES = 64, KZ_READS = 12, KZ_CANVASES = 3, KZ_CANVAS_W = 512, KZ_CANVAS_H = 272, KZ_UPLOADS = 1024, KZ_FROM_MAIN = 0xfe, KZ_FROM_NONE = 0xff };
+enum { KZ_DEEP_TEST = 1, KZ_DEEP_STORE = 2, KZ_DEEP_LOAD = 4 };
 
 typedef struct { uint32_t at, address, width, format, across; uint8_t from, looks; } KzRead; /* from: a pass, or KZ_FROM_*; looks: an indexed one that may be a channel of a picture of these formats */
 typedef struct {
@@ -32,7 +33,7 @@ typedef struct {
     KzRead read[KZ_READS]; uint32_t reads;
     uint16_t x;                 /* where its own column 0 lies in the canvas */
     uint16_t w, h;              /* how far its draws may reach */
-    uint8_t deep;               /* some of them test depth or stencil */
+    uint8_t deep;               /* KZ_DEEP_* flags */
     uint8_t main, wanted, canvas, keeps, early; /* keeps: the canvas holds something already; early: drawn before the main picture */
     uint8_t stencil, store_alpha; /* side pass writes stencil with alpha bits unmasked; a wanted reader expects alpha */
     uint8_t copy_from, kind; /* kind: 0 normal, 1 alpha_pack (psm=0 cm=0x0fffff over psm=2); copy_from: scratch canvas (kind==1), 0xff none */
@@ -43,6 +44,16 @@ typedef struct {
     uint32_t wide[KZ_CANVASES], high[KZ_CANVASES]; /* what is used of each */
     uint32_t copy, copy_end;    /* draws that are left out: they only put the finished picture on the screen */
 } KzPlan;
+/* A 5551 feedback chain must see the stored five-bit colors, including on
+ * intermediate canvases. Use one layout for all 5551 passes in that chain's
+ * frame so an existing canvas can still be drawn on without conversion. */
+static inline int kz_plan_5551(const KzPlan *p) {
+    for (uint32_t i = 0; i < p->passes; ++i) {
+        const KzPass *q = &p->pass[i];
+        if (q->kind == 2u && q->psm == 1u && q->canvas < KZ_CANVASES) return 1;
+    }
+    return 0;
+}
 typedef struct { const uint8_t *ram, *kept; uint32_t ram_base, ram_bytes, kept_base, kept_bytes; } KzVertices; /* where vertices are */
 typedef struct { struct { uint32_t at, from, to; } upload[KZ_UPLOADS]; uint32_t uploads; } KzUploads; /* only while planning */
 
@@ -157,11 +168,13 @@ static inline void kz_plan_place(KzPlan *p, const KzUploads *u) {
         KzPass *q = &p->pass[i];
         if (q->main || !q->wanted) continue;
         if (q->kind == 2u && q->copy_from < p->passes && p->pass[q->copy_from].canvas == KZ_CANVASES) { ++p->more; q->wanted = 0; continue; }
+        const KzPass *depth_from = q->deep & KZ_DEEP_LOAD ? &p->pass[q->copy_from] : NULL;
         const uint32_t wide = kz_pass_wide(q->psm);
         uint32_t use = KZ_CANVASES;
         for (uint32_t c = 0; c < KZ_CANVASES; ++c) {
             if (canvas[c].base == ~0u || canvas[c].stride != q->stride || canvas[c].psm != q->psm || q->target < canvas[c].base) continue;
             const uint32_t off = (q->target - canvas[c].base) / wide;
+            if (depth_from && (off != depth_from->x || c == depth_from->canvas)) continue;
             if (off >= q->stride || off >= KZ_CANVAS_W || kz_plan_covered(u, q->target, 64u, p->pass[canvas[c].last].end, q->begin)) continue;
             int reads = 0;
             for (uint32_t k = 0; k < q->reads; ++k) reads |= q->read[k].from < KZ_PASSES && p->pass[q->read[k].from].canvas == c;
@@ -185,9 +198,13 @@ static inline void kz_plan_place(KzPlan *p, const KzUploads *u) {
             canvas[c_tmp].base = ~0u; canvas[c_tmp].until = canvas[c_tmp].drawn = -1;
         }
         for (uint32_t any = 0; any < 2u && use == KZ_CANVASES; ++any)
-            for (uint32_t c = 0; c < KZ_CANVASES && use == KZ_CANVASES; ++c) if (canvas[c].until < (int32_t)t && (any || canvas[c].drawn < (int32_t)t)) use = c;
+            for (uint32_t c = 0; c < KZ_CANVASES && use == KZ_CANVASES; ++c) if (canvas[c].until < (int32_t)t && (any || canvas[c].drawn < (int32_t)t) && (!depth_from || c != depth_from->canvas)) use = c;
         if (use == KZ_CANVASES) { ++p->more; q->wanted = 0; continue; }
-        if (!q->keeps) { canvas[use].base = q->target; canvas[use].stride = q->stride; canvas[use].psm = q->psm; canvas[use].until = canvas[use].drawn = -1; q->x = 0; }
+        if (!q->keeps) {
+            q->x = depth_from ? depth_from->x : 0;
+            canvas[use].base = q->target - q->x * wide; canvas[use].stride = q->stride; canvas[use].psm = q->psm;
+            canvas[use].until = canvas[use].drawn = -1;
+        }
         canvas[use].last = i;
         q->canvas = (uint8_t)use;
         if (canvas[use].until < (int32_t)t) canvas[use].until = (int32_t)t;
@@ -374,7 +391,7 @@ static inline int kz_plan_scan(KzPlan *p, KzUploads *u, const uint32_t *list, ui
             && (r[0xe0] & 255u) + (r[0xe1] & 255u) < 240u;
         const int same_read = !feedback_blend && ta == last_a && tw == last_w && tf == last_f && tc5 == last_c5
             && bl_state == last_bl && r[0xd4] == last_sc1 && r[0xd5] == last_sc2;
-        if (split_self && now && !now->main && !now->stencil && dirty && vram_tex && ta == now->target && !same_read) {
+        if (split_self && !now->main && !now->stencil && dirty && vram_tex && ta == now->target && !same_read) {
             uint32_t looks = 0, reads = 0;
             float look[4] = { 0 };
             int bl = 0;
@@ -407,7 +424,7 @@ static inline int kz_plan_scan(KzPlan *p, KzUploads *u, const uint32_t *list, ui
             const uint32_t w = (r[0xd5] & 1023u) + 1u, h = (r[0xd5] >> 10 & 1023u) + 1u;
             if (w > now->w) now->w = (uint16_t)w;
             if (h > now->h) now->h = (uint16_t)h;
-            if (!(r[0xd3] & 1u) && ((r[0x24] & 1u) || ((r[0x23] & 1u) && (r[0xde] & 7u) != 1u))) now->deep = 1;
+            if (!(r[0xd3] & 1u) && ((r[0x24] & 1u) || ((r[0x23] & 1u) && (r[0xde] & 7u) != 1u))) now->deep = KZ_DEEP_TEST;
             if (!now->main && now->psm && !(r[0xd3] & 1u) && (r[0x24] & 1u) && (r[0xdd] & 0x070707u) && (r[0xe9] & 255u) != 255u) now->stencil = 1;
             if ((r[0xd3] & 1u) || (r[0xe8] & 0xffffffu) != 0x0fffffu) all_ap[p->passes - 1u] = 0;
         }
@@ -505,6 +522,11 @@ static inline void kz_plan(KzPlan *p, KzUploads *u, const uint32_t *list, uint32
         KzPass *q = &p->pass[i];
         if (q->main) q->wanted = 1;
         if (!q->wanted) continue;
+        if (q->kind == 2u) {
+            KzPass *src = &p->pass[q->copy_from];
+            src->wanted = 1;
+            if (q->deep) { q->deep |= KZ_DEEP_LOAD; src->deep |= KZ_DEEP_STORE; }
+        }
         for (uint32_t k = 0; k < q->reads; ++k) if (q->read[k].from < KZ_PASSES) {
             const KzPass *w = &p->pass[q->read[k].from];
             for (uint32_t j = 0; j <= q->read[k].from; ++j) { /* and all it was drawn on, or beside it in the same texture */
@@ -519,7 +541,7 @@ static inline void kz_plan(KzPlan *p, KzUploads *u, const uint32_t *list, uint32
     }
     /* Those that need nothing of the main picture are drawn before it: leaving that and going on
      * costs the GPU its color, depth and stencil once out and once in. */
-    int any_early = 0;
+    int any_early = 0, depth_separated = 0;
     for (uint32_t i = 0; i < p->passes; ++i) {
         KzPass *q = &p->pass[i];
         int early = !q->main && q->wanted;
@@ -531,6 +553,11 @@ static inline void kz_plan(KzPlan *p, KzUploads *u, const uint32_t *list, uint32
             for (uint32_t k = 0; k < o->reads && early && !o->early; ++k) early = o->read[k].from >= KZ_PASSES || !kz_plan_together(&p->pass[o->read[k].from], q); /* or read as it was */
         }
         q->early = (uint8_t)early; any_early |= early;
+        if ((q->deep & KZ_DEEP_LOAD) && early != p->pass[q->copy_from].early) depth_separated = 1;
+    }
+    if (depth_separated) { /* the shared depth surface cannot survive another side scene */
+        for (uint32_t i = 0; i < p->passes; ++i) p->pass[i].early = 0;
+        any_early = 0;
     }
     if (any_early) {
         uint64_t was = 0;

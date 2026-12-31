@@ -880,6 +880,7 @@ static void side_self_read(void) {
     l[n++] = 0x9c000000u | 0x000000u; l[n++] = 0x9d040200u; l[n++] = 0xd2000001u; l[n++] = 0xa00d4000u; l[n++] = 0xa8040080u; l[n++] = 0xc3000001u; l[n++] = 0x04060002u;
     kz_plan(&p, &u, l, n, 0x000000u, NULL);
     assert(p.passes == 4u && p.pass[2].kind == 2u && p.pass[2].copy_from == 1u && p.pass[2].read[0].from == 1u && p.pass[2].canvas != p.pass[1].canvas);
+    assert(kz_plan_5551(&p)); /* The indexed feedback must see stored five-bit colors, not RGBA8. */
     /* Ford Racing: side pass writes 0x88000 (psm=3, st=256), then reads G (sh=8) x2 and R (sh=0) x2 with cm=00ffff.
      * Must split exactly once (not 4 times). */
     n = 0;
@@ -891,6 +892,7 @@ static void side_self_read(void) {
     l[n++] = 0x9c000000u | 0x044000u; l[n++] = 0x9d040200u; l[n++] = 0xd2000000u; l[n++] = 0xa0088000u; l[n++] = 0xa8040100u; l[n++] = 0xc3000003u; l[n++] = 0xe8000000u; l[n++] = 0x04060002u;
     kz_plan(&p, &u, l, n, 0x044000u, NULL);
     assert(p.passes == 4u && p.pass[2].kind == 2u && p.pass[2].copy_from == 1u && p.pass[2].read[0].from == 1u && p.pass[3].main);
+    assert(!kz_plan_5551(&p)); /* RGBA8888 feedback doesn't use a packed surface. */
     /* God of War negative test: p1 writes 0x162600, p2 writes 0x162400 with all draws reading 0x162600 -> 0 splits. */
     n = 0;
     l[n++] = 0x9c000000u | 0x08c000u; l[n++] = 0x9d040200u; l[n++] = 0xd2000003u; l[n++] = 0xd5043ddfu; l[n++] = 0x04060002u;
@@ -919,6 +921,14 @@ static void side_self_read(void) {
     l[n++] = 0x9c000000u | 0x000000u; l[n++] = 0x9d040200u; l[n++] = 0x21000000u; l[n++] = 0xa0088000u; l[n++] = 0xa8040100u; l[n++] = 0x04060002u;
     kz_plan(&p, &u, l, n, 0x000000u, NULL);
     assert(p.passes == 5u && p.pass[2].kind == 2u && p.pass[3].kind == 2u && p.pass[2].copy_from == 1u && p.pass[3].copy_from == 2u);
+    /* A final depth test also needs the depth through an intervening color-only split. */
+    memmove(l + n - 5u, l + n - 7u, 7u * sizeof *l);
+    l[n - 7u] = 0x23000001u;
+    l[n - 6u] = 0xde000004u;
+    kz_plan(&p, &u, l, n + 2u, 0x000000u, NULL);
+    assert(p.passes == 5u && p.pass[1].deep == KZ_DEEP_STORE);
+    assert(p.pass[2].deep == (KZ_DEEP_LOAD | KZ_DEEP_STORE) && p.pass[3].deep == (KZ_DEEP_LOAD | KZ_DEEP_TEST));
+    assert(p.pass[1].x == p.pass[2].x && p.pass[2].x == p.pass[3].x && p.pass[2].canvas != p.pass[3].canvas);
 }
 
 static void side_lower_row(void) {
