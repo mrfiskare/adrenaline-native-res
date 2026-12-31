@@ -43,13 +43,18 @@ frames**. That is the largest known gap in the way we test.
 
 ## Recorded frames, VITA3K 4691
 
-615 recorded frames, compared with the PSP's own 480x272 picture. A frame counts as right when under 1 % of its area is off
-by more than 16 of 255.
+615 recorded frames, compared with the PSP's own 480x272 picture. A frame counts as right when under 1 % of its 8x8
+blocks have an average color that is off by more than 12 of 255 (`judge` in `tools/coverage_run.py`).
 
 - Replay program (no side pictures): 281 at first, 358 at `3943d44`, 392 at `3871a38`.
-- Renderer of the plugin, `955ba29`: being measured, not finished yet.
+- Renderer of the plugin, `955ba29`, the first full count: **264 right**. 314 are under 2 %, 368 under 5 %, 414 under 10 %;
+  39 give no picture, where a game would keep the PSP's.
 
-Limits of this number: half of the games use 16-bit color and dither, some reference pictures are wrong, 24 recordings had a
+**The gap between the two is unexplained.** Against an older replay run (320 right), 100 frames were right there and wrong in
+the plugin, 44 the other way round. Part of it may come from `live_test.c`, which turns a recorded frame back into live
+lists. Until that is settled, neither number says how many games look right.
+
+Limits of this number: many games use 16-bit color and dither, some reference pictures are wrong, 24 recordings had a
 wrong start of video memory and were rebuilt, and Vita3K ignores clip distances, so edges off the 32 pixel tiles look too
 large there (Ridge Racer's mirror).
 
