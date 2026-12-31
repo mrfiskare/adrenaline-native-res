@@ -11,6 +11,9 @@
 
 /* Whether `n` words differ: the plugin has no C library, and its memcmp() goes byte by byte. */
 typedef uint32_t __attribute__((may_alias)) KzWord;
+/* Another core wrote the list, and the Vita fetches nothing ahead by itself: a line that isn't near
+ * costs as much as a hundred commands. In words. */
+enum { KZ_LIST_AHEAD = 48 };
 static inline int kz_other(const void *a, const void *b, uint32_t n) {
     const KzWord *p = (const KzWord *)a, *q = (const KzWord *)b;
     for (uint32_t i = 0; i < n; ++i) if (p[i] != q[i]) return 1;
@@ -243,6 +246,7 @@ static inline void kz_plan(KzPlan *p, KzUploads *u, const uint32_t *list, uint32
     KzPass *now = NULL;
     int new_target = 1, new_texture = 1;
     for (uint32_t i = 0; i < words; ++i) {
+        if (!(i & 7u)) __builtin_prefetch(list + i + KZ_LIST_AHEAD);
         const uint32_t op = list[i] >> 24, val = list[i] & 0xffffffu;
         const uint32_t use = uses[op];
         if (!use) continue;

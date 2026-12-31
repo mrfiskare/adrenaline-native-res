@@ -193,6 +193,10 @@ static void vram_read(const Slot *s) {
         const KzGroup *g = &s->groups[i];
         const uint32_t *r = s->pool + g->state;
         uint32_t column;
+        if (i + 4u < s->stats.groups && g[4].state != g[3].state) {
+            const uint32_t *const ahead = s->pool + g[4].state;
+            __builtin_prefetch(ahead + 0x1e); __builtin_prefetch(ahead + 0xa0); __builtin_prefetch(ahead + 0xa8); __builtin_prefetch(ahead + 0xb8); __builtin_prefetch(ahead + 0xc3); __builtin_prefetch(ahead + 0xd3);
+        }
         if (!g->count || g->state == last || !(r[0x1e] & 1u) || (r[0xd3] & 1u)) continue;
         last = g->state;
         if (g->aux && (kz_plan_canvas(&s->plan, g->aux - 1u, r, &column) || kz_plan_main(&s->plan, g->aux - 1u, r))) continue; /* we drew it */
@@ -348,11 +352,13 @@ static int grouping(SceSize bytes, void *data) {
         KZ_PHASE(KZ_AT_GROUP, 5);
         s->out.index = s->index; s->out.corner = s->corner;
         s->number = f->number; s->at = f->at;
-        uint32_t drawn = 0;
+        uint32_t drawn = 0, last = ~0u;
         s->fill = 1;
         for (uint32_t i = 0; i < s->stats.groups; ++i) if (s->groups[i].count && !(s->groups[i].aux && !s->plan.pass[s->groups[i].aux - 1u].main)) {
             ++drawn;
-            if ((s->pool[s->groups[i].state + 0xd3u] & 0x101u) == 0x101u) s->fill = 0;
+            if (i + 6u < s->stats.groups) __builtin_prefetch(s->pool + s->groups[i + 6u].state + 0xd3u);
+            if (s->groups[i].state != last && (s->pool[s->groups[i].state + 0xd3u] & 0x101u) == 0x101u) s->fill = 0;
+            last = s->groups[i].state;
         }
         s->ours = drawn && !s->stats.overflow && !f->bad;
         if (s->stats.overflow) ++S.n.overflowed;

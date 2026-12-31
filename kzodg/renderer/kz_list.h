@@ -121,7 +121,8 @@ static inline int kz_list_there(KzFlat *f, uint32_t at, const uint8_t *ram, uint
 /* The memory lists are in isn't cached. Some games (Daxter) call a few words thousands of times a
  * frame and come back: what was read around the call is still there then, and of what lies
  * behind a jump only a little is taken. For one walk: the game writes on between two. */
-typedef struct { uintptr_t is[KZ_LINES_NEAR]; uint32_t words[KZ_LINES_NEAR][KZ_LINE / 4] __attribute__((aligned(8))); } KzLines;
+/* `guest`: the line's own address / KZ_LINE, where the GE reads it from its own place. 0: another, or not known. */
+typedef struct { uintptr_t is[KZ_LINES_NEAR]; uint32_t guest[KZ_LINES_NEAR]; uint32_t words[KZ_LINES_NEAR][KZ_LINE / 4] __attribute__((aligned(8))); } KzLines;
 /* `*count` words at `from`, or fewer; `ahead`: it goes on from the words before. */
 static inline const uint32_t *kz_line(KzLines *l, const uint8_t *from, uint32_t *count, int ahead) {
     const uintptr_t first = (uintptr_t)from / KZ_LINE, last = ((uintptr_t)from + *count * 4u - 1u) / KZ_LINE;
@@ -132,7 +133,7 @@ static inline const uint32_t *kz_line(KzLines *l, const uint8_t *from, uint32_t 
         if (l->is[slot + n] != line) {
             if (n && !ahead) break;
             kz_fetch((uint8_t *)l->words[slot + n], (const uint8_t *)(line * KZ_LINE), KZ_LINE);
-            l->is[slot + n] = line;
+            l->is[slot + n] = line; l->guest[slot + n] = 0;
         }
         ++n;
     } while (first + n <= last && slot + n < KZ_LINES_NEAR);
@@ -187,6 +188,7 @@ static inline uint32_t kz_flat_draw(KzFlat *f, uint32_t *out, uint32_t n, uint32
     return n;
 }
 
+#define KZ_CALLED_BIT(a) (1u << (((a) >> 2 ^ (a) >> 7) & 31u))
 /* Until the list stalls or ends. It can go on later, with another stall. */
 static inline KzWalk kz_walk(KzList *l, KzFlat *f, const uint8_t *ram, uint32_t ram_base, uint32_t ram_bytes, uint32_t most) {
     enum { KEEP = 0, SPECIAL = 1, MATRIX = 2, DRAW = 3, COPY = 4 };
@@ -198,7 +200,9 @@ static inline KzWalk kz_walk(KzList *l, KzFlat *f, const uint8_t *ram, uint32_t 
     uint32_t near[KZ_LOOK + 2] __attribute__((aligned(8)));
     KzLines lines;
     uint32_t ahead = ~0u;
-    memset(lines.is, 0, sizeof lines.is);
+    memset(lines.is, 0, sizeof lines.is); memset(lines.guest, 0, sizeof lines.guest);
+    uint32_t called = 0; /* a bit for each place that may be in f->called */
+    for (uint32_t k = 0; k < f->calleds; ++k) called |= KZ_CALLED_BIT(f->called[k].address);
     uint32_t *out = f->out, n = f->words;
     const uint32_t said = f->ge == NULL; /* every word, where no state was given before the list */
     if (l->paused) return KZ_PAUSED;
@@ -208,6 +212,14 @@ static inline KzWalk kz_walk(KzList *l, KzFlat *f, const uint8_t *ram, uint32_t 
         if (l->pc == l->stall) KZ_WALK_END(KZ_STALLED);
         uint32_t count = KZ_LOOK;
         if (l->stall > l->pc && (l->stall - l->pc) / 4u < count) count = (l->stall - l->pc) / 4u;
+        KZ_PHASE(KZ_AT_CAPTURE, 3);
+        const uint32_t *w;
+        const uint32_t line_of = l->pc / KZ_LINE, slot_of = line_of % KZ_LINES_NEAR, word_of = l->pc % KZ_LINE / 4u;
+        if (lines.guest[slot_of] == line_of && line_of && count && !(l->pc & 3u)) { /* been here since the list began or a copy was made */
+            if (count > KZ_LINE / 4u - word_of) count = KZ_LINE / 4u - word_of;
+            if (n + 5u * count > f->room) KZ_WALK_END(KZ_NO_ROOM);
+            w = lines.words[slot_of] + word_of;
+        } else {
         uint32_t bytes = count * 4u;
         const uint8_t *from = count ? kz_list_at(f, l->pc, &bytes, ram, ram_base, ram_bytes) : NULL;
         if (!from && f->keep && l->depth && count) { /* the rest of a sublist is nowhere: go on after it */
@@ -220,15 +232,16 @@ static inline KzWalk kz_walk(KzList *l, KzFlat *f, const uint8_t *ram, uint32_t 
         if (!from || bytes < 4u) KZ_WALK_END(KZ_BAD_ADDRESS);
         count = bytes / 4u;
         if (n + 5u * count > f->room) KZ_WALK_END(KZ_NO_ROOM); /* an address may need a BASE before it */
-        KZ_PHASE(KZ_AT_CAPTURE, 3);
         const uint8_t *const line = (const uint8_t *)((uintptr_t)from & ~(uintptr_t)(KZ_LINE - 1));
-        const uint32_t *w;
-        if ((uintptr_t)line >= (uintptr_t)ram && (uintptr_t)from - (uintptr_t)ram < ram_bytes && ram_bytes - (uint32_t)((uintptr_t)line - (uintptr_t)ram) >= KZ_LOOK * 4u + KZ_LINE)
+        if ((uintptr_t)line >= (uintptr_t)ram && (uintptr_t)from - (uintptr_t)ram < ram_bytes && ram_bytes - (uint32_t)((uintptr_t)line - (uintptr_t)ram) >= KZ_LOOK * 4u + KZ_LINE) {
             w = kz_line(&lines, from, &count, l->pc == ahead);
-        else w = (const uint32_t *)(const void *)kz_near_copy((uint8_t *)near, sizeof near, from, count * 4u);
+            if (l->pc - ram_base == (uint32_t)((uintptr_t)from - (uintptr_t)ram) && (!f->keep || f->keep->high <= ram_base) && !((uintptr_t)ram % KZ_LINE))
+                for (uint32_t k = 0, slot = (uint32_t)((uintptr_t)from / KZ_LINE % KZ_LINES_NEAR); k <= (word_of + count - 1u) / (KZ_LINE / 4u); ++k) lines.guest[slot + k] = line_of + k;
+        } else w = (const uint32_t *)(const void *)kz_near_copy((uint8_t *)near, sizeof near, from, count * 4u);
+        }
         ahead = l->pc + count * 4u;
         KZ_PHASE(KZ_AT_CAPTURE, 2);
-        for (uint32_t k = 0; k < f->calleds; ++k) if (f->called[k].address == l->pc) {
+        if (called & KZ_CALLED_BIT(l->pc)) for (uint32_t k = 0; k < f->calleds; ++k) if (f->called[k].address == l->pc) {
             w = memcpy(near, f->called[k].words, 12);
             if (count > 3u) count = 3u;
         }
@@ -273,7 +286,7 @@ static inline KzWalk kz_walk(KzList *l, KzFlat *f, const uint8_t *ram, uint32_t 
                 kz_keep_transfer(f->keep, ge->regs, word, ram, ram_base, ram_bytes);
                 KZ_PHASE(KZ_AT_CAPTURE, 2);
                 count = i + 1u; next = pc + 4u; /* what comes next may be what was copied */
-                memset(lines.is, 0, sizeof lines.is);
+                memset(lines.is, 0, sizeof lines.is); memset(lines.guest, 0, sizeof lines.guest);
                 break;
             }
             uint32_t to = 0;
@@ -294,7 +307,7 @@ static inline KzWalk kz_walk(KzList *l, KzFlat *f, const uint8_t *ram, uint32_t 
                 break;
             case 0x0a:
                 to = ((f->base | (val & 0xfffffcu)) + l->offset) & 0x0fffffffu;
-                if (l->plain_depth >= 2u || l->depth == KZ_CALLS || !kz_list_there(f, to, ram, ram_base, ram_bytes)) continue;
+                if (l->plain_depth >= 2u || l->depth == KZ_CALLS || !((to >= KZ_LINE && lines.guest[to / KZ_LINE % KZ_LINES_NEAR] == to / KZ_LINE) || kz_list_there(f, to, ram, ram_base, ram_bytes))) continue;
                 l->from[l->depth].pc = pc + 4u; l->from[l->depth].offset = l->offset; l->from[l->depth].plain_depth = l->plain_depth; l->from[l->depth].signal = 0;
                 ++l->depth; ++l->plain_depth;
                 next = to;

@@ -319,6 +319,7 @@ static inline void kz_group(const uint32_t *list, uint32_t words, const uint8_t 
     uint32_t pass = 0, aux = 0;
 
     for (uint32_t i = 0; i < words; ++i) {
+        if (!(i & 7u)) __builtin_prefetch(list + i + KZ_LIST_AHEAD);
         const uint32_t w = list[i], op = w >> 24, val = w & 0xffffffu;
         if (plain[op]) {
             if (st->regs[op] == val) continue;
