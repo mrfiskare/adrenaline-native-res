@@ -40,7 +40,30 @@ typedef struct {                 /* belongs to the GE, not to one list */
     uint32_t vaddr, iaddr;       /* with `keep`: the GE's, */
     uint32_t told_v, told_i;     /* and where who reads the flat list has them; ~0: nowhere */
     uint32_t vtype, size, it;    /* the last draw's format */
+    struct KzTexWatch *watch;       /* or NULL: what the textures read when the list was taken */
 } KzFlat;
+
+/* A game that has just loaded something may load on over what its picture was made of, right after
+ * the GE is done with it. We draw later: these are looked at again then. */
+enum { KZ_WATCHED = 300 };
+typedef struct KzTexWatch { uint32_t n, last; struct { uint32_t a, bytes, sample; } of[KZ_WATCHED]; } KzTexWatch;
+static inline void kz_tex_watch(KzTexWatch *w, const uint32_t *r, const uint8_t *ram, uint32_t ram_base, uint32_t ram_bytes) {
+    static const uint8_t bits[16] = { 16, 16, 16, 32, 4, 8, 16, 32, 4, 8, 8 };
+    const uint32_t a = (r[0xa0] & 0xfffff0u) | (r[0xa8] & 0x0f0000u) << 8, off = a - ram_base, wide = r[0xa8] & 0x7ffu, high = r[0xb8] >> 8 & 15u;
+    if (a == w->last || w->n == KZ_WATCHED) return;
+    w->last = a;
+    const uint32_t bytes = (wide * bits[r[0xc3] & 15u] >> 3) << (high < 9u ? high : 9u);
+    if (a < ram_base || !bytes || off > ram_bytes || bytes > ram_bytes - off) return;
+    for (uint32_t i = w->n > 16u ? w->n - 16u : 0u; i < w->n; ++i) if (w->of[i].a == a) return;
+    w->of[w->n].a = a; w->of[w->n].bytes = bytes; w->of[w->n++].sample = kz_keep_sample(ram + off, bytes, 12u);
+}
+/* How many read otherwise now; `first`: one of them. */
+static inline uint32_t kz_tex_watch_changed(const KzTexWatch *w, const uint8_t *ram, uint32_t ram_base, uint32_t *first) {
+    uint32_t changed = 0;
+    for (uint32_t i = 0; i < w->n && i < KZ_WATCHED; ++i)
+        if (kz_keep_sample(ram + (w->of[i].a - ram_base), w->of[i].bytes, 12u) != w->of[i].sample && !changed++) *first = w->of[i].a;
+    return changed;
+}
 
 static inline void kz_list_start(KzList *l, uint32_t address, uint32_t stall) {
     memset(l, 0, sizeof *l);
@@ -155,6 +178,7 @@ static inline void kz_flat_box(KzFlat *f, uint32_t cnt, const uint32_t *regs) {
 static inline uint32_t kz_flat_draw(KzFlat *f, uint32_t *out, uint32_t n, uint32_t word, const uint32_t *regs, const uint8_t *ram, uint32_t ram_base, uint32_t ram_bytes) {
     const uint32_t vt = regs[0x12] & 0xffffffu, op = word >> 24, cnt = op == 4u ? word & 0xffffu : (word & 255u) * (word >> 8 & 255u);
     kz_flat_format(f, vt);
+    if (f->watch && (regs[0x1e] & 1u)) kz_tex_watch(f->watch, regs, ram, ram_base, ram_bytes);
     const uint32_t it = f->it, wide = it == 1u ? 1u : 2u;
     uint32_t v = f->vaddr, i = f->iaddr, most = cnt;
     if (cnt && f->size) {

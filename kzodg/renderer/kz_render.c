@@ -1358,12 +1358,13 @@ int kz_render_scene(const KzTarget *to, const KzMemory *mem, const KzOut *out, c
                 p.fix = 0; p.op = KZ_OP_ADD; p.src = KZ_F_ZERO; p.dst = p.apart;
                 p.depth_write = p.s_write = 0;
             }
-            if (p.twice && !(again & 1u)) {
-                pass = again + 1u;
+            if (p.under && !(again & 1u)) { pass = again + 1u; p.depth_write = p.s_write = 0; }
+            if (p.twice && (again & 1u) == p.under) {
+                if (!p.under) pass = again + 1u;
                 memset(p.uniform[2], 0, 16);
                 p.uniform[3][0] = p.over[0]; p.uniform[3][1] = p.over[1]; p.uniform[3][2] = 1.0f; p.uniform[3][3] = 0.0f;
                 p.fix = 1; p.op = KZ_OP_ADD; p.src = KZ_F_DST_COLOR; p.dst = KZ_F_ONE;
-                p.depth_write = p.s_write = 0;
+                if (!p.under) p.depth_write = p.s_write = 0;
             }
             kz_look(&p);
             if (p.own == 3u) { p.uniform[7][0] *= 2.0f; p.uniform[7][3] = -p.uniform[7][0] * kz_depth_place(turned); } /* as kz_depth() places it */

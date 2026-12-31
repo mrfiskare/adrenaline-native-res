@@ -972,8 +972,31 @@ static void side_lower_row(void) {
     assert(p.passes == 5u && p.pass[3].kind == 0u && p.pass[3].read[0].from == 2u);
 }
 
+/* What textures read when the list was taken, and after. */
+static void watched(void) {
+    static uint32_t ram[4096], r[256]; static KzTexWatch w; uint32_t one = 0;
+    for (uint32_t i = 0; i < 4096u; ++i) ram[i] = i * 77u;
+    r[0xa0] = 0x001000u; r[0xa8] = 0x080040u; r[0xb8] = 0x0506u; r[0xc3] = 5u; /* 08001000, 64x32, 8 bits */
+    kz_tex_watch(&w, r, (const uint8_t *)ram, 0x08000000u, sizeof ram); kz_tex_watch(&w, r, (const uint8_t *)ram, 0x08000000u, sizeof ram);
+    assert(w.n == 1u && w.of[0].bytes == 2048u && !kz_tex_watch_changed(&w, (const uint8_t *)ram, 0x08000000u, &one));
+    ram[1024] ^= 1u;
+    assert(kz_tex_watch_changed(&w, (const uint8_t *)ram, 0x08000000u, &one) == 1u && one == 0x08001000u);
+    r[0xa8] = 0x040040u; r[0xa0] = 0x2000u; kz_tex_watch(&w, r, (const uint8_t *)ram, 0x08000000u, sizeof ram); /* video memory: not looked at */
+    r[0xa8] = 0x080040u; r[0xa0] = 0x3f00u; kz_tex_watch(&w, r, (const uint8_t *)ram, 0x08000000u, sizeof ram); /* past the end */
+    assert(w.n == 1u);
+}
+/* 2 * alpha of what is there, 1 - 2 * alpha of the source, which is below zero: two passes. */
+static void contrast(void) {
+    static uint32_t r[256]; static KzPixel p;
+    r[0x12] = 0x800102u; r[0x21] = 1u; r[0xdf] = 0x67u; r[0x58] = 155u; r[0x55] = 0x505050u;
+    kz_pixel(r, KZ_TRIANGLES, &p);
+    assert(p.under && p.twice && p.op == KZ_OP_REVERSE && p.src == KZ_F_ONE && p.dst == KZ_F_ONE && fabsf(p.uniform[2][0] - 55.0f / 310.0f) < 1e-5f);
+    r[0x58] = 100u; kz_pixel(r, KZ_TRIANGLES, &p);
+    assert(!p.under && p.op == KZ_OP_ADD);
+}
+
 int main(int n, char **a) {
-    textures(); fast(); sprites(); blends(); places(); parts(); steps(); curves(); lists(); keeps(); keeps_long(); passes(); copies(); side_stencil(); side_format_mismatch(); side_self_read(); side_lower_row(); turns(); blocks();
+    watched(); contrast(); textures(); fast(); sprites(); blends(); places(); parts(); steps(); curves(); lists(); keeps(); keeps_long(); passes(); copies(); side_stencil(); side_format_mismatch(); side_self_read(); side_lower_row(); turns(); blocks();
     for (int i = 1; i < n; ++i) recording(a[i]);
     puts("kzodg renderer host tests pass");
     return 0;

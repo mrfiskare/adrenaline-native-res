@@ -98,6 +98,8 @@ struct Numbers {
     palettes: u32,
     read_bytes: u32,
     most: [u32; 4],
+    watched: u32,
+    after: [[u32; 12]; 16],
 }
 
 extern "C" {
@@ -662,6 +664,13 @@ unsafe extern "C" fn report_thread(_args: u32, _argp: *mut c_void) -> i32 {
                     core::str::from_utf8(&bytes[..length]).unwrap_or(""), n.alphas,
                     sys::scePowerGetArmClockFrequency(), sys::scePowerGetGpuClockFrequency(), sys::scePowerGetBusClockFrequency(), xbar
                 ));
+                for k in before.watched.max(n.watched.saturating_sub(16))..n.watched {
+                    let w = &n.after[k as usize % 16];
+                    append(format_args!(
+                        "  after a pause of {} ms: list {} us, waited {} us, issue {} us, draws={} made={} looked={} changed={} {:08x} target={:06x} number={} shown={}",
+                        w[0], w[1], w[2], w[3], w[4], w[5], w[6], w[7], w[8], w[9], w[10], w[11]
+                    ));
+                }
                 keep_xbar(xbar);
                 lines += 1;
             }

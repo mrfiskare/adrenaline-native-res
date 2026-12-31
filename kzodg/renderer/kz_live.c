@@ -9,15 +9,16 @@
 
 enum { CANVAS = KZ_CANVAS_W * KZ_CANVAS_H * 4, CANVAS_DEPTH = KZ_CANVAS_W * 288 * 4, GROUPS = 4096, POOL = 400 * 1024, GATHER = 1024 * 1024 + 4096, INDICES = 448 * 1024, CORNERS = 512 * 1024, UNIFORMS = 768 * 1024, TRANSFERS = 2048,
        LIST = 160 * 1024 /* words */, TEXELS = 10 * 1024 * 1024 - KZ_CANVASES * CANVAS - CANVAS_DEPTH - 256 * 1024 /* the plans */ - 1792 * 1024 /* larger pools and uniforms */, COLOR = KZ_PITCH * KZ_H * 4, STAGE = 1536 * 1024,
-       LISTS = 3, SLOTS = 4, KEPT = 512 * 1024, CONTEXTS = 8, QUEUE = 32, CALLED = 16, BEHIND = 2 /* pictures the GPU may still have to do */, MOST = 400000, BATCH = 48 /* groups */ };
+       LISTS = 3, SLOTS = 4, KEPT = 512 * 1024, WATCH = 4096 /* of it */, PAUSE = 100 * 1000 /* us */, AFTER = 4 /* pictures */, CONTEXTS = 8, QUEUE = 32, CALLED = 16, BEHIND = 2 /* pictures the GPU may still have to do */, MOST = 400000, BATCH = 48 /* groups */ };
 
-typedef struct { uint32_t *words; uint8_t *kept; uint32_t count, target, number, bad, us, at; } Flat; /* `kept` goes on with the frame into its slot, whose old one comes back */
+typedef struct { uint32_t *words; uint8_t *kept; uint32_t count, target, number, bad, us, at, gap, began; } Flat; /* `kept` goes on with the frame into its slot, whose old one comes back */
 typedef struct {
     KzGroup *groups; KzClears *clears; uint32_t *pool; KzTransfer *transfers; uint16_t *index; uint8_t *corner, *kept;
     KzOut out; KzStats stats; KzCull cull;
     uint32_t number, at, issued;      /* the last picture drawn with it */
     uint8_t ours, fill;
     uint32_t target; /* the PSP's buffer it is for */
+    uint32_t gap, began; /* ms: it came after a pause, KZ_WATCHED; us: when its list came */
     KzPlan plan;
 } Slot;
 #define FRESH 0x100u              /* in a mailbox: nobody has taken it yet */
@@ -27,6 +28,7 @@ static struct {
     /* "list" */
     KzGe ge; KzFlat flat;
     struct { KzList l; int32_t id; } queue[QUEUE];
+    uint32_t flipped, watching, gap, began;
     uint32_t queued, walking, number, us_walk, list_bad, walked;
     KzKeep *keep;
     struct { uint32_t address, base, vaddr, iaddr; KzGe ge; } saved[CONTEXTS]; uint32_t saveds, next_saved;
@@ -39,6 +41,7 @@ static struct {
     uint32_t grouping_list, grouping_slot, done;
     Slot slot[SLOTS]; Slot *looking;
     uint32_t slot_box;            /* group -> draw */
+    uint32_t loaded;              /* pictures in a row left out because their textures had changed */
     uint32_t late;                /* the last picture took too long and wasn't shown */
     uint32_t vram_used[64];
     uint8_t *uniforms;            /* for two pictures in turn */
@@ -49,6 +52,8 @@ static struct {
     SceGxmRenderTarget *rt; SceGxmColorSurface surface[3]; SceGxmDepthStencilSurface ds; KzCanvases canvases;
     uint8_t *color[3], *depth, *canvas, *texels, *stage, *gather;
     uint32_t texel_bytes;
+    uint32_t held_number[2], last_pool; /* the number of that picture, and how long the last list was */
+    struct { uint32_t target, number; } lost[3][2]; uint32_t lose[3]; /* frames never drawn, the newest two by each of three threads */
     uint32_t holds[2]; /* whose picture color[0] and [1] have, ~0: nobody's */
     uint32_t pictures, shown, opened, others, crowded; /* crowded: pictures in a row whose textures had no room; others: frames in a row that were not for us */
     KzLiveNumbers n;
@@ -74,7 +79,8 @@ void kz_live_bytes(uint32_t *surfaces, uint32_t *slots, uint32_t *cached) {
 static void next_flat(void) {
     Flat *f = &S.lists[S.walking];
     kz_flat_start(&S.flat, f->words, LIST);
-    kz_keep_frame(S.keep, f->kept, KEPT);
+    kz_keep_frame(S.keep, f->kept, KEPT - WATCH);
+    S.flat.watch = NULL; S.gap = S.began = 0;
     S.flat.keep = S.keep; S.flat.ge = &S.ge; S.flat.called = S.called;
     kz_ge_words(&S.ge, &S.flat);
     S.walked = S.us_walk = S.list_bad = 0;
@@ -130,6 +136,15 @@ void kz_live_state(const uint32_t *words) {
     kz_ge_from(&S.ge, &S.flat, words);
     if (S.flat.words + 2u < S.flat.room) kz_ge_words(&S.ge, &S.flat); /* the draws after it have it too */
 }
+static void lose(uint32_t who, uint32_t target, uint32_t number) {
+    uint32_t i = S.lost[who][0].target == target ? 0u : S.lost[who][1].target == target ? 1u : S.lose[who]++ & 1u;
+    S.lost[who][i].target = target; S.lost[who][i].number = number;
+}
+static uint32_t lost(uint32_t target) {
+    uint32_t newest = 0;
+    for (uint32_t w = 0; w < 3u; ++w) for (uint32_t i = 0; i < 2u; ++i) if (S.lost[w][i].target == target && S.lost[w][i].number > newest) newest = S.lost[w][i].number;
+    return newest;
+}
 void kz_live_enqueue(uint32_t address, uint32_t stall, int32_t id, int head, uint32_t context) {
     if (id < 0) return;
     if (S.queued == QUEUE) { S.list_bad = 1; ++S.n.bad_lists; return; }
@@ -138,6 +153,15 @@ void kz_live_enqueue(uint32_t address, uint32_t stall, int32_t id, int head, uin
     kz_list_start(&S.queue[at].l, address, stall);
     S.queue[at].id = id; S.queue[at].l.context = context;
     ++S.queued;
+    if (!S.began) {
+        S.began = now() | 1u;
+        const uint32_t since = S.began - S.flipped;
+        if (since > PAUSE) S.watching = AFTER;
+        if (S.watching) {
+            S.flat.watch = (KzTexWatch *)(void *)(S.lists[S.walking].kept + KEPT - WATCH);
+            S.flat.watch->n = S.flat.watch->last = 0; S.gap = since / 1000u + 1u; --S.watching;
+        }
+    }
     if (!at) walk();
 }
 void kz_live_stall(int32_t id, uint32_t stall) {
@@ -159,14 +183,15 @@ void kz_live_flip(uint32_t address) {
     for (uint32_t i = 0; i < S.queued; ++i) S.queue[i].l.paused = 0;
     walk();
     if (!S.walked) return; /* the same picture once more */
+    S.flipped = now();
     KZ_PHASE(KZ_AT_CAPTURE, 8);
     kz_keep_over(S.keep, S.m.ram, KZ_RAM_BASE); S.n.rewritten = S.keep->rewritten; memcpy(S.n.why, S.keep->why, sizeof S.n.why);
     Flat *f = &S.lists[S.walking];
-    f->count = S.flat.words; f->target = address & 0x1fffffu; f->number = ++S.number; f->bad = S.list_bad; f->us = S.us_walk; f->at = now();
+    f->count = S.flat.words; f->target = address & 0x1fffffu; f->number = ++S.number; f->bad = S.list_bad; f->us = S.us_walk; f->at = now(); f->gap = S.gap; f->began = S.began;
     ++S.n.frames;
     S.n.kept = S.keep->copied; S.n.sources = S.keep->sources; S.n.lost = S.keep->lost; S.n.full = S.keep->full;
     const uint32_t old = __atomic_exchange_n(&S.flat_box, S.walking | FRESH, __ATOMIC_ACQ_REL);
-    if (old & FRESH) ++S.n.dropped;
+    if (old & FRESH) { ++S.n.dropped; lose(0, S.lists[old & 0xffu].target, S.lists[old & 0xffu].number); }
     else sceKernelSignalSema(S.given, 1); /* else the signal is still there */
     S.walking = old & 0xffu;
     S.calleds = 0;
@@ -360,7 +385,7 @@ static int grouping(SceSize bytes, void *data) {
         memcpy(s->corner, S.corners, s->stats.corner_bytes);
         KZ_PHASE(KZ_AT_GROUP, 5);
         s->out.index = s->index; s->out.corner = s->corner;
-        s->number = f->number; s->at = f->at; s->target = f->target;
+        s->number = f->number; s->at = f->at; s->target = f->target; s->gap = f->gap; s->began = f->began;
         uint32_t drawn = 0, last = ~0u;
         s->fill = 1;
         for (uint32_t i = 0; i < s->stats.groups; ++i) if (s->groups[i].count && !(s->groups[i].aux && !s->plan.pass[s->groups[i].aux - 1u].main)) {
@@ -379,6 +404,7 @@ static int grouping(SceSize bytes, void *data) {
         KZ_PHASE(KZ_AT_GROUP, 0);
         const uint32_t old = __atomic_exchange_n(&S.slot_box, S.grouping_slot | FRESH, __ATOMIC_ACQ_REL);
         S.grouping_slot = old & 0xffu;
+        if (old & FRESH) lose(1, S.slot[S.grouping_slot].target, S.slot[S.grouping_slot].number);
     }
 }
 
@@ -521,8 +547,13 @@ int kz_live_draw(SceGxmContext *ctx, const void **pixels, uint32_t *number) {
     ++S.pictures;
     const SceGxmNotification v = { &S.m.notify[0], S.pictures }, f = { &S.m.notify[1], S.pictures };
     const uint32_t to = S.shown ^ 1u;
-    /* A list that doesn't clear draws over what its buffer held: our picture for the same buffer. */
-    const uint32_t held = S.holds[to] == s->target ? to : S.holds[S.shown] == s->target ? S.shown : 2u;
+    /* A list that doesn't clear draws over what its buffer held: our picture for the same buffer. But if a
+     * frame for it was never drawn, we were too slow, ours is older than that: Medal of Honor clears each of
+     * its two buffers once and then shows a loading screen, which flickered with the old menu in one of them.
+     * Then, and where the list is as long as the last one, the picture shown now is the better guess. */
+    const int whole = S.holds[to] == s->target && (int32_t)(lost(s->target) - S.held_number[to]) <= 0 && s->stats.pool_words != S.last_pool;
+    const uint32_t held = whole ? to : S.holds[S.shown] != ~0u ? S.shown : 2u;
+    S.last_pool = s->stats.pool_words;
     const uint32_t *const before = held < 2u ? (const uint32_t *)(const void *)S.color[held] : NULL;
     S.holds[to] = ~0u;
     const KzTarget t = { ctx, S.rt, &S.surface[to], &S.surface[2], (const uint32_t *)(const void *)S.color[to], (const uint32_t *)(const void *)S.color[2], &S.ds, S.uniforms + (S.pictures & 1u) * UNIFORMS, UNIFORMS, 1, 0, s->fill, 0, before, &v, &f, &S.canvases, &S.m.notify[2], &S.scene_value };
@@ -551,7 +582,7 @@ int kz_live_draw(SceGxmContext *ctx, const void **pixels, uint32_t *number) {
     if (rc) {
         sceGxmFinish(ctx); S.m.notify[1] = S.pictures;
         if (rc == -33) { kz_render_forget(); ++S.n.forgot; return ++S.crowded < 3u ? 0 : 2; } /* no room for another texture: the next picture starts with none */
-        ++S.n.failed; S.n.last_error = (uint32_t)rc;
+        ++S.n.failed; S.n.last_error = (uint32_t)rc; lose(2, s->target, s->number);
         return -2;
     }
     if (!c.draws) return ++S.others < 4u ? 0 : 2; /* nothing of it could be drawn: no picture of ours */
@@ -561,9 +592,17 @@ int kz_live_draw(SceGxmContext *ctx, const void **pixels, uint32_t *number) {
     /* A new scene's textures take a while, and the game doesn't wait: what it has changed in its memory
      * by then is in the picture. The one before stays, and the next, a moment later, has them all. */
     S.late = S.n.us_issue > TOO_LATE && !S.late;
-    if (S.late) return 0;
+    uint32_t changed = 0, one = 0;
+    if (s->gap) {
+        const KzTexWatch *const w = (const KzTexWatch *)(const void *)(s->kept + KEPT - WATCH);
+        changed = kz_tex_watch_changed(w, S.m.ram, KZ_RAM_BASE, &one);
+        S.loaded = changed && S.loaded < 2u ? S.loaded + 1u : 0u;
+        const uint32_t is[12] = { s->gap - 1u, s->at - s->began, S.n.us_age - S.n.us_issue, S.n.us_issue, c.draws, c.converted, w->n, changed, one, s->target, s->number, (uint32_t)(!S.late && !S.loaded) | s->fill << 1 | (uint32_t)whole << 2 };
+        memcpy(S.n.after[S.n.watched++ % KZ_AFTER], is, sizeof is);
+    } else S.loaded = 0;
+    if (S.late || S.loaded) { lose(2, s->target, s->number); return 0; }
     ++S.n.drawn;
-    S.shown = to; S.holds[to] = s->target;
+    S.shown = to; S.holds[to] = s->target; S.held_number[to] = s->number;
     *pixels = S.color[to];
     return 1;
 }

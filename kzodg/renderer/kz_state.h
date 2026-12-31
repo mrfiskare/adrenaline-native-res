@@ -35,6 +35,7 @@ typedef struct {
     uint8_t textured, nothing;           /* nothing: draws nothing at all */
     uint8_t own;                         /* the texture is the picture so far: 1 as it is, 2 through a palette, 3 its depth through one */
     uint8_t material;                    /* the material's color is part of it, though no register of it is one of KZ_PIXEL */
+    uint8_t under;                       /* `twice`, but the pass that multiplies comes after */
     uint8_t twice; float over[2];        /* 1: a pass before it multiplies what is there by over[0] * alpha + over[1] where that is above 1 */
     uint8_t apart;                       /* a factor: what is there is multiplied by it in a pass before, which leaves out the source; 0: none */
     uint8_t split; float part[3];        /* 1: a pass for each channel, whose factor of what is there is its own */
@@ -390,6 +391,13 @@ static inline void kz_pixel_held(const uint32_t *r, uint32_t kind, float held, K
         p->uniform[0][0] = lo; p->uniform[0][1] = hi; p->uniform[0][2] = in;
     }
     if (r[0x21] & 1u) kz_blend(r[0xdf], r[0xe0], r[0xe1], held, p);
+    /* The GE's 1 - 2 * alpha goes below zero: less of what is there, then more contrast (Ford Bold
+     * Moves). For an alpha that is the same all over; taken away first, so that nothing is cut at 1. */
+    if ((r[0x21] & 1u) && (r[0xdf] & 0x7ffu) == 0x67u && (r[0x58] & 255u) > 127u && !(vt >> 2 & 7u) && (!(r[0x17] & 1u) || through) && !(p->textured && p->tcc)) {
+        const float times = (float)(r[0x58] & 255u) * (2.0f / 255.0f);
+        p->under = 1; p->op = KZ_OP_REVERSE; p->src = p->dst = KZ_F_ONE;
+        p->uniform[2][0] = p->uniform[2][1] = p->uniform[2][2] = (times - 1.0f) / times; p->uniform[2][3] = 0.0f;
+    }
     if ((r[0x28] & 1u) && (r[0xe6] & 15u) != 3u) kz_logic(r[0xe6] & 15u, r[0x55], !p->textured && !(vt >> 2 & 7u) && (!(r[0x17] & 1u) || through) && !(r[0x21] & 1u), p);
     /* Once the color itself, once twice the alpha: up to three times what is there. For
      * a color that is the same for the whole draw: games brighten their picture with it. */

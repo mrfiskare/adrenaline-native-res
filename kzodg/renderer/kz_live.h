@@ -18,6 +18,7 @@ typedef struct {
                                          * there in half the time; NULL: it lies in `surfaces` */
 } KzLiveMemory;
 enum { KZ_FAST = 960 * 544 * 4 };
+enum { KZ_AFTER = 16 };
 typedef struct {
     uint32_t frames, dropped, no_picture, overflowed, drawn, failed, last_error, bad_lists; /* since the start */
     uint32_t words, groups, draws, skipped, missing, indices, pool, corners, uniforms;    /* of the last one */
@@ -34,6 +35,9 @@ typedef struct {
     uint32_t us_plan, scanned, looked, known, near; /* of the last one: planning, and kz_cull.h: meshes read anew, triangles looked at, groups their box was enough for */
     uint32_t why[10];                   /* bytes of `kept` by reason, and the GE's copies, kz_keep.h */
     uint32_t made, made_bytes, palettes, read_bytes, most[4]; /* of the last one: textures made and what was read of others to see whether they are still the same; kz_render.h */
+    uint32_t watched, after[KZ_AFTER][12]; /* pictures drawn after a pause since the start, and the last of them: ms since the flip before, us from its list
+                                         * until its flip, from there until it was given to the GPU, us_issue, draws, textures made, looked at, changed since, one
+                                         * of those, the buffer, the picture's number,  1: it was shown, 2: its list doesn't clear, 4: over its own last one */
 } KzLiveNumbers;
 
 void kz_live_bytes(uint32_t *surfaces, uint32_t *slots, uint32_t *cached);

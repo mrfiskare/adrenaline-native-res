@@ -196,6 +196,13 @@ int main(void) {
         if (!rc) {
             gpu_done(S.pictures, "replay");
             compare("replay", 0, "first"); /* and S.vram has all the frame's copies now */
+            /* What it started with goes back over what later uploads left there: a game's own textures don't
+             * change in the middle of a frame, only a recording's do (a texture read past the end of depth). */
+            for (uint32_t i = 0; i < S.h.writes; ++i) for (uint32_t y = 0; y < S.writes[i].rows; ++y) {
+                const KzWrite *w = &S.writes[i];
+                const uint32_t to = (w->to & (KZ_VRAM - 1u)) + y * w->pitch, from = w->from + y * w->pitch;
+                if (to + w->size <= KZ_VRAM && from + w->size <= S.h.blobs && !memcmp(S.vram_start + to, S.blobs + from, w->size)) memcpy(S.vram + to, S.blobs + from, w->size);
+            }
             probe_gpu_reset_context();
             kz_render_close();
             rc = live("live", 40u);
