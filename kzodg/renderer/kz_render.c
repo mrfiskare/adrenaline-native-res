@@ -590,6 +590,7 @@ static int alpha_pack_luts(void) {
 
 /* The whole picture in one color, or from another picture. As a draw: GXM has no clear of its own. */
 /* `stencil`: -1, or only the alpha, and only where the stencil has that. `side`: clip to a side pass, or NULL for the main picture. */
+enum { CUT = -2 }; /* for fill()'s `stencil` */
 static int fill(const KzTarget *to, uint32_t color, uint32_t alpha, int stencil, const uint32_t *pixels, const KzPass *side, uint32_t *used) {
     static const float at[6][5] = { { 0, 0, 0, 0, 0 }, { 480, 0, 480, 0, 0 }, { 0, 272, 0, 272, 0 }, { 0, 272, 0, 272, 0 }, { 480, 0, 480, 0, 0 }, { 480, 272, 480, 272, 0 } };
     static uint32_t r[256], m[128];
@@ -602,6 +603,7 @@ static int fill(const KzTarget *to, uint32_t color, uint32_t alpha, int stencil,
     if (pixels) { r[0x1e] = 1u; r[0xc9] = 3u; r[0xb8] = 0x909u; r[0x9d] = 512u; }
     kz_pixel(r, KZ_TRIANGLES, &p);
     if (stencil >= 0) { p.write_r = p.write_g = p.write_b = 0; p.alpha = 2u; }
+    if (stencil == CUT) { p.op = 3u; p.src = KZ_F_INV_DST_COLOR; p.dst = KZ_F_ONE; p.alpha = 1u; } /* there - color * (1 - there) */
     v.half[0] = 240.0f; v.half[1] = 136.0f;
     kz_vertex(r, m, &p, &v);
     if (pixels) {
@@ -1529,6 +1531,17 @@ end:;
         if ((rc = sceGxmBeginScene(ctx, 0, to->rt, NULL, NULL, NULL, surface[target], &deep)) != 0) return rc;
         sceGxmSetViewport(ctx, KZ_W / 2.0f, KZ_W / 2.0f, KZ_H / 2.0f, -(KZ_H / 2.0f), 0.5f, 0.5f);
         rc = start(to, pixels[target], &used);
+    }
+    /* The GE cuts every color it writes to the 16 bits of its buffer, and the display makes the most
+     * of what is left: dark parts end up darker, bright ones don't. Cut here for real there would be
+     * stripes; so the whole picture gets what is lost on average (measured on 170 recordings). Not
+     * over what was there before the list: that would lose it once more each time. */
+    uint32_t shown_psm = 3u;
+    for (uint32_t i = stats->groups; i--; ) if (out->groups[i].count && !beside(out, i)) { shown_psm = out->pool[out->groups[i].state + 0xd2u] & 3u; break; }
+    if (!rc && begun && !scene && !to->fill && shown_psm < 3u) {
+        static const uint32_t lost[3] = { 0x040304u, 0x050505u, 0x080808u };
+        sceGxmSetViewport(ctx, KZ_W / 2.0f, KZ_W / 2.0f, KZ_H / 2.0f, -(KZ_H / 2.0f), 0.5f, 0.5f);
+        rc = fill(to, lost[shown_psm], 255u, CUT, NULL, NULL, &used);
     }
     kz_render_at[1] = 4;
     if (c->scenes < KZ_SCENES) { c->scene_is[c->scenes] = 0; c->gave[c->scenes] = (uint32_t)sceKernelGetProcessTimeWide(); }
