@@ -294,6 +294,14 @@ static inline void kz_brighter(uint32_t color, KzPixel *p) {
     }
 }
 
+/* The programs that hand a color out of a palette on as it is, with its alpha, get the first entry
+ * everywhere (seen in Vita3K). The same color times one and plus nothing comes out right. */
+static inline void kz_look(KzPixel *p) {
+    if (p->own < 2u || !p->tcc || p->test || p->fix) return;
+    p->fix = 1;
+    p->uniform[2][0] = p->uniform[2][1] = p->uniform[2][2] = p->uniform[3][0] = 1.0f;
+    p->uniform[2][3] = p->uniform[3][1] = p->uniform[3][2] = p->uniform[3][3] = 0.0f;
+}
 /* held: the stored alpha where it draws, 0..1, or -1: not known, p->held says if it matters. */
 static inline void kz_pixel_held(const uint32_t *r, uint32_t kind, float held, KzPixel *p) {
     memset(p, 0, sizeof *p);

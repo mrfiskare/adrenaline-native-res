@@ -232,15 +232,6 @@ pub struct VramRequestTable {
     pub span_changes: u32,
     /// Plugin: the last enqueue's span copy (us).
     pub last_span_us: u32,
-    /// **Pictures the PSP draws and leaves in VRAM (KZODG,
-    /// `psp_copy::DrawnBlocks`).** Vita: with `hold_active` 0, `placed` holds
-    /// the blocks to copy whole each time the GE is done with the game's
-    /// lists; bumped when they change (0: none, `placed` is the hold's).
-    pub drawn_generation: u32,
-    /// Plugin: the generation whose blocks were all copied so at least once.
-    pub drawn_copied: u32,
-    /// Plugin: how long the last such copy took (us).
-    pub last_drawn_us: u32,
 }
 
 /// The exact spans the plugin copies byte for byte (palettes in VRAM, core
@@ -290,7 +281,7 @@ impl Default for SpanTable {
     }
 }
 
-const _: () = assert!(core::mem::size_of::<VramRequestTable>() == 736);
+const _: () = assert!(core::mem::size_of::<VramRequestTable>() == 724);
 const _: () = assert!(core::mem::size_of::<SpanTable>() == 8 + 8 * crate::vram_requests::MAX_SPANS);
 // The ring fits before the table, the table into the page.
 const _: () = assert!(

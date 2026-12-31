@@ -17,7 +17,6 @@ use nativeres_core::event_ring::{self, Next, RawEvent, Ring, RingHeader, RingRea
 use nativeres_core::report::TextBuffer;
 use nativeres_core::syscalls::{HookReport, REPORT_ADDRESS, REPORT_MAGIC};
 use nativeres_core::psp_link::{VramRequestTable, VRAM_COPY_PHYSICAL, VRAM_REQUESTS_ADDRESS};
-use nativeres_core::psp_copy::DrawnBlocks;
 use nativeres_core::vram_requests::{VramRange, VramRequests, VRAM_START};
 
 use crate::{arenas, basic_programs, display_hooks, frame_loop, gxm, options, platform, sys, targets, user_log, SingleThreaded};
@@ -113,8 +112,6 @@ extern "C" {
     fn kz_live_called(address: u32, words: *const u32);
     fn kz_live_flip(address: u32);
     fn kz_live_vram(used: *mut u32);
-    fn kz_live_drawn(drawn: *mut u32);
-    fn kz_live_ready(ready: *const u32);
     fn kz_live_draw_open(patcher: *mut gxm::ShaderPatcher) -> i32;
     fn kz_live_draw(context: *mut gxm::Context, pixels: *mut *const c_void, number: *mut u32) -> i32;
     fn kz_live_numbers(numbers: *mut Numbers);
@@ -381,24 +378,6 @@ unsafe fn request_vram(vram: &mut VramRequests) {
     vram.published(generation);
 }
 
-/// Asks the PSP plugin for the pictures the PSP draws beside the main one and
-/// leaves in video memory, and tells the renderer which of them it has.
-unsafe fn request_drawn(drawn: &mut DrawnBlocks) {
-    let mut asked = [0u32; 64];
-    kz_live_drawn(asked.as_mut_ptr());
-    let table = sys::psp_to_vita(VRAM_REQUESTS_ADDRESS) as *mut VramRequestTable;
-    if let Some((blocks, generation)) = drawn.flip(&asked, read_volatile(addr_of!((*table).drawn_copied))) {
-        let placed = addr_of_mut!((*table).placed) as *mut u32;
-        for (i, word) in blocks.iter().enumerate() {
-            write_volatile(placed.add(i), *word);
-        }
-        write_volatile(addr_of_mut!((*table).drawn_generation), generation);
-        crate::adrenaline::writeback(table.cast(), core::mem::size_of::<VramRequestTable>() as u32);
-    }
-    kz_live_ready(drawn.ready().as_ptr());
-}
-
-static DRAWN: SingleThreaded<DrawnBlocks> = SingleThreaded::new(DrawnBlocks::new());
 static VRAM: SingleThreaded<VramRequests> = SingleThreaded::new(VramRequests::new());
 static READER: SingleThreaded<RingReader> = SingleThreaded::new(RingReader::new());
 
@@ -436,8 +415,6 @@ unsafe extern "C" fn capture_thread(_args: u32, _argp: *mut c_void) -> i32 {
             reader.restart();
             kz_live_reset();
             VRAM.get().reset();
-            DRAWN.get().reset();
-            kz_live_ready([0u32; 64].as_ptr());
             ring.request_ge_state();
             SESSION.fetch_add(1, Ordering::Release);
             capturing = true;
@@ -478,7 +455,6 @@ unsafe extern "C" fn capture_thread(_args: u32, _argp: *mut c_void) -> i32 {
                 event_ring::EVENT_FRAMEBUFFER_FLIP => {
                     kz_live_flip(args[0]);
                     request_vram(VRAM.get());
-                    request_drawn(DRAWN.get());
                 }
                 _ => {}
             }
@@ -663,14 +639,6 @@ unsafe extern "C" fn report_thread(_args: u32, _argp: *mut c_void) -> i32 {
                     n.gathered, n.forgot, n.tex[0], n.tex[1], n.tex[2], n.tex[3], n.passes, n.texels, n.mains, n.deep, n.us_gpu, n.behind,
                     n.us_plan, n.scanned, n.looked, n.known, n.near, n.rewritten, n.why,
                     n.made, n.made_bytes, n.palettes, n.read_bytes, n.most[0], n.most[1], n.most[2], n.most[3]
-                ));
-                let table = sys::psp_to_vita(VRAM_REQUESTS_ADDRESS) as *const VramRequestTable;
-                append(format_args!(
-                    "  psp's own effect pictures: kib={} asked={} copied={} us={}",
-                    (0..64).map(|i| read_volatile((addr_of!((*table).placed) as *const u32).add(i)).count_ones()).sum::<u32>(),
-                    read_volatile(addr_of!((*table).drawn_generation)),
-                    read_volatile(addr_of!((*table).drawn_copied)),
-                    read_volatile(addr_of!((*table).last_drawn_us))
                 ));
                 let c = clocks(&n);
                 let ms = |i: usize| c[i].saturating_sub(clocks_before[i]) / 1000;

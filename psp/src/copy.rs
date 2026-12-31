@@ -59,7 +59,7 @@ use core::ptr::{addr_of, read_volatile, write_volatile};
 use core::sync::atomic::{AtomicBool, AtomicI32, AtomicU32, AtomicUsize, Ordering::Relaxed};
 
 use nativeres_core::psp_copy::{
-    best_method, cache_line_span, copy_pieces, copy_span, ge_probe_list, hold_needed, reached, runs_of, BlockStability, CopierWatch, CopyHold, KnownRanges, Refresh,
+    best_method, cache_line_span, copy_pieces, copy_span, ge_probe_list, hold_needed, reached, BlockStability, CopierWatch, CopyHold, KnownRanges, Refresh,
     CACHE_LINE_BYTES, CHECK_BLOCK_BYTES, GE_PROBE_LIST_WORDS, HOLD_TIMEOUT_US, REFRESH_BYTES_PER_FRAME,
 };
 use nativeres_core::psp_link::{copy_method, SpanTable, VRAM_CACHED, VRAM_COPY_ADDRESS, VRAM_COPY_CACHED_ADDRESS, VRAM_UNCACHED};
@@ -744,7 +744,6 @@ fn check_ranges_for_changes(recent_mask: u32, recent: bool) {
 /// `psp_copy::WHOLE_AT_ENQUEUE_BYTES`: the change check's samples missed
 /// moved vertices), the others' changed blocks (game's thread).
 pub fn refresh_before_walk() {
-    DRAWN_OVER.store(true, Relaxed);
     copy_spans_at_enqueue();
     if known().count == 0 {
         return;
@@ -793,26 +792,8 @@ pub fn refresh_before_walk() {
     set!(last_enqueue_check_us, now_us().wrapping_sub(start));
 }
 
-/// The pictures the PSP drew and left in VRAM, copied whole (KZODG): when the
-/// GE is done with the game's lists they are as the frame used them, and the
-/// game's next list may draw over them. In the game's thread, or after the
-/// flip in games that never sync.
-fn copy_drawn() {
-    let generation = get!(drawn_generation);
-    if generation == 0 || hold_active() || !DRAWN_OVER.swap(false, Relaxed) {
-        return;
-    }
-    let start = now_us();
-    runs_of(placed_word, copy_vram);
-    set!(drawn_copied, generation);
-    set!(last_drawn_us, now_us().wrapping_sub(start));
-}
-/// The game has enqueued a list since `copy_drawn`.
-static DRAWN_OVER: AtomicBool = AtomicBool::new(false);
-
 /// At the game's GE sync (its thread): the recent ranges' changed blocks.
 pub fn check_at_sync() {
-    copy_drawn();
     if known().count == 0 {
         return;
     }
@@ -826,9 +807,6 @@ pub fn check_at_sync() {
 /// Copies the VRAM ranges the Vita side asked for: ranges new in its list
 /// in full, then the change checks and the rolling refresh.
 pub fn copy_requested_vram() {
-    if CHECK_AT_FLIP.load(Relaxed) {
-        copy_drawn();
-    }
     let count = (get!(range_count) as usize).min(MAX_RANGES);
     if count == 0 {
         // Safe: see `KNOWN`.

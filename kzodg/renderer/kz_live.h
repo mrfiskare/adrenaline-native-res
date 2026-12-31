@@ -48,10 +48,6 @@ void kz_live_restore(uint32_t context);
 void kz_live_stall(int32_t id, uint32_t stall);
 void kz_live_called(uint32_t address, const uint32_t words[3]);
 void kz_live_flip(uint32_t address);               /* the frame that is shown now is complete */
-/* The KiB with pictures the PSP draws itself and leaves there, as the lists since the last call have
- * them, and which of those are copied whole each time it is done drawing: only those are read. */
-void kz_live_drawn(uint32_t drawn[64]);
-void kz_live_ready(const uint32_t ready[64]);
 void kz_live_vram(uint32_t used[64]);              /* the KiB of video memory frames have read since the last call */
 
 /* "draw". 1: `pixels` is a new picture, 960x544, 960 wide in memory; 0: nothing new, the last one stays;

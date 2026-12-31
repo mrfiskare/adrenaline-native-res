@@ -61,7 +61,7 @@ int main(int n, char **a) {
     KzStats s;
     KzCull c = { 0 };
     const KzVertices memory = { ram, kept, h[10], h[1], KZ_OWN_BASE, h[8] };
-    kz_plan(&plan, &uploads, list, h[2], h[3], &memory, NULL);
+    kz_plan(&plan, &uploads, list, h[2], h[3], &memory);
     kz_group(list, h[2], ram, h[1], h[10], h[3], 1, &work, &o, &s);
     uint32_t given[16384];
     for (uint32_t i = 0; i < s.groups; ++i) given[i] = mine[i].count;

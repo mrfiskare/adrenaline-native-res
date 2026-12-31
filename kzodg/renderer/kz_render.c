@@ -257,8 +257,6 @@ static int texture_made(Events *e, const uint32_t *r, int check, SceGxmTexture *
     };
     static const SceGxmTextureFormat packed[3] = { SCE_GXM_TEXTURE_FORMAT_UBC1_ABGR, SCE_GXM_TEXTURE_FORMAT_UBC2_ABGR, SCE_GXM_TEXTURE_FORMAT_UBC3_ABGR };
     KzCounts *c = e->counts;
-    const int drawn = check & 4; /* by the PSP, for this picture: always new */
-    check &= 3;
     ++c->looked_up;
     e->gathered = 0;
     const uint32_t gathered = c->gathered;
@@ -294,7 +292,7 @@ static int texture_made(Events *e, const uint32_t *r, int check, SceGxmTexture *
     }
     if (!t) return -2;
     /* Once a scene, and those in video memory also when the list has changed it. */
-    const int again = !t->used || (check && t->looked != R.scene) || (origin[0] < KZ_RAM_BASE && t->change != R.change) || (drawn && t->looked != R.scene);
+    const int again = !t->used || (check && t->looked != R.scene) || (origin[0] < KZ_RAM_BASE && t->change != R.change);
     if (again) {
         uint64_t hash = 0;
         const int fresh = !t->used;
@@ -303,10 +301,9 @@ static int texture_made(Events *e, const uint32_t *r, int check, SceGxmTexture *
             size[i] = kz_tex_source_bytes(&level[i]);
             if (size[i] > have[i]) size[i] = have[i];
             if (kept + size[i] > STAGE) return -8;
-            if (!drawn || fresh) hash = look(from[i], size[i], check ? check : 1, hash, fresh ? R.stage + kept : NULL, c);
+            hash = look(from[i], size[i], check ? check : 1, hash, fresh ? R.stage + kept : NULL, c);
             kept += (size[i] + 63u) & ~63u;
         }
-        if (drawn) hash = 1ull << 63 | R.scene;
         uint32_t v = 0;
         while (v < VERSIONS && !(t->v[v].data && t->v[v].hash == hash)) ++v;
         if (v < VERSIONS) t->now = (uint8_t)v;
@@ -749,6 +746,7 @@ static int canvas_copy_look(const KzTarget *to, const uint8_t *src_pixels, const
     p.uniform[7][1] = 0.0f;
     p.uniform[7][2] = mode ? 255.0f / 256.0f : 0.0f;
     p.uniform[7][3] = 0.5f / 256.0f;
+    kz_look(&p);
     if (mode) { p.write_r = p.write_g = p.write_b = 0; p.alpha = 2u; }
     else { p.write_r = p.write_g = p.write_b = 1; p.alpha = 2u; }
     v.half[0] = KZ_CANVAS_W / 2.0f; v.half[1] = KZ_CANVAS_H / 2.0f;
@@ -1367,6 +1365,7 @@ int kz_render_scene(const KzTarget *to, const KzMemory *mem, const KzOut *out, c
                 p.fix = 1; p.op = KZ_OP_ADD; p.src = KZ_F_DST_COLOR; p.dst = KZ_F_ONE;
                 p.depth_write = p.s_write = 0;
             }
+            kz_look(&p);
             if (p.own == 3u) { p.uniform[7][0] *= 2.0f; p.uniform[7][3] = -p.uniform[7][0] * kz_depth_place(turned); } /* as kz_depth() places it */
             if (p.lod && p.uniform[4][1] != 0.0f) p.uniform[4][1] = flat ? -1.0f : 1.0f; /* it gets 1 / w */
             c->missing |= p.missing;
@@ -1426,7 +1425,7 @@ int kz_render_scene(const KzTarget *to, const KzMemory *mem, const KzOut *out, c
             const uint64_t a = to->timed ? sceKernelGetProcessTimeWide() : 0;
             SceGxmTexture t;
             kz_render_at[1] = 2;
-            const int bad = p.own == 3u && own ? depth_texture(&deep, &t) : from ? canvas_texture(to->canvases->pixels[from->canvas], column, row, r, from_alpha, packed_5551 && from->psm == 1u, scale, &t) : own ? picture_texture(pixels[side ? target : target ^ 1], p.own == 2u ? 0u : r[0xc6], side && alpha_there, &t) : texture(&e, r, to->check | (plan && (g->asks & KZ_ASKS_VRAM) && kz_plan_stayed(plan, g->aux - 1u, r) ? 4 : 0), &t);
+            const int bad = p.own == 3u && own ? depth_texture(&deep, &t) : from ? canvas_texture(to->canvases->pixels[from->canvas], column, row, r, from_alpha, packed_5551 && from->psm == 1u, scale, &t) : own ? picture_texture(pixels[side ? target : target ^ 1], p.own == 2u ? 0u : r[0xc6], side && alpha_there, &t) : texture(&e, r, to->check, &t);
             if (p.own >= 2u && (own || from)) {
                 SceGxmTexture colors;
                 uint32_t *data = NULL;

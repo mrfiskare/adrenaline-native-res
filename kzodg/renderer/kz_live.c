@@ -40,7 +40,7 @@ static struct {
     Slot slot[SLOTS]; Slot *looking;
     uint32_t slot_box;            /* group -> draw */
     uint32_t late;                /* the last picture took too long and wasn't shown */
-    uint32_t vram_used[64], vram_drawn[64], ready[64]; /* ready: written by one thread while another reads it, a word at a time */
+    uint32_t vram_used[64];
     uint8_t *uniforms;            /* for two pictures in turn */
     SceUID given, look, looked, gave;
     volatile uint32_t gave_at, gave_picture, peek, peek_from, peek_last; uint32_t scene_value; KzCounts peek_counts;
@@ -177,13 +177,6 @@ void kz_live_vram(uint32_t used[64]) {
     for (uint32_t i = 0; i < 64u; ++i) used[i] = __atomic_exchange_n(&S.vram_used[i], 0u, __ATOMIC_RELAXED);
 }
 
-void kz_live_drawn(uint32_t drawn[64]) {
-    for (uint32_t i = 0; i < 64u; ++i) drawn[i] = __atomic_exchange_n(&S.vram_drawn[i], 0u, __ATOMIC_RELAXED);
-}
-void kz_live_ready(const uint32_t ready[64]) {
-    for (uint32_t i = 0; i < 64u; ++i) __atomic_store_n(&S.ready[i], ready[i], __ATOMIC_RELAXED);
-}
-
 static int gpu_behind(uint32_t picture) { return (int32_t)(S.m.notify[1] - picture) < 0; }
 
 /* ---- groups, on two cores ---- */
@@ -212,19 +205,13 @@ static void vram_read(const Slot *s) {
         last = g->state;
         if (g->aux && (kz_plan_canvas(&s->plan, g->aux - 1u, r, &column) || kz_plan_main(&s->plan, g->aux - 1u, r))) continue; /* we drew it */
         const uint32_t format = r[0xc3] & 15u, levels = (r[0xc2] >> 16 & 7u) + 1u;
-        for (uint32_t l = 0; l < levels && !(g->aux && kz_plan_stayed(&s->plan, g->aux - 1u, r)); ++l) {
+        for (uint32_t l = 0; l < levels; ++l) {
             const uint32_t address = (r[0xa0u + l] & 0xfffff0u) | (r[0xa8u + l] & 0x0f0000u) << 8;
             vram_range(used, address, ((r[0xa8u + l] & 0x7ffu) * bits[format] >> 3) << (r[0xb8u + l] >> 8 & 15u));
         }
         if (format >= 4u && format <= 7u) vram_range(used, (r[KZ_CLUT_LOW] & 0xfffff0u) | (r[KZ_CLUT_HIGH] & 0x0f0000u) << 8, 1024u);
     }
     for (uint32_t i = 0; i < 64u; ++i) if (used[i]) __atomic_fetch_or(&S.vram_used[i], used[i], __ATOMIC_RELAXED);
-    memset(used, 0, sizeof used);
-    for (uint32_t i = 0; i < s->plan.passes; ++i) for (uint32_t k = 0; k < s->plan.pass[i].reads; ++k) {
-        const KzRead *const d = &s->plan.pass[i].read[k];
-        if (d->stays) vram_range(used, 0x04000000u | d->address, d->end - d->address);
-    }
-    for (uint32_t i = 0; i < 64u; ++i) if (used[i]) __atomic_fetch_or(&S.vram_drawn[i], used[i], __ATOMIC_RELAXED);
 }
 /* The indices that are left, to where the GPU reads them, while this core still has them near:
  * the memory there isn't cached, and Need for Speed makes 360,000 of them. */
@@ -361,7 +348,7 @@ static int grouping(SceSize bytes, void *data) {
         sceKernelSignalSema(S.look, 1);
         const KzVertices memory = { S.m.ram, s->kept, KZ_RAM_BASE, S.m.ram_bytes, KZ_OWN_BASE, KEPT };
         KZ_PHASE(KZ_AT_GROUP, 1);
-        kz_plan(&s->plan, &S.uploads, f->words, f->count, f->target, &memory, S.ready);
+        kz_plan(&s->plan, &S.uploads, f->words, f->count, f->target, &memory);
         S.n.us_plan = now() - a;
         KZ_PHASE(KZ_AT_GROUP, 2);
         kz_group(f->words, f->count, S.m.ram, S.m.ram_bytes, KZ_RAM_BASE, f->target, 1, &S.work, &s->out, &s->stats);
