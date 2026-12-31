@@ -15,7 +15,7 @@ typedef struct { uint32_t key; SceGxmFragmentProgram *fp; uint8_t uniforms; } Fr
 typedef struct { uint32_t vtype, step, variant; SceGxmVertexProgram *vp; } Vertex;
 /* A converted texture: found by where its bytes are and how they are read,
  * right as long as they hash to the same. */
-typedef struct { uint64_t hash; uint8_t *data; uint32_t bytes, drawn; int turned; } Version; /* `drawn`: the last scene that read it; `turned`: in the GPU's order */
+typedef struct { uint64_t hash; uint8_t *data; uint32_t bytes, drawn; uint8_t turned, blocks; } Version; /* `drawn`: the last scene that read it; `turned`: in the GPU's order; `blocks`: still DXT */
 enum { VERSIONS = 4, IN_FLIGHT = 4 /* scenes the GPU can be behind, and one more */ };
 typedef struct {
     uint32_t key[4];
@@ -216,6 +216,11 @@ static int palette(Events *e, const uint32_t *r, uint32_t format, uint32_t sets,
 #define WIDE(format) 0u
 #endif
 
+#ifdef KZ_ALL_BLOCKS /* to try it with recordings, where nothing changes */
+#define AS_BLOCKS 1
+#else
+#define AS_BLOCKS !fresh
+#endif
 /* Whether GXM reads the texture's rows as the PSP wrote them. */
 static int as_it_is(const Events *e, const KzTexLevel *l, uint32_t levels, const uint8_t *from) {
     return levels == 1u && l->format <= 3u && !WIDE(l->format) && !l->swizzled && l->w >= 8u && l->buffer_width >= l->w
@@ -247,6 +252,7 @@ static int texture_made(Events *e, const uint32_t *r, int check, SceGxmTexture *
         SCE_GXM_TEXTURE_FORMAT_U5U6U5_BGR, SCE_GXM_TEXTURE_FORMAT_U1U5U5U5_ABGR, SCE_GXM_TEXTURE_FORMAT_U4U4U4U4_ABGR,
         SCE_GXM_TEXTURE_FORMAT_U8U8U8U8_ABGR, SCE_GXM_TEXTURE_FORMAT_P8_ABGR,
     };
+    static const SceGxmTextureFormat packed[3] = { SCE_GXM_TEXTURE_FORMAT_UBC1_ABGR, SCE_GXM_TEXTURE_FORMAT_UBC2_ABGR, SCE_GXM_TEXTURE_FORMAT_UBC3_ABGR };
     KzCounts *c = e->counts;
     ++c->looked_up;
     e->gathered = 0;
@@ -302,8 +308,12 @@ static int texture_made(Events *e, const uint32_t *r, int check, SceGxmTexture *
             const uint8_t *stage = R.stage;
             const int plain = !fresh && as_it_is(e, &level[0], n, from[0]); /* a film's picture, say: new for every frame */
             if (!fresh && !plain) for (uint32_t i = 0, at = 0; i < n; at += (size[i] + 63u) & ~63u, ++i) kz_fetch(R.stage + at, from[i], size[i]);
+            /* A DXT one that changes, say a film behind a menu, isn't unpacked: 512x512 take 40 ms. */
+            int blocks = AS_BLOCKS && n == 1u && format >= 8u && level[0].w >= 8u && level[0].h >= 8u;
+        again:;
             uint32_t bytes = 0, w = level[0].w, h = level[0].h;
             for (uint32_t i = 0; i < n; ++i) { bytes += ((w + 7u) & ~7u) * h * wide; w = w > 1u ? w / 2u : 1u; h = h > 1u ? h / 2u : 1u; }
+            if (blocks) bytes = (uint32_t)level[0].w * level[0].h / (format == 8u ? 2u : 1u);
             /* The oldest goes. Its place is used again, unless the GPU may still read it. */
             v = 0;
             for (uint32_t i = 1; i < VERSIONS && t->v[v].data; ++i) if (!t->v[i].data || R.scene - t->v[i].drawn > R.scene - t->v[v].drawn) v = i;
@@ -312,7 +322,9 @@ static int texture_made(Events *e, const uint32_t *r, int check, SceGxmTexture *
             t->v[v].data = NULL;
             /* What the game has changed before it may change again: that stays in rows, which are made faster. */
             const int turned = fresh && !KZ_TRYING(KZ_TRY_ROWS) && e->mem->gather && level[0].w >= 8u && level[0].h >= 8u && ((level[0].w + 7u) & ~7u) * level[0].h * wide <= e->mem->gather_bytes;
-            if (plain) copy_rows(&level[0], from[0], size[0], wide, d);
+            if (blocks) {
+                if (!kz_tex_blocks(&level[0], stage, size[0], d)) { blocks = 0; goto again; }
+            } else if (plain) copy_rows(&level[0], from[0], size[0], wide, d);
             else for (uint32_t i = 0; i < n; ++i) {
                 const KzTexLevel *l = &level[i];
                 const uint32_t pitch = ((l->w + 7u) & ~7u) * wide, out_bytes = pitch * l->h;
@@ -325,15 +337,15 @@ static int texture_made(Events *e, const uint32_t *r, int check, SceGxmTexture *
                 else d += out_bytes;
             }
             ++c->converted; c->converted_bytes += bytes;
-            if (bytes > c->most[3]) { c->most[0] = origin[0]; c->most[1] = r[0xb8] & 0xffffu; c->most[2] = (uint32_t)plain << 28 | (uint32_t)fresh << 24 | n << 20 | format << 16 | (r[0xc2] & 1u) << 15 | (r[0xa8] & 0x7ffu); c->most[3] = bytes; }
+            if (bytes > c->most[3]) { c->most[0] = origin[0]; c->most[1] = r[0xb8] & 0xffffu; c->most[2] = (uint32_t)blocks << 29 | (uint32_t)plain << 28 | (uint32_t)fresh << 24 | n << 20 | format << 16 | (r[0xc2] & 1u) << 15 | (r[0xa8] & 0x7ffu); c->most[3] = bytes; }
             memcpy(t->key, key, sizeof key);
-            t->v[v] = (Version){ hash, data, bytes, R.scene, turned };
+            t->v[v] = (Version){ hash, data, bytes, R.scene, (uint8_t)(turned || blocks), (uint8_t)blocks };
             t->now = (uint8_t)v; t->used = 1;
         }
         t->looked = R.scene; t->change = R.change;
     }
     t->v[t->now].drawn = R.scene;
-    if ((t->v[t->now].turned ? sceGxmTextureInitSwizzled : sceGxmTextureInitLinear)(to, t->v[t->now].data, formats[WIDE(format) ? 3u : kz_tex_out(format)], level[0].w, level[0].h, n)) return -5;
+    if ((t->v[t->now].turned ? sceGxmTextureInitSwizzled : sceGxmTextureInitLinear)(to, t->v[t->now].data, t->v[t->now].blocks ? packed[format - 8u] : formats[WIDE(format) ? 3u : kz_tex_out(format)], level[0].w, level[0].h, n)) return -5;
     if (indexed) {
         uint32_t *data = NULL;
         const int rc = palette(e, r, format, sets, &data);

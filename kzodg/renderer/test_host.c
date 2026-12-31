@@ -669,6 +669,46 @@ static void turns(void) {
         }
     }
 }
+/* DXT blocks as GXM reads them give the GE's colors, but for the last bits it leaves empty. */
+static void blocks(void) {
+    static uint8_t from[64 * 64], to[64 * 64];
+    static uint32_t truth[64 * 64];
+    uint32_t seed = 5, refused = 0;
+    for (uint32_t k = 0; k < 600u; ++k) {
+        const uint32_t w = 8u << k % 4u, h = 8u << k / 4u % 4u, format = KZ_T_DXT1 + k % 3u, size = format == KZ_T_DXT1 ? 8u : 16u;
+        const KzTexLevel t = { (uint16_t)w, (uint16_t)h, (uint16_t)(k & 16u ? w : w - 4u), (uint8_t)format, 0, 0, 255 };
+        const uint32_t bytes = kz_tex_source_bytes(&t);
+        for (uint32_t i = 0; i < bytes; ++i) { seed = seed * 1103515245u + 12345u; from[i] = (uint8_t)(seed >> 16); }
+        if (k & 32u) for (uint32_t i = 0; i < bytes; i += size) for (uint32_t j = 0; j < 4u; ++j) from[i + j] &= (uint8_t)~(from[i + j] << 1 & 0xaau); /* never the fourth color */
+        memset(truth, 0, sizeof truth);
+        assert(!kz_tex_level(&t, from, bytes, truth, w * 4u));
+        if (!kz_tex_blocks(&t, from, bytes, to)) { assert(size == 16u && !(k & 32u)); ++refused; continue; }
+        const uint32_t least = (w < h ? w : h) / 4u;
+        for (uint32_t y = 0; y < h; ++y) for (uint32_t x = 0; x < w; ++x) {
+            const uint32_t bx = x / 4u, by = y / 4u, at = (kz_spread(bx & (least - 1u)) << 1 | kz_spread(by & (least - 1u))) + (bx / least + by / least) * least * least, i = y % 4u * 4u + x % 4u;
+            const uint8_t *const b = to + at * size, *const c = b + size - 8u;
+            if (y / 4u * ((t.buffer_width + 3u) / 4u) * size + bx * size + size > bytes) continue;
+            const uint32_t c0 = c[0] | (uint32_t)c[1] << 8, c1 = c[2] | (uint32_t)c[3] << 8, n = c[4u + y % 4u] >> (2u * (x % 4u)) & 3u, four = size == 16u || c0 > c1;
+            const uint32_t p[2][3] = { { c0 >> 11, c0 >> 5 & 63u, c0 & 31u }, { c1 >> 11, c1 >> 5 & 63u, c1 & 31u } }, most[3] = { 31, 63, 31 }, got = truth[y * w + x];
+            const int swapped = size == 16u && (from[(by * ((t.buffer_width + 3u) / 4u) + bx) * size + 4u] | from[(by * ((t.buffer_width + 3u) / 4u) + bx) * size + 5u] << 8) != (int)c0;
+            for (uint32_t q = 0; q < 3u; ++q) {
+                const float u = (float)p[0][q] * 255.0f / (float)most[q], v = (float)p[1][q] * 255.0f / (float)most[q];
+                const float is = n == 0u ? u : n == 1u ? v : n == 2u ? (four ? (2.0f * u + v) / 3.0f : (u + v) / 2.0f) : four ? (u + 2.0f * v) / 3.0f : 0.0f;
+                assert(fabsf(is - (float)(got >> (8u * q) & 255u)) <= (swapped && n > 1u ? 52.0f : 9.0f));
+            }
+            uint32_t a = 255;
+            if (format == KZ_T_DXT1) a = !four && n == 3u ? 0u : 255u;
+            else if (format == KZ_T_DXT3) a = (b[i / 2u] >> (i % 2u * 4u) & 15u) * 17u;
+            else {
+                uint64_t all = 0; memcpy(&all, b + 2, 6);
+                const uint32_t m = (uint32_t)(all >> (3u * i)) & 7u, a0 = b[0], a1 = b[1];
+                a = m == 0u ? a0 : m == 1u ? a1 : a0 > a1 ? (a0 * (8u - m) + a1 * (m - 1u)) / 7u : m < 6u ? (a0 * (6u - m) + a1 * (m - 1u)) / 5u : m == 6u ? 0u : 255u;
+            }
+            assert(abs((int)a - (int)(got >> 24)) <= 15);
+        }
+    }
+    printf("DXT blocks for the GPU: 600 textures, %u refused for a fourth color\n", refused);
+}
 static void passes(void) {
     static KzPlan p; static KzUploads u;
     uint32_t l[128], n = 0, column = 9, r[256] = { 0 };
@@ -919,7 +959,7 @@ static void side_lower_row(void) {
 }
 
 int main(int n, char **a) {
-    textures(); fast(); sprites(); blends(); places(); parts(); steps(); curves(); lists(); keeps(); keeps_long(); passes(); copies(); side_stencil(); side_format_mismatch(); side_self_read(); side_lower_row(); turns();
+    textures(); fast(); sprites(); blends(); places(); parts(); steps(); curves(); lists(); keeps(); keeps_long(); passes(); copies(); side_stencil(); side_format_mismatch(); side_self_read(); side_lower_row(); turns(); blocks();
     for (int i = 1; i < n; ++i) recording(a[i]);
     puts("kzodg renderer host tests pass");
     return 0;

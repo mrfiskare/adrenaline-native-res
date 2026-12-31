@@ -106,6 +106,34 @@ static inline void kz_dxt_block(uint32_t format, const uint8_t *s, uint32_t out[
     }
 }
 
+/* A DXT texture as GXM reads one itself: the same blocks with their parts the other way round, in
+ * the GPU's order. Quarter the memory or less, and no color to work out; but GXM spreads the colors
+ * up to 255 where the GE stops at 248. `s` holds `bytes`, what lies past them is zero. 0: it can't
+ * be had this way: only GE's DXT3 and DXT5 have blocks of two colors, their middle and black. */
+static inline int kz_tex_blocks(const KzTexLevel *t, const uint8_t *s, uint32_t bytes, uint8_t *to) {
+    const uint32_t w = (uint32_t)t->w / 4u, h = (uint32_t)t->h / 4u, least = w < h ? w : h, area = least * least;
+    const uint32_t size = t->format == KZ_T_DXT1 ? 8u : 16u, across = (t->buffer_width + 3u) / 4u;
+    for (uint32_t i = 0, more = 0, part = 0; i < w * h; ++i, to += size) {
+        if (part == area) { part = 0; more += least; }
+        const uint32_t x = kz_gather(part >> 1) + (w > h ? more : 0u), y = kz_gather(part) + (w > h ? 0u : more), at = (y * across + x) * size;
+        uint32_t b[4] = { 0 }, out[4];
+        ++part;
+        if (at + size <= bytes) memcpy(b, s + at, size);
+        uint32_t lines = b[0], colors = b[1];
+        if (size == 8u) { out[0] = colors; out[1] = lines; memcpy(to, out, 8); continue; }
+        if ((colors & 0xffffu) <= colors >> 16) {
+            if (lines & lines >> 1 & 0x55555555u) return 0;
+            colors = colors >> 16 | colors << 16; /* the middle becomes a third */
+            lines ^= ~(lines >> 1) & 0x55555555u;
+        }
+        if (t->format == KZ_T_DXT3) { out[0] = b[2]; out[1] = b[3]; }
+        else { out[0] = b[3] >> 16 | b[2] << 16; out[1] = b[2] >> 16 | b[3] << 16; }
+        out[2] = colors; out[3] = lines;
+        memcpy(to, out, 16);
+    }
+    return 1;
+}
+
 /* Writes the level's rows, `dst_pitch` bytes apart. 0, or negative. */
 static inline int kz_tex_level(const KzTexLevel *t, const void *src, uint32_t src_bytes, void *dst, uint32_t dst_pitch) {
     const uint8_t *s = src;
