@@ -6,6 +6,9 @@
 #ifndef KZODG_PASS_H
 #define KZODG_PASS_H
 
+#ifdef __ARM_NEON
+#include <arm_neon.h>
+#endif
 #include <stdint.h>
 #include <string.h>
 
@@ -288,12 +291,30 @@ static inline void kz_plan_copied(KzPlan *p, const KzUploads *u, const uint32_t 
     p->copy = to->begin; p->copy_end = i;
 }
 
+/* The last of a matrix's numbers in a row, from the one at `i` on: whoever has no use for them skips a third of many lists. */
+static inline uint32_t kz_row_end(const uint32_t *list, uint32_t i, uint32_t words) {
+    const uint32_t op = list[i] >> 24;
+#ifdef __ARM_NEON
+    const uint32x4_t wanted = vdupq_n_u32(op << 24);
+    while (i + 12u <= words) {
+        __builtin_prefetch(list + i + KZ_LIST_AHEAD); __builtin_prefetch(list + i + KZ_LIST_AHEAD + 8u);
+        const uint32x4_t a = vorrq_u32(vorrq_u32(veorq_u32(vld1q_u32(list + i), wanted), veorq_u32(vld1q_u32(list + i + 4u), wanted)), veorq_u32(vld1q_u32(list + i + 8u), wanted));
+        const uint32x2_t o = vorr_u32(vget_low_u32(a), vget_high_u32(a));
+        if (vget_lane_u32(vpmax_u32(o, o), 0) >> 24) break;
+        i += 12u;
+    }
+#endif
+    while (i < words && list[i] >> 24 == op) ++i;
+    return i - 1u;
+}
+
 static inline int kz_plan_scan(KzPlan *p, KzUploads *u, const uint32_t *list, uint32_t words, uint32_t target, int split_self, uint8_t all_ap[KZ_PASSES]) {
     /* Only these commands affect this scan. The separate grouping interpreter
      * still receives every word, and i is still the original word offset. */
-    enum { TRACK = 1, TARGET = 2, TEXTURE = 4, DRAW = 8, UPLOAD = 16 };
+    enum { TRACK = 1, TARGET = 2, TEXTURE = 4, DRAW = 8, UPLOAD = 16, ROW = 32 };
     static const uint8_t uses[256] = {
         [4] = DRAW, [5] = DRAW, [6] = DRAW, [0xea] = UPLOAD,
+        [0x2b] = ROW, [0x3b] = ROW, [0x3d] = ROW, [0x3f] = ROW, [0x41] = ROW,
         [0x9c] = TARGET, [0x9d] = TARGET, [0xd2] = TARGET,
         [0x1e] = TEXTURE, [0xd3] = TEXTURE, [0xa0] = TEXTURE,
         [0xa8] = TEXTURE, [0xc3] = TEXTURE, [0xb8] = TEXTURE, [0xc5] = TEXTURE,
@@ -314,6 +335,7 @@ static inline int kz_plan_scan(KzPlan *p, KzUploads *u, const uint32_t *list, ui
         const uint32_t op = list[i] >> 24, val = list[i] & 0xffffffu;
         const uint32_t use = uses[op];
         if (!use) continue;
+        if (use == ROW) { i = kz_row_end(list, i, words); continue; }
         if (use != DRAW) {
             if (use == UPLOAD) {
                 const uint32_t bytes = val & 1u ? 4u : 2u, pitch = (r[0xb5] & 0x7ffu) * bytes, row = ((r[0xee] & 1023u) + 1u) * bytes, rows = (r[0xee] >> 10 & 1023u) + 1u;
